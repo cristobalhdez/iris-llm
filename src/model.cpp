@@ -2505,9 +2505,13 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             if (fu && fu->is_object()) {
                 cfg.rope_theta_full = (float)fu->get_double("rope_theta", 1000000.0);
                 cfg.partial_rotary = (float)fu->get_double("partial_rotary_factor", 0.25);
+                if (!std::isfinite(cfg.partial_rotary) || cfg.partial_rotary < 0.0f || cfg.partial_rotary > 1.0f)
+                    throw std::runtime_error("partial_rotary_factor must be in [0, 1]");
             }
         }
     }
+    if (cfg.n_heads % cfg.n_kv != 0)
+        throw std::runtime_error("num_attention_heads must be divisible by num_key_value_heads");
     std::fprintf(stderr, "model cfg: layers=%d hidden=%d heads=%d kv=%d dim_s=%d dim_f=%d vocab=%d eps=%g softcap=%g shared_from=%d\n",
                  cfg.n_layers, cfg.hidden, cfg.n_heads, cfg.n_kv, cfg.head_dim_sliding, cfg.head_dim_full,
                  cfg.vocab, cfg.rms_eps, cfg.softcap, cfg.first_shared);
@@ -3781,6 +3785,8 @@ void Model::allocate_activations() {
 void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inject_draft, bool verify_decode_attn, bool commit_prefix, int kv_slot, const int* row_pos, const int* row_slot) {
     if (has_q4 && !q4_ok) throw std::runtime_error("Q4 weights loaded but Q4 kernels are not ready (self-test failed)");
     if (T <= 0 || T > (int)MAX_T) throw std::runtime_error("T out of range");
+    if ((row_pos == nullptr) != (row_slot == nullptr))
+        throw std::runtime_error("row_pos and row_slot must be provided together");
     const bool batch_rows = (row_pos != nullptr && row_slot != nullptr);
     if (batch_rows) {
         if (T > 4) throw std::runtime_error("micro-batch decode supports B <= 4");
@@ -3793,7 +3799,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         }
     } else {
         if (kv_slot < 0 || kv_slot >= std::max(1, kv_slots)) throw std::runtime_error("kv_slot out of range");
-        if (pos0 + T > (int)MAX_SEQ) throw std::runtime_error("context exceeds MAX_SEQ");
+        if (pos0 < 0 || pos0 > (int)MAX_SEQ || T > (int)MAX_SEQ - pos0) throw std::runtime_error("context exceeds MAX_SEQ");
     }
     const uint32_t kv_row_off_slot = (uint32_t)kv_slot * MAX_SEQ;
 
@@ -3820,8 +3826,13 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     // ids upload (host visible). IRIS_DECODE_RING: ring_defer_ids defers the 4-byte
     // b_ids patch to submit time (after the previous ring slot's fence signals) so the
     // host never writes b_ids while a submitted slot that reads it is in flight.
+    if (!tokens) throw std::runtime_error("forward called with null tokens");
     std::vector<int32_t> ids(T);
-    for (int i = 0; i < T; ++i) ids[i] = tokens[i];
+    for (int i = 0; i < T; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= cfg.vocab)
+            throw std::runtime_error("token id out of vocab range: " + std::to_string(tokens[i]));
+        ids[i] = tokens[i];
+    }
     if (!ring_defer_ids) std::memcpy(b_ids.mapped, ids.data(), T * 4);
 
     const uint32_t H = cfg.hidden;
@@ -4057,6 +4068,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         cmd.dispatch(p_rmsnorm, {&X, &Y, &W}, &pc, sizeof(pc), rows, 1, 1, sync);
     };
     auto rope = [&](VkBuf& X, uint32_t nh, uint32_t d, uint32_t rope_angles, float base, bool sync = true) {
+        if (rope_angles == 0u) return;
         if (batch_rows) {
             PC_RopeRows pc{};
             pc.T = (uint32_t)T; pc.NH = nh; pc.D = d; pc.rope_angles = rope_angles; pc.base = base;
@@ -4217,7 +4229,9 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             cmd.barrier();
         }
         if (i == dump_layer) dump(b_q, (size_t)T * cfg.n_heads * D, "qcur_" + std::to_string(i));
-        const uint32_t ro_angles = full ? (uint32_t)(cfg.partial_rotary * D / 2.0f) : D / 2;
+        const uint32_t ro_angles = full
+            ? std::min<uint32_t>(D / 2u, (uint32_t)(cfg.partial_rotary * D / 2.0f))
+            : D / 2u;
         const float ro_base = full ? cfg.rope_theta_full : cfg.rope_theta_sliding;
         const bool fuse_qkv_now = fuse_qkv_norm_rope && qkv_norm_rope_ok && dump_dir.empty() &&
                                   (D == 256u || D == 512u) && ro_angles <= 256u && !verify_small && !batch_rows;
