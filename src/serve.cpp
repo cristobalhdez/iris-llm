@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -29,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using namespace iris;
@@ -52,22 +54,58 @@ long long now_epoch() {
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = (unsigned char)s[i];
         switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
+            case '"': out += "\\\""; ++i; break;
+            case '\\': out += "\\\\"; ++i; break;
+            case '\b': out += "\\b"; ++i; break;
+            case '\f': out += "\\f"; ++i; break;
+            case '\n': out += "\\n"; ++i; break;
+            case '\r': out += "\\r"; ++i; break;
+            case '\t': out += "\\t"; ++i; break;
             default:
                 if (c < 0x20) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
                     out += buf;
-                } else {
+                    ++i;
+                } else if (c < 0x80) {
                     out.push_back((char)c);
+                    ++i;
+                } else {
+                    // Validate UTF-8 sequence; emit \ufffd for malformed bytes/overlongs/surrogates.
+                    size_t len = 0;
+                    uint32_t cp = 0;
+                    bool ok = false;
+                    if (c >= 0xC2 && c <= 0xDF && i + 1 < n) {
+                        unsigned char c1 = (unsigned char)s[i + 1];
+                        if ((c1 & 0xC0) == 0x80) { len = 2; ok = true; }
+                    } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n) {
+                        unsigned char c1 = (unsigned char)s[i + 1];
+                        unsigned char c2 = (unsigned char)s[i + 2];
+                        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(c1 & 0x3F) << 6) | (uint32_t)(c2 & 0x3F);
+                            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) { len = 3; ok = true; }
+                        }
+                    } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n) {
+                        unsigned char c1 = (unsigned char)s[i + 1];
+                        unsigned char c2 = (unsigned char)s[i + 2];
+                        unsigned char c3 = (unsigned char)s[i + 3];
+                        if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) |
+                                 ((uint32_t)(c2 & 0x3F) << 6) | (uint32_t)(c3 & 0x3F);
+                            if (cp >= 0x10000 && cp <= 0x10FFFF) { len = 4; ok = true; }
+                        }
+                    }
+                    if (ok) {
+                        out.append(s.data() + i, len);
+                        i += len;
+                    } else {
+                        out += "\\ufffd";
+                        ++i;
+                    }
                 }
         }
     }
@@ -93,7 +131,9 @@ std::string json_serialize(const Json& v) {
             if (std::floor(d) == d && std::fabs(d) <= 9.0e15)
                 return std::to_string((long long)d);
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.15g", d);
+            auto r = std::to_chars(buf, buf + sizeof(buf), d);
+            if (r.ec == std::errc()) return std::string(buf, (size_t)(r.ptr - buf));
+            std::snprintf(buf, sizeof(buf), "%.17g", d);
             return buf;
         }
         case Json::Type::String: return "\"" + json_escape(v.str) + "\"";
@@ -123,7 +163,12 @@ std::string json_serialize(const Json& v) {
 static std::string sanitize_control_markers(std::string s) {
     static const char* kMarkers[] = {
         "<|turn>", "<turn|>", "<|channel>", "<channel|>",
-        "<|tool_call>", "<tool_call|>", "<|tool_response>", "<tool_response|>"
+        "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>",
+        "<|tool_response>", "<tool_response|>", "<|\"|>", "<|think|>",
+        "<bos>", "<eos>", "<pad>", "<unk>", "<mask>",
+        "<|image>", "<image|>", "<|image|>", "<|audio>", "<audio|>", "<|audio|>", "<|video|>",
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+        "</s>", "<end_of_turn>", "<end_of_text>", "<|end|>"
     };
     for (const char* m : kMarkers) {
         std::string pat(m);
@@ -134,6 +179,19 @@ static std::string sanitize_control_markers(std::string s) {
         }
     }
     return s;
+}
+
+static void sanitize_schema_strings(Json& node) {
+    if (node.is_string()) {
+        node.str = sanitize_control_markers(std::move(node.str));
+    } else if (node.is_array()) {
+        for (auto& el : node.arr) sanitize_schema_strings(el);
+    } else if (node.is_object()) {
+        for (auto& kv : node.obj) {
+            kv.first = sanitize_control_markers(std::move(kv.first));
+            sanitize_schema_strings(kv.second);
+        }
+    }
 }
 
 static bool json_matches_type(const Json& v, const std::string& t, bool& known) {
@@ -153,7 +211,8 @@ static bool json_matches_type(const Json& v, const std::string& t, bool& known) 
     return false;
 }
 
-static bool json_value_equal(const Json& a, const Json& b) {
+static bool json_value_equal(const Json& a, const Json& b, int& steps_left) {
+    if (--steps_left < 0) return false;
     if (a.type != b.type) return false;
     switch (a.type) {
         case Json::Type::Null: return true;
@@ -165,13 +224,13 @@ static bool json_value_equal(const Json& a, const Json& b) {
         case Json::Type::Array:
             if (a.arr.size() != b.arr.size()) return false;
             for (size_t i = 0; i < a.arr.size(); ++i)
-                if (!json_value_equal(a.arr[i], b.arr[i])) return false;
+                if (!json_value_equal(a.arr[i], b.arr[i], steps_left)) return false;
             return true;
         case Json::Type::Object:
             if (a.obj.size() != b.obj.size()) return false;
             for (const auto& kv : a.obj) {
                 const Json* bv = b.find(kv.first);
-                if (!bv || !json_value_equal(kv.second, *bv)) return false;
+                if (!bv || !json_value_equal(kv.second, *bv, steps_left)) return false;
             }
             return true;
     }
@@ -182,9 +241,16 @@ static bool validate_schema_supported(const Json& schema, std::string& err, int 
     if (depth >= 64) { err = "schema nesting depth exceeds 64"; return false; }
     if (schema.is_bool()) return true;
     if (!schema.is_object()) { err = "schema node must be an object or boolean"; return false; }
-    static const char* kUnsupported[] = {"$ref", "$defs", "allOf", "not", "const", "pattern"};
-    for (const char* k : kUnsupported) {
-        if (schema.find(k)) { err = std::string("unsupported JSON Schema keyword: ") + k; return false; }
+    static const std::unordered_set<std::string> kAllowed = {
+        "type", "enum", "properties", "required", "additionalProperties", "items", "anyOf", "oneOf",
+        "$schema", "$id", "title", "description", "default", "examples", "$comment",
+        "deprecated", "readOnly", "writeOnly"
+    };
+    for (const auto& kv : schema.obj) {
+        if (kAllowed.find(kv.first) == kAllowed.end()) {
+            err = "unsupported JSON Schema keyword: " + kv.first;
+            return false;
+        }
     }
     if (const Json* tp = schema.find("type")) {
         auto check_t = [&](const std::string& t) {
@@ -204,6 +270,14 @@ static bool validate_schema_supported(const Json& schema, std::string& err, int 
     }
     if (const Json* en = schema.find("enum")) {
         if (!en->is_array()) { err = "schema enum must be an array"; return false; }
+    }
+    if (const Json* req = schema.find("required")) {
+        if (!req->is_array()) { err = "schema required must be an array of strings"; return false; }
+        std::unordered_set<std::string> seen;
+        for (const auto& el : req->arr) {
+            if (!el.is_string()) { err = "schema required entries must be strings"; return false; }
+            if (!seen.insert(el.as_string()).second) { err = "schema required contains duplicate entry"; return false; }
+        }
     }
     for (const char* kw : {"anyOf", "oneOf"}) {
         if (const Json* arr = schema.find(kw)) {
@@ -228,8 +302,9 @@ static bool validate_schema_supported(const Json& schema, std::string& err, int 
     return true;
 }
 
-static bool validate_json_schema(const Json& v, const Json& schema, std::string& err,
-                                 const std::string& path = "$", int depth = 0) {
+static bool validate_json_schema_impl(const Json& v, const Json& schema, std::string& err,
+                                      int& steps_left, const std::string& path, int depth) {
+    if (--steps_left < 0) { err = path + ": schema validation step budget exceeded"; return false; }
     if (depth >= 64) { err = path + ": schema validation depth exceeded"; return false; }
     if (schema.is_bool()) {
         if (!schema.as_bool()) { err = path + ": disallowed by boolean false schema"; return false; }
@@ -242,7 +317,8 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
         std::string suberr;
         bool ok = false;
         for (const auto& sub : anyof->arr) {
-            if (validate_json_schema(v, sub, suberr, path, depth + 1)) { ok = true; break; }
+            if (validate_json_schema_impl(v, sub, suberr, steps_left, path, depth + 1)) { ok = true; break; }
+            if (steps_left < 0) { err = suberr; return false; }
         }
         if (!ok) { err = path + ": matches none of anyOf"; return false; }
     }
@@ -251,7 +327,8 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
         int hits = 0;
         std::string suberr;
         for (const auto& sub : oneof->arr) {
-            if (validate_json_schema(v, sub, suberr, path, depth + 1)) ++hits;
+            if (validate_json_schema_impl(v, sub, suberr, steps_left, path, depth + 1)) ++hits;
+            if (steps_left < 0) { err = suberr; return false; }
         }
         if (hits != 1) { err = path + ": matched " + std::to_string(hits) + " of oneOf (expected 1)"; return false; }
     }
@@ -259,7 +336,8 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
         if (!en->is_array()) { err = path + ": invalid enum"; return false; }
         bool found = false;
         for (const auto& opt : en->arr) {
-            if (json_value_equal(v, opt)) { found = true; break; }
+            if (json_value_equal(v, opt, steps_left)) { found = true; break; }
+            if (steps_left < 0) { err = path + ": schema validation step budget exceeded"; return false; }
         }
         if (!found) { err = path + ": value not in enum"; return false; }
     }
@@ -284,12 +362,12 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
     }
     if (v.is_object()) {
         if (const Json* req = schema.find("required")) {
-            if (req->is_array()) {
-                for (const auto& rk : req->arr) {
-                    if (rk.is_string() && !v.find(rk.as_string())) {
-                        err = path + ": missing required property '" + rk.as_string() + "'";
-                        return false;
-                    }
+            if (!req->is_array()) { err = path + ": invalid non-array required"; return false; }
+            for (const auto& rk : req->arr) {
+                if (!rk.is_string()) { err = path + ": non-string required entry"; return false; }
+                if (!v.find(rk.as_string())) {
+                    err = path + ": missing required property '" + rk.as_string() + "'";
+                    return false;
                 }
             }
         }
@@ -298,7 +376,7 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
         for (const auto& kv : v.obj) {
             const Json* ps = (props && props->is_object()) ? props->find(kv.first) : nullptr;
             if (ps) {
-                if (!validate_json_schema(kv.second, *ps, err, path + "." + kv.first, depth + 1))
+                if (!validate_json_schema_impl(kv.second, *ps, err, steps_left, path + "." + kv.first, depth + 1))
                     return false;
             } else if (addl) {
                 if (addl->is_bool() && !addl->as_bool()) {
@@ -306,7 +384,7 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
                     return false;
                 }
                 if (addl->is_object() &&
-                    !validate_json_schema(kv.second, *addl, err, path + "." + kv.first, depth + 1)) {
+                    !validate_json_schema_impl(kv.second, *addl, err, steps_left, path + "." + kv.first, depth + 1)) {
                     return false;
                 }
             }
@@ -315,13 +393,19 @@ static bool validate_json_schema(const Json& v, const Json& schema, std::string&
     if (v.is_array()) {
         if (const Json* items = schema.find("items")) {
             for (size_t i = 0; i < v.arr.size(); ++i) {
-                if (!validate_json_schema(v.arr[i], *items, err,
-                                          path + "[" + std::to_string(i) + "]", depth + 1))
+                if (!validate_json_schema_impl(v.arr[i], *items, err, steps_left,
+                                               path + "[" + std::to_string(i) + "]", depth + 1))
                     return false;
             }
         }
     }
     return true;
+}
+
+static bool validate_json_schema(const Json& v, const Json& schema, std::string& err,
+                                 const std::string& path = "$", int depth = 0) {
+    int steps_left = 10000;
+    return validate_json_schema_impl(v, schema, err, steps_left, path, depth);
 }
 
 static std::string strip_json_fences(std::string s) {
@@ -345,10 +429,21 @@ static std::string strip_json_fences(std::string s) {
 }
 
 // String-aware extraction of the first balanced top-level JSON object {...}.
-// Returns empty string if no balanced object is found.
+// Skips quoted prose braces and retries past earlier unclosed '{' (capped).
 static std::string extract_balanced_json_object(const std::string& s) {
+    bool outer_str = false;
+    bool outer_esc = false;
+    int unclosed_tries = 0;
     for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] != '{') continue;
+        char oc = s[i];
+        if (outer_str) {
+            if (outer_esc) { outer_esc = false; continue; }
+            if (oc == '\\') { outer_esc = true; continue; }
+            if (oc == '"') outer_str = false;
+            continue;
+        }
+        if (oc == '"') { outer_str = true; continue; }
+        if (oc != '{') continue;
         int depth = 0;
         bool in_str = false;
         bool esc = false;
@@ -364,10 +459,19 @@ static std::string extract_balanced_json_object(const std::string& s) {
             if (c == '{') ++depth;
             else if (c == '}') {
                 --depth;
-                if (depth == 0) return s.substr(i, j - i + 1);
+                if (depth == 0) {
+                    std::string cand = s.substr(i, j - i + 1);
+                    try {
+                        Json pj = parse_json(cand);
+                        if (pj.is_object()) return cand;
+                    } catch (const std::exception&) {
+                        // Candidate balanced braces were not valid JSON; keep scanning.
+                    }
+                    break;
+                }
             }
         }
-        break; // unclosed '{'
+        if (++unclosed_tries >= 64) break;
     }
     return {};
 }
@@ -408,16 +512,32 @@ const char* status_text(int code) {
         case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
+        case 503: return "Service Unavailable";
         default: return "Error";
     }
 }
 
 bool write_all(int fd, const char* data, size_t n) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(CLIENT_TIMEOUT_S);
     size_t off = 0;
     while (off < n) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        int timeout_ms = (rem_ms > 0) ? (int)std::min<int64_t>(rem_ms, CLIENT_TIMEOUT_S * 1000) : 1;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
         ssize_t w = ::send(fd, data + off, n - off, 0);
         if (w < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (w == 0) return false;
@@ -467,9 +587,63 @@ struct HttpRequest {
 
 // Returns false if the connection should be closed without a response (err_status==0)
 // or if an error response should be sent with err_status/err_msg.
+static bool is_http_tchar(unsigned char c) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+    switch (c) {
+        case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+        case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+static ssize_t recv_with_deadline(int fd, void* buf, size_t len,
+                                  std::chrono::steady_clock::time_point deadline,
+                                  int& err_status, std::string& err_msg) {
+    while (true) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            err_status = 408;
+            err_msg = "receive timeout";
+            return -2;
+        }
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        int timeout_ms = (rem_ms > 0) ? (int)std::min<int64_t>(rem_ms, CLIENT_TIMEOUT_S * 1000) : 1;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) {
+            err_status = 408;
+            err_msg = "receive timeout";
+            return -2;
+        }
+        ssize_t n = ::recv(fd, buf, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    err_status = 408;
+                    err_msg = "receive timeout";
+                    return -2;
+                }
+                continue;
+            }
+            return -1;
+        }
+        return n;
+    }
+}
+
 bool read_http_request(int fd, HttpRequest& req, int& err_status, std::string& err_msg) {
     err_status = 0;
     err_msg.clear();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(CLIENT_TIMEOUT_S);
     std::string hbuf;
     char tmp[4096];
     size_t hdr_end = std::string::npos;
@@ -481,17 +655,8 @@ bool read_http_request(int fd, HttpRequest& req, int& err_status, std::string& e
             err_msg = "request headers too large";
             return false;
         }
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                err_status = 408;
-                err_msg = "receive timeout";
-                return false;
-            }
-            return false; // peer reset: close quietly
-        }
-        if (n == 0) return false; // client disconnected before full headers
+        ssize_t n = recv_with_deadline(fd, tmp, sizeof(tmp), deadline, err_status, err_msg);
+        if (n <= 0) return false;
         hbuf.append(tmp, (size_t)n);
         hdr_end = hbuf.find("\r\n\r\n");
         if ((hdr_end == std::string::npos && hbuf.size() > MAX_HEADER_BYTES + 3) ||
@@ -528,6 +693,7 @@ bool read_http_request(int fd, HttpRequest& req, int& err_status, std::string& e
 
     // Headers.
     bool have_cl = false;
+    bool have_te = false;
     uint64_t content_length = 0;
     size_t pos = (line_end == std::string::npos) ? header.size() : line_end + 2;
     while (pos < header.size()) {
@@ -546,14 +712,27 @@ bool read_http_request(int fd, HttpRequest& req, int& err_status, std::string& e
             err_msg = "malformed header line";
             return false;
         }
-        std::string key = lower_ascii(trim_copy(line.substr(0, colon)));
-        std::string val = trim_copy(line.substr(colon + 1));
-        if (key.empty()) {
+        std::string raw_name = line.substr(0, colon);
+        if (raw_name.empty()) {
             err_status = 400;
             err_msg = "empty header name";
             return false;
         }
+        for (unsigned char hc : raw_name) {
+            if (!is_http_tchar(hc)) {
+                err_status = 400;
+                err_msg = "invalid header name";
+                return false;
+            }
+        }
+        std::string key = lower_ascii(std::move(raw_name));
+        std::string val = trim_copy(line.substr(colon + 1));
         if (key == "content-length") {
+            if (have_cl) {
+                err_status = 400;
+                err_msg = "duplicate Content-Length header";
+                return false;
+            }
             if (val.empty() || val.size() > 18) {
                 err_status = 400;
                 err_msg = "invalid Content-Length";
@@ -573,26 +752,25 @@ bool read_http_request(int fd, HttpRequest& req, int& err_status, std::string& e
                     return false;
                 }
             }
-            if (have_cl && v != content_length) {
-                err_status = 400;
-                err_msg = "conflicting Content-Length headers";
-                return false;
-            }
             have_cl = true;
             content_length = v;
         } else if (key == "transfer-encoding") {
+            have_te = true;
             std::string lv = lower_ascii(val);
             if (lv.find("chunked") != std::string::npos) {
                 err_status = 501;
                 err_msg = "Transfer-Encoding: chunked not supported";
                 return false;
             }
-            if (!lv.empty() && lv != "identity") {
-                err_status = 400;
-                err_msg = "unsupported Transfer-Encoding";
-                return false;
-            }
+            err_status = 400;
+            err_msg = "unsupported Transfer-Encoding";
+            return false;
         }
+    }
+    if (have_te && have_cl) {
+        err_status = 400;
+        err_msg = "conflicting Transfer-Encoding and Content-Length";
+        return false;
     }
 
     if (req.method == "POST") {
@@ -618,17 +796,8 @@ bool read_http_request(int fd, HttpRequest& req, int& err_status, std::string& e
         while (req.body.size() < (size_t)content_length) {
             size_t want = (size_t)content_length - req.body.size();
             size_t chunk = std::min(want, sizeof(tmp));
-            ssize_t n = ::recv(fd, tmp, chunk, 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    err_status = 408;
-                    err_msg = "receive timeout";
-                    return false;
-                }
-                return false;
-            }
-            if (n == 0) return false; // client disconnected mid-body
+            ssize_t n = recv_with_deadline(fd, tmp, chunk, deadline, err_status, err_msg);
+            if (n <= 0) return false;
             req.body.append(tmp, (size_t)n);
         }
     }
@@ -1052,8 +1221,18 @@ bool parse_chat_params(const Json& root, const Tokenizer& tok, int max_seq, Chat
                     }
                     cp.response_schema_name = sanitize_control_markers(nm->as_string());
                 }
-                cp.response_schema = *schema;
-                cp.response_schema_json = sanitize_control_markers(std::move(sj));
+                Json safe_schema = *schema;
+                sanitize_schema_strings(safe_schema);
+                if (!validate_schema_supported(safe_schema, err)) {
+                    err = "unsupported response_format.json_schema: " + err;
+                    return false;
+                }
+                cp.response_schema = std::move(safe_schema);
+                cp.response_schema_json = json_serialize(cp.response_schema);
+                if (cp.response_schema_json.size() > 32768u) {
+                    err = "response_format.json_schema.schema exceeds 32768 bytes";
+                    return false;
+                }
                 cp.response_format = v;
             } else {
                 err = "unsupported response_format.type: " + v;
@@ -1099,6 +1278,10 @@ bool parse_chat_params(const Json& root, const Tokenizer& tok, int max_seq, Chat
     if (const Json* stp = root.find("stop")) {
         if (stp->is_string()) {
             std::string s = stp->as_string();
+            if (s.size() > 256) {
+                err = "stop sequence too long (max 256 bytes)";
+                return false;
+            }
             if (!s.empty()) cp.stop.push_back(s);
         } else if (stp->is_array()) {
             if (stp->arr.size() > 16) {
@@ -3930,6 +4113,13 @@ int main(int argc, char** argv) {
                 }
                 ++conn_seq;
                 if (st.microbatch_enabled) {
+                    static constexpr int kMaxActiveClients = 64;
+                    if (active_clients.load() >= kMaxActiveClients) {
+                        send_error_json(cfd, 503, "server busy: too many concurrent connections",
+                                        "Retry-After: 1\r\n");
+                        ::close(cfd);
+                        continue;
+                    }
                     ++active_clients;
                     std::thread([cfd, &st, conn_seq, &active_clients]() {
                         handle_client(cfd, st, conn_seq);
