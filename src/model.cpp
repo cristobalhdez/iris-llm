@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <cctype>
 
@@ -100,9 +101,21 @@ static uint32_t q4_crc_update_impl(uint32_t crc, const uint8_t* p, size_t n) {
 #endif
 inline uint32_t q4_crc_update(uint32_t crc, const uint8_t* p, size_t n) { return q4_crc_update_impl(crc, p, n); }
 struct FdGuard { int fd = -1; ~FdGuard() { if (fd >= 0) ::close(fd); } void close() { if (fd >= 0) { ::close(fd); fd = -1; } } };
+static uint64_t checked_mul_u64(uint64_t a, uint64_t b, const char* what) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a)
+        throw std::runtime_error(std::string("uint64 overflow in ") + what);
+    return a * b;
+}
+static uint64_t checked_add_u64(uint64_t a, uint64_t b, const char* what) {
+    if (b > std::numeric_limits<uint64_t>::max() - a)
+        throw std::runtime_error(std::string("uint64 overflow in ") + what);
+    return a + b;
+}
 static void load_q4_tensor(int fd, uint64_t src_off, uint64_t rows, uint64_t row_elems, VkBuf& b, bool tiled) {
+    if (rows == 0 || row_elems == 0) throw std::runtime_error("Q4 tensor has zero dim");
     if (row_elems % Q4_GROUP != 0) throw std::runtime_error("Q4 row not multiple of 128");
     uint64_t ng = row_elems / Q4_GROUP;
+    if (ng == 0) throw std::runtime_error("Q4 tensor has zero groups");
     uint64_t nib_row = row_elems / 2;
     if (nib_row % 16u != 0u) throw std::runtime_error("Q4 nibble row not 16B aligned");
     uint64_t meta_stride = ((ng * 4u) + 15u) & ~15ull;
@@ -2157,6 +2170,7 @@ static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
 }
 
 Model::~Model() {
+    if (ctx && ctx->dev != VK_NULL_HANDLE) vkDeviceWaitIdle(ctx->dev);
     std::fprintf(stderr, "q4 counters run=%s tiled_scalar=%llu tiled_base=%llu tiled_pf=%llu tiled_bm128=%llu tiled_embed=%llu rowmajor_scalar=%llu rowmajor_base=%llu rowmajor_pf=%llu rowmajor_tbatch=%llu rowmajor_bn128=%llu rowmajor_bm128=%llu rowmajor_embed=%llu tiled_bm64=%llu rowmajor_bm64=%llu counters_version=2 tiled_bm64_bn128=%llu tiled_bm128_bk32=%llu rowmajor_bm128_bk32=%llu tiled_bm128_bk64=%llu rowmajor_bm128_bk64=%llu\n",
                  q4_run_label.c_str(), (unsigned long long)q4_ct_scalar_t, (unsigned long long)q4_ct_base_t,
                  (unsigned long long)q4_ct_pf_t, (unsigned long long)q4_ct_bm128_t, (unsigned long long)q4_ct_embed_t,
@@ -2391,26 +2405,45 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     FdGuard fd_guard; fd_guard.fd = fd;
     auto pread = [&](void* buf, size_t n, uint64_t off) { pread_all(fd, buf, n, off); };
 
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 20) throw std::runtime_error("invalid IRIS file size: " + iris_path);
+    const uint64_t file_size = (uint64_t)st.st_size;
     char magic[4]; pread(magic, 4, 0);
     if (std::memcmp(magic, IRIS_MAGIC, 4) != 0) throw std::runtime_error("bad IRIS magic");
     uint32_t ver = 0, ntensors = 0; uint64_t cfg_len = 0;
     pread(&ver, 4, 4); pread(&ntensors, 4, 8); pread(&cfg_len, 8, 12);
     if (ver != 1 && ver != 2) throw std::runtime_error("unsupported IRIS version");
-    std::string cfg_json; cfg_json.resize(cfg_len);
+    if (cfg_len > (64ull << 20) || 20ull + cfg_len > file_size)
+        throw std::runtime_error("IRIS cfg_len out of bounds");
+    if (ntensors > (1u << 20))
+        throw std::runtime_error("IRIS ntensors exceeds cap");
+    std::string cfg_json; cfg_json.resize((size_t)cfg_len);
     uint64_t pos = 20;
-    pread(cfg_json.data(), cfg_len, pos); pos += cfg_len;
+    pread(cfg_json.data(), (size_t)cfg_len, pos); pos += cfg_len;
 
     struct Entry { std::string name; std::vector<uint64_t> dims; uint32_t dtype; uint64_t offset, nbytes; };
     std::vector<Entry> entries;
     entries.reserve(ntensors);
+    auto need_bytes = [&](uint64_t n) {
+        if (n > file_size - pos) throw std::runtime_error("IRIS header truncated");
+    };
     for (uint32_t i = 0; i < ntensors; ++i) {
+        need_bytes(4);
         uint32_t nl = 0; pread(&nl, 4, pos); pos += 4;
+        if (nl > 4096u) throw std::runtime_error("IRIS tensor name too long");
+        need_bytes(nl);
         std::string name; name.resize(nl); pread(name.data(), nl, pos); pos += nl;
+        need_bytes(4);
         uint32_t nd = 0; pread(&nd, 4, pos); pos += 4;
+        if (nd > 8u) throw std::runtime_error("IRIS tensor ndim exceeds cap");
+        need_bytes((uint64_t)nd * 8ull);
         std::vector<uint64_t> dims(nd);
         for (uint32_t d = 0; d < nd; ++d) { pread(&dims[d], 8, pos); pos += 8; }
+        need_bytes(20);
         uint32_t dt = 0; uint64_t off = 0, nb = 0;
         pread(&dt, 4, pos); pread(&off, 8, pos + 4); pread(&nb, 8, pos + 12); pos += 20;
+        if (off > file_size || nb > file_size - off)
+            throw std::runtime_error("IRIS tensor offset/nbytes out of bounds: " + name);
         entries.push_back({name, dims, dt, off, nb});
     }
 
@@ -2431,6 +2464,12 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     cfg.rms_eps = (float)c.get_double("rms_norm_eps", 1e-6);
     cfg.softcap = (float)c.get_double("final_logit_softcapping", 30.0);
     cfg.n_kv_shared = (int)c.get_int("num_kv_shared_layers", 18);
+    if (cfg.hidden <= 0 || cfg.n_layers <= 0 || cfg.n_heads <= 0 || cfg.n_kv <= 0 ||
+        cfg.head_dim_sliding <= 0 || cfg.head_dim_full <= 0 || cfg.sliding_window <= 0 ||
+        cfg.vocab <= 0 || cfg.ple_dim <= 0 || cfg.intermediate <= 0)
+        throw std::runtime_error("invalid non-positive model config dimension");
+    if (cfg.n_kv_shared < 0 || cfg.n_kv_shared >= cfg.n_layers)
+        throw std::runtime_error("invalid num_kv_shared_layers relative to num_hidden_layers");
     cfg.first_shared = cfg.n_layers - cfg.n_kv_shared;
     cfg.layer_types.resize(cfg.n_layers);
     {
@@ -2446,6 +2485,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         for (int j = cfg.first_shared - 1; j >= 0; --j) {
             if (cfg.layer_types[j] == cfg.layer_types[i]) { src = j; break; }
         }
+        if (src < 0 || src >= cfg.first_shared)
+            throw std::runtime_error("shared KV layer has no matching source layer: " + std::to_string(i));
         cfg.kv_src[i] = src;
     }
     {
@@ -2477,13 +2518,27 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     uint64_t g_q3_tensors = 0, g_q3_bytes = 0;
     uint32_t g_crc = 0;
     const uint64_t g_max_scratch = 64ull << 20;
+    struct BufGuard {
+        VkCtx* ctx;
+        VkBuf* buf;
+        bool active = true;
+        ~BufGuard() { if (active && ctx && buf) ctx->destroy_buffer(*buf); }
+    };
     for (auto& e : entries) {
+        if (weights.count(e.name))
+            throw std::runtime_error("duplicate IRIS tensor name: " + e.name);
         uint64_t numel = 1;
-        for (auto d : e.dims) numel *= d;
+        for (auto d : e.dims) numel = checked_mul_u64(numel, d, "tensor numel");
         VkBuf b;
+        BufGuard bg{ctx, &b, true};
         if (e.dtype == (uint32_t)DType::Q8_0) {
+            if (numel == 0 || (numel % Q8_BLOCK) != 0)
+                throw std::runtime_error("Q8 tensor numel invalid: " + e.name);
             uint64_t nblocks = numel / Q8_BLOCK;
-            uint64_t dbytes = nblocks * 36ull;
+            uint64_t expect_disk = checked_mul_u64(nblocks, 34ull, "Q8 disk bytes");
+            if (e.nbytes != expect_disk)
+                throw std::runtime_error("Q8 tensor nbytes mismatch: " + e.name);
+            uint64_t dbytes = checked_mul_u64(nblocks, 36ull, "Q8 gpu bytes");
             b = ctx->create_buffer(dbytes, true);
             // stream-convert 34-byte on-disk Q8 blocks to 36-byte (9 x u32) GPU layout
             const uint64_t blocks_per_chunk = 4u << 20; // ~140 MB read chunk
@@ -2514,17 +2569,22 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         } else if (e.dtype == (uint32_t)DType::Q4_AFFINE_G128) {
             if (e.dims.size() < 2) throw std::runtime_error("Q4 tensor not 2D: " + e.name);
             uint64_t rows = e.dims[0];
+            if (rows == 0) throw std::runtime_error("Q4 tensor has zero rows: " + e.name);
             uint64_t row_elems = numel / rows;
+            if (row_elems == 0) throw std::runtime_error("Q4 tensor has zero row_elems: " + e.name);
             if (row_elems % Q4_GROUP != 0) throw std::runtime_error("Q4 row not multiple of 128: " + e.name);
             if (env_on("IRIS_D3_PREGATE_DIR") && ((rows % 64u) != 0u || (row_elems % 128u) != 0u))
                 throw std::runtime_error("pregate divisions invariant violated (OUT%64==0, IN%128==0): " + e.name);
             uint64_t ng = row_elems / Q4_GROUP;
+            uint64_t expect_disk = checked_mul_u64(checked_mul_u64(rows, ng, "Q4 groups"), sizeof(BlockQ4AffineG128), "Q4 disk bytes");
+            if (e.nbytes != expect_disk)
+                throw std::runtime_error("Q4 tensor nbytes mismatch: " + e.name);
             uint64_t nib_row = row_elems / 2;
             if (nib_row % 16u != 0u) throw std::runtime_error("Q4 nibble row not 16B aligned: " + e.name);
             uint64_t meta_stride = ((ng * 4u) + 15u) & ~15ull;
-            uint64_t nib_bytes = rows * nib_row;
-            uint64_t meta_bytes = rows * meta_stride;
-            uint64_t dbytes = nib_bytes + meta_bytes;
+            uint64_t nib_bytes = checked_mul_u64(rows, nib_row, "Q4 nib bytes");
+            uint64_t meta_bytes = checked_mul_u64(rows, meta_stride, "Q4 meta bytes");
+            uint64_t dbytes = checked_add_u64(nib_bytes, meta_bytes, "Q4 gpu bytes");
             b = ctx->create_buffer(dbytes, true);
             bool base_tile_ok = (rows % 64u == 0u) && ctx->feat_coopmat &&
                                 !env_on("IRIS_NO_Q4_WMMA") && !env_on("IRIS_NO_Q4_TILED");
@@ -2563,9 +2623,13 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             }
             if (e.dims.size() < 2) throw std::runtime_error("Q3 tensor not 2D: " + e.name);
             uint64_t rows = e.dims[0];
+            if (rows == 0) throw std::runtime_error("Q3 tensor has zero rows: " + e.name);
             uint64_t row_elems = numel / rows;
+            if (row_elems == 0) throw std::runtime_error("Q3 tensor has zero row_elems: " + e.name);
             if (row_elems % Q3_GROUP != 0) throw std::runtime_error("Q3 row not multiple of 128: " + e.name);
-            uint64_t dbytes = numel / Q3_GROUP * 52ull;
+            uint64_t dbytes = checked_mul_u64(numel / Q3_GROUP, 52ull, "Q3 bytes");
+            if (e.nbytes != dbytes)
+                throw std::runtime_error("Q3 tensor nbytes mismatch: " + e.name);
             b = ctx->create_buffer(dbytes, true);
             pread(b.mapped, dbytes, e.offset);
             b.ir_dtype = (uint32_t)DType::Q3_AFFINE_G128;
@@ -2573,8 +2637,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             has_q3 = true;
             total_loaded += dbytes;
         } else if (e.dtype == (uint32_t)DType::U16) {
-            uint64_t raw = numel * 2ull;
-            uint64_t dbytes = ((raw + 3ull) / 4ull) * 4ull;
+            uint64_t raw = checked_mul_u64(numel, 2ull, "U16 bytes");
+            if (e.nbytes != raw)
+                throw std::runtime_error("U16 tensor nbytes mismatch: " + e.name);
+            uint64_t dbytes = checked_add_u64(raw, 3ull, "U16 pad") & ~3ull;
             b = ctx->create_buffer(dbytes, true);
             std::memset(b.mapped, 0, dbytes);
             pread(b.mapped, raw, e.offset);
@@ -2582,7 +2648,9 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             total_loaded += dbytes;
         } else if (e.dtype == (uint32_t)DType::F32) {
             // F32
-            uint64_t dbytes = numel * 4;
+            uint64_t dbytes = checked_mul_u64(numel, 4ull, "F32 bytes");
+            if (e.nbytes != dbytes)
+                throw std::runtime_error("F32 tensor nbytes mismatch: " + e.name);
             b = ctx->create_buffer(dbytes, true);
             pread(b.mapped, dbytes, e.offset);
             b.ir_dtype = (uint32_t)DType::F32;
@@ -2590,7 +2658,11 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         } else {
             throw std::runtime_error("unsupported IRIS tensor dtype " + std::to_string(e.dtype) + " for " + e.name);
         }
-        weights.emplace(e.name, b);
+        auto ins = weights.emplace(e.name, b);
+        if (!ins.second)
+            throw std::runtime_error("duplicate IRIS tensor name: " + e.name);
+        bg.active = false;
+        VkBuf& bref = ins.first->second;
         if (sparse_down_gate && e.dtype == (uint32_t)DType::Q4_AFFINE_G128) {
             std::string lname = e.name;
             for (char& ch : lname) ch = (char)std::tolower((unsigned char)ch);
@@ -2598,10 +2670,18 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                 uint64_t rows = e.dims[0];
                 uint64_t row_elems = numel / rows;
                 if ((rows % 128u) == 0u && (row_elems % 128u) == 0u) {
-                    uint64_t dt_bytes = (rows / 128u) * row_elems * 64ull + (rows / 128u) * (row_elems / 128u) * 128ull * 4ull;
+                    const std::string dt_name = e.name + ".down_T";
+                    if (weights.count(dt_name))
+                        throw std::runtime_error("reserved .down_T tensor name collision: " + dt_name);
+                    uint64_t dt_n = checked_mul_u64(checked_mul_u64(rows / 128u, row_elems, "down_T nib"), 64ull, "down_T nibB");
+                    uint64_t dt_m = checked_mul_u64(checked_mul_u64(rows / 128u, row_elems / 128u, "down_T meta"), 128ull * 4ull, "down_T metaB");
+                    uint64_t dt_bytes = checked_add_u64(dt_n, dt_m, "down_T bytes");
                     VkBuf bt = ctx->create_buffer(dt_bytes, true);
-                    build_q4_down_T(b, rows, row_elems, bt);
-                    weights.emplace(e.name + ".down_T", bt);
+                    BufGuard btg{ctx, &bt, true};
+                    build_q4_down_T(bref, rows, row_elems, bt);
+                    if (!weights.emplace(dt_name, bt).second)
+                        throw std::runtime_error("reserved .down_T emplace failed: " + dt_name);
+                    btg.active = false;
                     total_loaded += dt_bytes;
                 }
             }
@@ -2634,9 +2714,14 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         uint64_t OUT = be->dims[0], IN = be->dims[1];
         uint64_t Kpad = oe->dims[1], K = ie->dims[0];
         if (oe->dims[0] != OUT) throw std::runtime_error("side OUT mismatch: " + base_name);
-        if ((Kpad % 32u) != 0u || K > Kpad || Kpad > IN || Kpad > 128u)
+        if (out8.ir_dtype != (uint32_t)DType::Q8_0)
+            throw std::runtime_error("side out8 dtype must be Q8_0: " + base_name);
+        if (K == 0 || Kpad < 32u || (Kpad % 32u) != 0u || K > Kpad || Kpad > IN || Kpad > 128u)
             throw std::runtime_error("side K/Kpad invalid: " + base_name);
-        if (out8.bytes < OUT * (Kpad / 32u) * 36ull) throw std::runtime_error("side out8 buffer too small: " + base_name);
+        if (out8.bytes < checked_mul_u64(OUT, checked_mul_u64(Kpad / 32u, 36ull, "side q8 row"), "side q8 bytes"))
+            throw std::runtime_error("side out8 buffer too small: " + base_name);
+        if (idx.bytes < checked_mul_u64(K, 2ull, "side idx bytes"))
+            throw std::runtime_error("side outidx buffer too small: " + base_name);
         const uint16_t* ip = (const uint16_t*)idx.mapped;
         std::vector<uint8_t> seen((size_t)IN, 0);
         for (uint64_t k = 0; k < K; ++k) {
@@ -2674,6 +2759,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     top.ple_model_proj = W(P + "per_layer_model_projection.weight");
     top.ple_proj_norm = W(P + "per_layer_projection_norm.weight");
     top.norm = W(P + "norm.weight");
+    if (!top.embed || !top.ple_embed || !top.ple_model_proj || !top.ple_proj_norm || !top.norm)
+        throw std::runtime_error("missing required top-level model weight tensor");
     layers.resize(cfg.n_layers);
     for (int i = 0; i < cfg.n_layers; ++i) {
         std::string L = P + "layers." + std::to_string(i) + ".";
@@ -2703,8 +2790,14 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         const bool uq3 = w.up && w.up->ir_dtype == (uint32_t)DType::Q3_AFFINE_G128;
         if (gq3 != uq3)
             throw std::runtime_error("mlp gate/up FWHT-Q3 dtype mismatch in layer " + std::to_string(i));
-        if (!w.attn_norm || !w.q_proj || !w.o_proj || !w.gate) throw std::runtime_error("missing weights for layer " + std::to_string(i));
+        if (!w.attn_norm || !w.post_attn_norm || !w.pre_ff_norm || !w.post_ff_norm ||
+            !w.q_proj || !w.q_norm || !w.o_proj || !w.gate || !w.up || !w.down ||
+            !w.ple_gate || !w.ple_proj || !w.ple_post_norm ||
+            (i < cfg.first_shared && (!w.k_proj || !w.k_norm || !w.v_proj)))
+            throw std::runtime_error("missing required weights for layer " + std::to_string(i));
         if (w.layer_scalar_buf) {
+            if (w.layer_scalar_buf->ir_dtype != (uint32_t)DType::F32 || w.layer_scalar_buf->bytes < 4)
+                throw std::runtime_error("layer_scalar must be F32 with >=4 bytes in layer " + std::to_string(i));
             float v = 1.0f;
             ctx->download(*w.layer_scalar_buf, &v, 4, 0);
             w.layer_scalar = v;
@@ -3342,6 +3435,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         if (const char* f = std::getenv("IRIS_DFLASH_FILE")) if (f[0]) dpath = f;
         draft = std::make_unique<DraftModel>();
         draft->load(*ctx, dpath);
+        if (draft->n_layers <= 0 || draft->hidden <= 0 || draft->ff <= 0 ||
+            draft->n_heads <= 0 || draft->n_kv <= 0 || draft->head_dim <= 0 ||
+            draft->block_size <= 0)
+            throw std::runtime_error("draft config contains non-positive dimension");
         if (draft->hidden != cfg.hidden)
             throw std::runtime_error("draft hidden mismatch with target model");
         if (draft->target_layers.empty())
@@ -3391,24 +3488,36 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             unsigned __int128 B = 0;
             B += t * 4;                                                                   // b_ids
             B += t * cfg.hidden * c4 * 2;                                                 // b_x, b_tmp
-            uint64_t tmp_elems = std::max<uint64_t>((uint64_t)cfg.hidden, (uint64_t)cfg.n_heads * cfg.head_dim_full);
+            uint32_t dmax_est = (uint32_t)std::max(cfg.head_dim_full, cfg.head_dim_sliding);
+            uint64_t tmp_elems = std::max<uint64_t>((uint64_t)cfg.hidden, (uint64_t)cfg.n_heads * dmax_est);
             B += t * tmp_elems * c4;                                                      // b_tmp2
             B += t * cfg.hidden * c4;                                                     // b_y
-            B += t * cfg.n_heads * cfg.head_dim_full * c4;                                // b_q
-            B += t * cfg.n_kv * cfg.head_dim_full * c4 * 2;                               // b_k, b_v
-            B += t * cfg.n_heads * cfg.head_dim_full * c4;                                // b_attn
+            B += t * cfg.n_heads * dmax_est * c4;                                         // b_q
+            B += t * cfg.n_kv * dmax_est * c4 * 2;                                        // b_k, b_v
+            B += t * cfg.n_heads * dmax_est * c4;                                         // b_attn
             B += (unsigned __int128)((ref_attn || ref_dec_attn) ? (uint64_t)Tt : 1ull) * cfg.n_heads * MAX_SEQ * c4; // b_scores
             B += t * cfg.intermediate * c4 * 3;                                           // b_gate, b_up, b_mlp
+            if (sparse_up_gate || gate_up_fused) B += 8;                                  // b_sparse_up_stats
+            if (sparse_down_gate) {
+                B += (unsigned __int128)((cfg.intermediate + 31u) / 32u) * c4;            // b_sd_mask
+                B += 8;                                                                   // b_sparse_down_stats
+            }
             B += t * cfg.n_layers * cfg.ple_dim * c4 * 4;                                 // b_ple_token/proj/tmp/ple
             B += t * cfg.ple_dim * c4 * 2;                                                // b_ple_gate, b_ple_gate2
             B += (unsigned __int128)LM_CHUNK * cfg.vocab * c4;                            // b_logits
             B += (unsigned __int128)LM_CHUNK * 2 * c4;                                    // b_argmax
             uint32_t max_in = (uint32_t)cfg.intermediate;
-            if ((uint32_t)(cfg.n_heads * cfg.head_dim_full) > max_in) max_in = (uint32_t)(cfg.n_heads * cfg.head_dim_full);
+            if ((uint32_t)(cfg.n_heads * dmax_est) > max_in) max_in = (uint32_t)(cfg.n_heads * dmax_est);
             if ((uint32_t)cfg.hidden > max_in) max_in = (uint32_t)cfg.hidden;
+            if ((uint32_t)cfg.ple_dim > max_in) max_in = (uint32_t)cfg.ple_dim;
             if (dflash_enabled) {
                 uint32_t din = draft ? (uint32_t)(draft->target_layers.size() * draft->hidden) : 5u * (uint32_t)cfg.hidden;
                 if (din > max_in) max_in = din;
+                if (draft) {
+                    if ((uint32_t)draft->ff > max_in) max_in = (uint32_t)draft->ff;
+                    uint32_t dnh = (uint32_t)(draft->n_heads * draft->head_dim);
+                    if (dnh > max_in) max_in = dnh;
+                }
             }
             B += t * (max_in / Q8_BLOCK) * 9 * c4;                                        // b_xq
             B += t * max_in;                                                              // b_xq4_data
@@ -3536,24 +3645,24 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
 }
 
 void Model::allocate_activations() {
-    auto mk = [&](uint64_t elems, uint64_t elem_bytes) { return ctx->create_buffer(elems * elem_bytes, true); };
+    auto mk = [&](uint64_t elems, uint64_t elem_bytes) { return ctx->create_buffer(checked_mul_u64(elems, elem_bytes, "activation bytes"), true); };
+    const uint32_t dmax_act = (uint32_t)std::max(cfg.head_dim_full, cfg.head_dim_sliding);
     b_ids = mk(MAX_T, 4);
-    b_x = mk((uint64_t)MAX_T * cfg.hidden, 4);
-    b_tmp = mk((uint64_t)MAX_T * cfg.hidden, 4);
+    b_x = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.hidden, "b_x"), 4);
+    b_tmp = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.hidden, "b_tmp"), 4);
     {
-        // q/k norm outputs can be T * n_heads * head_dim_full floats (full-attention layers)
-        uint64_t tmp_elems = (uint64_t)MAX_T * std::max<uint64_t>(cfg.hidden, (uint64_t)cfg.n_heads * cfg.head_dim_full);
-        b_tmp2 = mk(tmp_elems, 4);
+        uint64_t tmp_row = std::max<uint64_t>((uint64_t)cfg.hidden, checked_mul_u64((uint64_t)cfg.n_heads, dmax_act, "tmp_row"));
+        b_tmp2 = mk(checked_mul_u64(MAX_T, tmp_row, "b_tmp2"), 4);
     }
-    b_y = mk((uint64_t)MAX_T * cfg.hidden, 4);
-    b_q = mk((uint64_t)MAX_T * cfg.n_heads * cfg.head_dim_full, 4);
-    b_k = mk((uint64_t)MAX_T * cfg.n_kv * cfg.head_dim_full, 4);
-    b_v = mk((uint64_t)MAX_T * cfg.n_kv * cfg.head_dim_full, 4);
-    b_attn = mk((uint64_t)MAX_T * cfg.n_heads * cfg.head_dim_full, 4);
-    b_scores = mk((uint64_t)((ref_attn || ref_dec_attn) ? MAX_T : 1u) * cfg.n_heads * MAX_SEQ, 4);
-    b_gate = mk((uint64_t)MAX_T * cfg.intermediate, 4);
-    b_up = mk((uint64_t)MAX_T * cfg.intermediate, 4);
-    b_mlp = mk((uint64_t)MAX_T * cfg.intermediate, 4);
+    b_y = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.hidden, "b_y"), 4);
+    b_q = mk(checked_mul_u64(MAX_T, checked_mul_u64((uint64_t)cfg.n_heads, dmax_act, "b_q row"), "b_q"), 4);
+    b_k = mk(checked_mul_u64(MAX_T, checked_mul_u64((uint64_t)cfg.n_kv, dmax_act, "b_k row"), "b_k"), 4);
+    b_v = mk(checked_mul_u64(MAX_T, checked_mul_u64((uint64_t)cfg.n_kv, dmax_act, "b_v row"), "b_v"), 4);
+    b_attn = mk(checked_mul_u64(MAX_T, checked_mul_u64((uint64_t)cfg.n_heads, dmax_act, "b_attn row"), "b_attn"), 4);
+    b_scores = mk(checked_mul_u64(checked_mul_u64((ref_attn || ref_dec_attn) ? MAX_T : 1u, (uint64_t)cfg.n_heads, "b_scores rh"), MAX_SEQ, "b_scores"), 4);
+    b_gate = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_gate"), 4);
+    b_up = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_up"), 4);
+    b_mlp = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_mlp"), 4);
     if (sparse_up_gate || gate_up_fused) {
         b_sparse_up_stats = ctx->create_buffer(8, sparse_up_stats_on);
         if (b_sparse_up_stats.mapped) std::memset(b_sparse_up_stats.mapped, 0, 8);
@@ -3573,11 +3682,19 @@ void Model::allocate_activations() {
     b_argmax = mk((uint64_t)LM_CHUNK * 2, 4); // (u32 index, f32 max) per row
     {
         uint32_t max_in = (uint32_t)cfg.intermediate;
-        if ((uint32_t)(cfg.n_heads * cfg.head_dim_full) > max_in) max_in = cfg.n_heads * cfg.head_dim_full;
-        if ((uint32_t)cfg.hidden > max_in) max_in = cfg.hidden;
+        if ((uint32_t)(cfg.n_heads * dmax_act) > max_in) max_in = (uint32_t)(cfg.n_heads * dmax_act);
+        if ((uint32_t)cfg.hidden > max_in) max_in = (uint32_t)cfg.hidden;
+        if ((uint32_t)cfg.ple_dim > max_in) max_in = (uint32_t)cfg.ple_dim;
         if (dflash_enabled) {
             uint32_t din = draft ? (uint32_t)(draft->target_layers.size() * draft->hidden) : 5u * (uint32_t)cfg.hidden;
             if (din > max_in) max_in = din;
+            if (draft) {
+                if (draft->block_size > (int)MAX_T)
+                    throw std::runtime_error("draft block_size exceeds MAX_T");
+                if ((uint32_t)draft->ff > max_in) max_in = (uint32_t)draft->ff;
+                uint32_t dnh = (uint32_t)(draft->n_heads * draft->head_dim);
+                if (dnh > max_in) max_in = dnh;
+            }
         }
         uint64_t words = (uint64_t)MAX_T * (max_in / Q8_BLOCK) * 9;
         b_xq = ctx->create_buffer(words * 4, true);
