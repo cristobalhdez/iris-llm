@@ -21,10 +21,10 @@ void VkCtx::init(bool verbose) {
     if (r != VK_SUCCESS) vk_check(r, "vkCreateInstance");
 
     uint32_t count = 0;
-    vkEnumeratePhysicalDevices(instance, &count, nullptr);
+    vk_check(vkEnumeratePhysicalDevices(instance, &count, nullptr), "vkEnumeratePhysicalDevices(count)");
     if (count == 0) throw std::runtime_error("no Vulkan physical devices");
     std::vector<VkPhysicalDevice> devs(count);
-    vkEnumeratePhysicalDevices(instance, &count, devs.data());
+    vk_check(vkEnumeratePhysicalDevices(instance, &count, devs.data()), "vkEnumeratePhysicalDevices");
 
     VkPhysicalDevice chosen = VK_NULL_HANDLE;
     for (auto d : devs) {
@@ -48,9 +48,9 @@ void VkCtx::init(bool verbose) {
 
     // Device extensions (enumerate once before optional extension queries).
     uint32_t ext_count = 0;
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, nullptr);
+    vk_check(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, nullptr), "vkEnumerateDeviceExtensionProperties(count)");
     std::vector<VkExtensionProperties> dexts(ext_count);
-    vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, dexts.data());
+    vk_check(vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_count, dexts.data()), "vkEnumerateDeviceExtensionProperties");
     auto has_ext = [&](const char* n) {
         for (auto& e : dexts) if (std::strcmp(e.extensionName, n) == 0) return true;
         return false;
@@ -137,6 +137,7 @@ void VkCtx::init(bool verbose) {
     }
     std::vector<const char*> dext_names;
     if (feat_coopmat) dext_names.push_back("VK_KHR_cooperative_matrix");
+    if (has_mem_budget) dext_names.push_back("VK_EXT_memory_budget");
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -220,6 +221,7 @@ void VkCtx::init(bool verbose) {
 
 VkCtx::~VkCtx() {
     if (profiling) dump_profile(stderr);
+    shutdown();
 }
 
 void VkCtx::shutdown() {
@@ -418,30 +420,38 @@ void VkCtx::upload(VkBuf& b, const void* data, uint64_t nbytes, uint64_t offset)
         }
         return;
     }
-    // staging via host-visible temp buffer
+    // staging via host-visible temp buffer (RAII cleanup on exception)
     VkBuf stg = create_buffer(nbytes, true);
-    std::memcpy(stg.mapped, data, (size_t)nbytes);
-    if (!stg.coherent) {
-        VkMappedMemoryRange mr = aligned_mapped_range(*this, stg, 0, nbytes);
-        vk_check(vkFlushMappedMemoryRanges(dev, 1, &mr), "vkFlushMappedMemoryRanges");
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    try {
+        std::memcpy(stg.mapped, data, (size_t)nbytes);
+        if (!stg.coherent) {
+            VkMappedMemoryRange mr = aligned_mapped_range(*this, stg, 0, nbytes);
+            vk_check(vkFlushMappedMemoryRanges(dev, 1, &mr), "vkFlushMappedMemoryRanges");
+        }
+        cb = alloc_cmd();
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cb, &bi), "begin");
+        VkBufferCopy region{0, offset, nbytes};
+        vkCmdCopyBuffer(cb, stg.buf, b.buf, 1, &region);
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        vk_check(vkEndCommandBuffer(cb), "end");
+        submit_and_wait(*this, cb);
+        vkFreeCommandBuffers(dev, cmdpool, 1, &cb);
+        cb = VK_NULL_HANDLE;
+        destroy_buffer(stg);
+    } catch (...) {
+        if (cb && cmdpool) vkFreeCommandBuffers(dev, cmdpool, 1, &cb);
+        destroy_buffer(stg);
+        throw;
     }
-    VkCommandBuffer cb = alloc_cmd();
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk_check(vkBeginCommandBuffer(cb, &bi), "begin");
-    VkBufferCopy region{0, offset, nbytes};
-    vkCmdCopyBuffer(cb, stg.buf, b.buf, 1, &region);
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 1, &mb, 0, nullptr, 0, nullptr);
-    vk_check(vkEndCommandBuffer(cb), "end");
-    submit_and_wait(*this, cb);
-    vkFreeCommandBuffers(dev, cmdpool, 1, &cb);
-    destroy_buffer(stg);
 }
 
 void VkCtx::download(VkBuf& b, void* dst, uint64_t nbytes, uint64_t offset) {
@@ -456,22 +466,30 @@ void VkCtx::download(VkBuf& b, void* dst, uint64_t nbytes, uint64_t offset) {
         return;
     }
     VkBuf stg = create_buffer(nbytes, true);
-    VkCommandBuffer cb = alloc_cmd();
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vk_check(vkBeginCommandBuffer(cb, &bi), "begin");
-    VkBufferCopy region{offset, 0, nbytes};
-    vkCmdCopyBuffer(cb, b.buf, stg.buf, 1, &region);
-    vk_check(vkEndCommandBuffer(cb), "end");
-    submit_and_wait(*this, cb);
-    vkFreeCommandBuffers(dev, cmdpool, 1, &cb);
-    if (!stg.coherent) {
-        VkMappedMemoryRange mr = aligned_mapped_range(*this, stg, 0, nbytes);
-        vk_check(vkInvalidateMappedMemoryRanges(dev, 1, &mr), "vkInvalidateMappedMemoryRanges");
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    try {
+        cb = alloc_cmd();
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cb, &bi), "begin");
+        VkBufferCopy region{offset, 0, nbytes};
+        vkCmdCopyBuffer(cb, b.buf, stg.buf, 1, &region);
+        vk_check(vkEndCommandBuffer(cb), "end");
+        submit_and_wait(*this, cb);
+        vkFreeCommandBuffers(dev, cmdpool, 1, &cb);
+        cb = VK_NULL_HANDLE;
+        if (!stg.coherent) {
+            VkMappedMemoryRange mr = aligned_mapped_range(*this, stg, 0, nbytes);
+            vk_check(vkInvalidateMappedMemoryRanges(dev, 1, &mr), "vkInvalidateMappedMemoryRanges");
+        }
+        std::memcpy(dst, stg.mapped, (size_t)nbytes);
+        destroy_buffer(stg);
+    } catch (...) {
+        if (cb && cmdpool) vkFreeCommandBuffers(dev, cmdpool, 1, &cb);
+        destroy_buffer(stg);
+        throw;
     }
-    std::memcpy(dst, stg.mapped, (size_t)nbytes);
-    destroy_buffer(stg);
 }
 
 VkCommandBuffer VkCtx::alloc_cmd() {
@@ -518,8 +536,9 @@ Pipeline VkCtx::create_pipeline(const std::string& spv_path, uint32_t n_bindings
 
     if ((req_subgroup > 0 || full_subgroups) && !feat_subgroup_size_control)
         throw std::runtime_error("subgroup size control / full subgroups requested but not enabled on device");
-    if (req_subgroup > 0 && (req_subgroup < subgroup_min || req_subgroup > subgroup_max))
-        throw std::runtime_error("requested subgroup size out of device bounds");
+    if (req_subgroup > 0 && (req_subgroup < subgroup_min || req_subgroup > subgroup_max ||
+                             (req_subgroup & (req_subgroup - 1u)) != 0u))
+        throw std::runtime_error("requested subgroup size must be power of two within device bounds");
 
     try {
         VkShaderModuleCreateInfo smci{};
@@ -586,13 +605,20 @@ void VkCtx::destroy_pipeline(Pipeline& p) {
 // ---------------- Cmd ----------------
 
 Cmd::Cmd(VkCtx& c) : ctx(c) {
-    begin();
+    try {
+        begin();
+    } catch (...) {
+        for (auto p : pools) if (ctx.dev) vkDestroyDescriptorPool(ctx.dev, p, nullptr);
+        pools.clear();
+        if (cb && ctx.dev && ctx.cmdpool) { vkFreeCommandBuffers(ctx.dev, ctx.cmdpool, 1, &cb); cb = VK_NULL_HANDLE; }
+        throw;
+    }
 }
 
 void Cmd::wait_in_flight(bool allow_throw) {
     if (in_flight_fence == VK_NULL_HANDLE || ctx.dev == VK_NULL_HANDLE) return;
     VkResult r = vkWaitForFences(ctx.dev, 1, &in_flight_fence, VK_TRUE, UINT64_MAX);
-    in_flight_fence = VK_NULL_HANDLE;
+    if (r == VK_SUCCESS) in_flight_fence = VK_NULL_HANDLE;
     if (allow_throw) vk_check(r, "vkWaitForFences(in_flight)");
 }
 
@@ -605,6 +631,7 @@ Cmd::~Cmd() {
 }
 
 void Cmd::begin() {
+    if (cb != VK_NULL_HANDLE) throw std::runtime_error("Cmd::begin called with live command buffer");
     cb = ctx.alloc_cmd();
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -626,6 +653,7 @@ VkDescriptorPool Cmd::next_pool() {
 }
 
 void Cmd::barrier() {
+    if (done) throw std::runtime_error("Cmd::barrier called on ended/submitted Cmd");
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -638,12 +666,19 @@ void Cmd::barrier() {
 
 void Cmd::dispatch(Pipeline& p, const std::vector<const VkBuf*>& bufs, const void* push, uint32_t push_bytes,
                    uint32_t gx, uint32_t gy, uint32_t gz, bool sync) {
+    if (done) throw std::runtime_error("Cmd::dispatch called on ended/submitted Cmd");
     if (bufs.size() != p.n_bindings) throw std::runtime_error("dispatch binding count mismatch");
+    if (bufs.size() > 16) throw std::runtime_error("too many bindings");
+    if (push && push_bytes && (push_bytes > 128u || (push_bytes % 4u) != 0u))
+        throw std::runtime_error("dispatch push_bytes must be <=128 and multiple of 4");
     if (gx == 0 || gy == 0 || gz == 0) throw std::runtime_error("dispatch with zero workgroups");
     if (gx > ctx.props.limits.maxComputeWorkGroupCount[0] ||
         gy > ctx.props.limits.maxComputeWorkGroupCount[1] ||
         gz > ctx.props.limits.maxComputeWorkGroupCount[2]) {
         throw std::runtime_error("dispatch exceeds maxComputeWorkGroupCount");
+    }
+    for (size_t i = 0; i < bufs.size(); ++i) {
+        if (!bufs[i] || bufs[i]->buf == VK_NULL_HANDLE) throw std::runtime_error("null buffer in dispatch");
     }
     if (bufs.size() > cur_desc_cap) throw std::runtime_error("dispatch exceeds descriptor pool capacity");
     if (cur_pool_used >= cur_pool_cap || cur_desc_used + (uint32_t)bufs.size() > cur_desc_cap) next_pool();
@@ -664,11 +699,9 @@ void Cmd::dispatch(Pipeline& p, const std::vector<const VkBuf*>& bufs, const voi
     cur_pool_used++;
     cur_desc_used += (uint32_t)bufs.size();
 
-    if (bufs.size() > 16) throw std::runtime_error("too many bindings");
     VkDescriptorBufferInfo dbi[16];
     VkWriteDescriptorSet w[16];
     for (size_t i = 0; i < bufs.size(); ++i) {
-        if (!bufs[i] || bufs[i]->buf == VK_NULL_HANDLE) throw std::runtime_error("null buffer in dispatch");
         dbi[i].buffer = bufs[i]->buf;
         dbi[i].offset = 0;
         dbi[i].range = VK_WHOLE_SIZE;
@@ -685,8 +718,6 @@ void Cmd::dispatch(Pipeline& p, const std::vector<const VkBuf*>& bufs, const voi
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &ds, 0, nullptr);
     if (push && push_bytes) {
-        if (push_bytes > 128u || (push_bytes % 4u) != 0u)
-            throw std::runtime_error("dispatch push_bytes must be <=128 and multiple of 4");
         vkCmdPushConstants(cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push);
     }
     const bool prof_on = ctx.profiling && ctx.qpool;
@@ -702,7 +733,12 @@ void Cmd::dispatch(Pipeline& p, const std::vector<const VkBuf*>& bufs, const voi
 }
 
 void Cmd::copy_buf(VkBuf& src, VkBuf& dst, uint64_t src_off, uint64_t dst_off, uint64_t bytes) {
+    if (done) throw std::runtime_error("Cmd::copy_buf called on ended/submitted Cmd");
     if (bytes == 0) return;
+    if (!src.buf || !dst.buf) throw std::runtime_error("Cmd::copy_buf null buffer");
+    if (src_off > src.bytes || bytes > src.bytes - src_off ||
+        dst_off > dst.bytes || bytes > dst.bytes - dst_off)
+        throw std::runtime_error("Cmd::copy_buf out of bounds");
     VkBufferCopy region{src_off, dst_off, bytes};
     vkCmdCopyBuffer(cb, src.buf, dst.buf, 1, &region);
     barrier();
@@ -725,7 +761,7 @@ void Cmd::submit_wait() {
         uint32_t np = (uint32_t)prof_names.size();
         std::vector<uint64_t> ts((size_t)np * 2);
         VkResult r = vkGetQueryPoolResults(ctx.dev, ctx.qpool, 0, np * 2, ts.size() * sizeof(uint64_t),
-                                           ts.data(), sizeof(uint64_t), 0);
+                                           ts.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
         if (r == VK_SUCCESS) {
             double period = ctx.timestamp_period_ns;
             for (uint32_t i = 0; i < np; ++i) {
