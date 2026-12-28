@@ -1,0 +1,51 @@
+#version 450
+// Q4 affine G=128 row gather: Y[t,i] = (s*u + m) * scale.
+// Weight buffer split planes: nibble plane at offset 0 (K/2 bytes/row), meta plane at meta_w_off words
+// (u32 per 128 group: low16 f16 s, high16 f16 m).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WNib { uint wn[]; };
+layout(std430, binding = 1) readonly buffer WMETA { uint wm[]; };
+layout(std430, binding = 2) readonly buffer IDS { int ids[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint H;
+    float scale;
+    uint meta_w_off;
+    uint meta_stride_w;
+    uint tiled;
+} pc;
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint id = uint(ids[t]);
+    uint row_words = pc.H >> 3; // nibble bytes/row = H/2 -> words H/8
+    uint ng = pc.H >> 7u;
+    for (uint idx = tid; idx < pc.H; idx += 256u) {
+        uint g = idx >> 7u;
+        uint k16 = (idx & 127u) >> 4u;
+        uint r = idx & 15u;
+        uint wig = k16 * 2u + (r >> 3u);
+        uint rr = r & 7u;
+        uint b = rr & 3u;
+        uint hi = (rr >> 2u) & 1u;
+        uint word = (pc.tiled != 0u) ? wn[(((id >> 6u) * ng + g) * 64u + (id & 63u)) * 16u + wig] : wn[id * row_words + g * 16u + wig];
+        uint u = (word >> (8u * b + 4u * hi)) & 0xFu;
+        uint meta = wm[pc.meta_w_off + id * pc.meta_stride_w + g];
+        float s = f16_to_f32(meta & 0xFFFFu);
+        float m = f16_to_f32(meta >> 16u);
+        y[t * pc.H + idx] = fma(s, float(u), m) * pc.scale;
+    }
+}

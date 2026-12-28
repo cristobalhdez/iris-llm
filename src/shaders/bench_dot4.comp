@@ -1,0 +1,27 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) writeonly buffer Out { int o[]; };
+layout(push_constant) uniform PC {
+    uint iters;
+} pc;
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint ua = (tid * 2654435761u) | 0x08080808u;
+    int b0 = int(tid * 40503u) & 0x7f7f7f7f;
+    uint b1 = ua ^ 0x01010101u;
+    uint b2 = ua ^ 0x02020202u;
+    uint b3 = ua ^ 0x03030303u;
+    int a0 = b0, a1 = b0 + 1, a2 = b0 + 2, a3 = b0 + 3, a4 = b0 + 4, a5 = b0 + 5, a6 = b0 + 6, a7 = b0 + 7;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        a0 += dotPacked4x8EXT(a0, ua);
+        a1 += dotPacked4x8EXT(a1, b1);
+        a2 += dotPacked4x8EXT(a2, ua);
+        a3 += dotPacked4x8EXT(a3, b1);
+        a4 += dotPacked4x8EXT(a4, ua);
+        a5 += dotPacked4x8EXT(a5, b1);
+        a6 += dotPacked4x8EXT(a6, ua);
+        a7 += dotPacked4x8EXT(a7, b1);
+    }
+    o[tid] = a0 ^ a1 ^ a2 ^ a3 ^ a4 ^ a5 ^ a6 ^ a7;
+}

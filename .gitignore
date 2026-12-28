@@ -1,0 +1,83 @@
+# --- Model weights & large binary artifacts ---
+models/
+baselines/
+*.bin
+*.iris
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# --- Build directories & logs ---
+build/
+build_*/
+build_cmake.log
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+*.o
+*.a
+*.so
+*.spv
+
+# --- Runtime logs, dumps, scratch & profiling ---
+logs/
+dumps/
+tmp/
+scratch/
+*.log
+*.err
+*.diff
+*.prof
+*.trace
+VP_VULKANINFO_*.json
+.wtest_r
+.gpu/
+
+# --- Git worktrees & local agent state ---
+.worktrees/
+.commandcode/
+.claude/
+.codex/
+.cursor/
+.hermes/
+.opencode/
+.agy/
+
+# --- Secrets, keys & local configuration ---
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.pub
+id_rsa*
+id_ed25519*
+*secret*
+*credential*
+*token*.local
+config.local.*
+local_settings.*
+
+# --- Python / virtual environments ---
+.venv/
+.venv
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- OS / editor files ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

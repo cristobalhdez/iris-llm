@@ -1,0 +1,125 @@
+#version 450
+// IRIS_SPARSE_DOWN_GATE=1 (v2): ordered bitmask column-transposed sparse w.down_T GEMV (T=1).
+// Eliminates prev_kg thrash and random DDR5 jumps of v1: each wave iterates kg in ascending
+// order (8 waves x 10 groups for IN=10240), loads meta ONCE per non-empty kg group, and
+// traverses set bits in strictly ascending k order via findLSB.
+// Layout of w.down_T (zero re-quantization error — exact original Q4 nibbles & (s,m)):
+//   nib[(og * IN + k) * 16 + p] = 8 nibbles for outputs o = og*128 + p*8 + [0..7] at neuron k
+//   meta[meta_off_w + (og * ng_k + kg) * 128 + ol] = packed fp16(s) | (fp16(m) << 16)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Nib { uint nib[]; };
+layout(std430, binding = 1) readonly buffer Meta { uint meta[]; };
+layout(std430, binding = 2) readonly buffer MLP { float mlp[]; };
+layout(std430, binding = 3) readonly buffer MASK { uint mask[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(std430, binding = 5) buffer Stats { uint stats[]; };
+layout(push_constant) uniform PC {
+    uint IN;
+    uint OUT;
+    uint meta_off_w;
+    uint stats_on;
+} pc;
+
+shared float red[16][128];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint sub = lane >> 4u;
+    uint p = lane & 15u;
+    uint half_id = wave * 2u + sub;
+    uint og = gl_WorkGroupID.x;
+    uint ng_k = pc.IN >> 7u;
+
+    uint nib_og_base = og * pc.IN * 16u + p;
+    uint meta_og_base = pc.meta_off_w + og * ng_k * 128u + p * 8u;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    uint my_skip = 0u;
+
+    for (uint kg = wave; kg < ng_k; kg += 8u) {
+        uint mbase = kg * 4u;
+        uint b0 = mask[mbase + sub];
+        uint b1 = mask[mbase + sub + 2u];
+        my_skip += (64u - uint(bitCount(b0)) - uint(bitCount(b1)));
+        if ((b0 | b1) == 0u) continue;
+
+        uint mb = meta_og_base + kg * 128u;
+        uint w0 = meta[mb + 0u]; float s0 = f16_to_f32(w0 & 0xFFFFu); float m0 = f16_to_f32(w0 >> 16u);
+        uint w1 = meta[mb + 1u]; float s1 = f16_to_f32(w1 & 0xFFFFu); float m1 = f16_to_f32(w1 >> 16u);
+        uint w2 = meta[mb + 2u]; float s2 = f16_to_f32(w2 & 0xFFFFu); float m2 = f16_to_f32(w2 >> 16u);
+        uint w3 = meta[mb + 3u]; float s3 = f16_to_f32(w3 & 0xFFFFu); float m3 = f16_to_f32(w3 >> 16u);
+        uint w4 = meta[mb + 4u]; float s4 = f16_to_f32(w4 & 0xFFFFu); float m4 = f16_to_f32(w4 >> 16u);
+        uint w5 = meta[mb + 5u]; float s5 = f16_to_f32(w5 & 0xFFFFu); float m5 = f16_to_f32(w5 >> 16u);
+        uint w6 = meta[mb + 6u]; float s6 = f16_to_f32(w6 & 0xFFFFu); float m6 = f16_to_f32(w6 >> 16u);
+        uint w7 = meta[mb + 7u]; float s7 = f16_to_f32(w7 & 0xFFFFu); float m7 = f16_to_f32(w7 >> 16u);
+
+        uint kbase0 = kg * 128u + sub * 32u;
+        while (b0 != 0u) {
+            uint bit = uint(findLSB(b0));
+            b0 &= b0 - 1u;
+            uint k = kbase0 + bit;
+            float xv = mlp[k];
+            uint pk = nib[nib_og_base + k * 16u];
+            a0 = fma(xv, fma(float((pk >>  0u) & 0xFu), s0, m0), a0);
+            a1 = fma(xv, fma(float((pk >>  4u) & 0xFu), s1, m1), a1);
+            a2 = fma(xv, fma(float((pk >>  8u) & 0xFu), s2, m2), a2);
+            a3 = fma(xv, fma(float((pk >> 12u) & 0xFu), s3, m3), a3);
+            a4 = fma(xv, fma(float((pk >> 16u) & 0xFu), s4, m4), a4);
+            a5 = fma(xv, fma(float((pk >> 20u) & 0xFu), s5, m5), a5);
+            a6 = fma(xv, fma(float((pk >> 24u) & 0xFu), s6, m6), a6);
+            a7 = fma(xv, fma(float((pk >> 28u) & 0xFu), s7, m7), a7);
+        }
+        uint kbase1 = kbase0 + 64u;
+        while (b1 != 0u) {
+            uint bit = uint(findLSB(b1));
+            b1 &= b1 - 1u;
+            uint k = kbase1 + bit;
+            float xv = mlp[k];
+            uint pk = nib[nib_og_base + k * 16u];
+            a0 = fma(xv, fma(float((pk >>  0u) & 0xFu), s0, m0), a0);
+            a1 = fma(xv, fma(float((pk >>  4u) & 0xFu), s1, m1), a1);
+            a2 = fma(xv, fma(float((pk >>  8u) & 0xFu), s2, m2), a2);
+            a3 = fma(xv, fma(float((pk >> 12u) & 0xFu), s3, m3), a3);
+            a4 = fma(xv, fma(float((pk >> 16u) & 0xFu), s4, m4), a4);
+            a5 = fma(xv, fma(float((pk >> 20u) & 0xFu), s5, m5), a5);
+            a6 = fma(xv, fma(float((pk >> 24u) & 0xFu), s6, m6), a6);
+            a7 = fma(xv, fma(float((pk >> 28u) & 0xFu), s7, m7), a7);
+        }
+    }
+
+    if (pc.stats_on != 0u && og == 0u && p == 0u) {
+        atomicAdd(stats[0], my_skip);
+        if (tid == 0u) atomicAdd(stats[1], pc.IN);
+    }
+
+    uint ol = p * 8u;
+    red[half_id][ol + 0u] = a0;
+    red[half_id][ol + 1u] = a1;
+    red[half_id][ol + 2u] = a2;
+    red[half_id][ol + 3u] = a3;
+    red[half_id][ol + 4u] = a4;
+    red[half_id][ol + 5u] = a5;
+    red[half_id][ol + 6u] = a6;
+    red[half_id][ol + 7u] = a7;
+    barrier();
+
+    if (tid < 128u) {
+        float sum = 0.0f;
+        for (uint h = 0u; h < 16u; ++h) sum += red[h][tid];
+        y[og * 128u + tid] = sum;
+    }
+}

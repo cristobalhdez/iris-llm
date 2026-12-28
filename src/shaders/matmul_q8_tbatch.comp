@@ -1,0 +1,102 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Q8_0 batched-T decode/verify matvec: T<=8 tokens reuse weight words.
+// WG=256 (8 waves); one wave/output row; 4 blocks concurrently (m=lane>>3, w=lane&7).
+// Shared activation chunk (T x 4 blocks x 8 words); sequential block-order fma flush per token.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Wb { uint wgt[]; };
+layout(std430, binding = 1) readonly buffer Xb { uint xq[]; };
+layout(std430, binding = 2) writeonly buffer Yb { float y[]; };
+layout(push_constant) uniform PC { uint T; uint IN; uint OUT; float yscale; } pc;
+const uint TMAX = 8u;
+shared uint sX[TMAX * 4u * 8u];
+shared uint sXS[TMAX * 4u];
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+#define Q8_SUM(K, SV) \
+    SV = 0; \
+    if (pc.T > K && validg) SV = dotPacked4x8EXT(int(wv), int(sX[(K * 4u + m) * 8u + w]));
+#define Q8_RED(K, SV) \
+    if (pc.T > K) { \
+        int v_ = SV; \
+        v_ += int(subgroupShuffle(v_, lane ^ 1u)); \
+        v_ += int(subgroupShuffle(v_, lane ^ 2u)); \
+        v_ += int(subgroupShuffle(v_, lane ^ 4u)); \
+        SV = v_; \
+    }
+#define Q8_FLUSH(K, SV, AV) \
+    if (pc.T > K && gb + gi < nb) { \
+        int U_ = subgroupShuffle(SV, 8u * gi); \
+        uint xs_ = sXS[K * 4u + gi]; \
+        float dx_ = f16_to_f32(xs_ & 0xFFFFu); \
+        AV = fma(float(U_), dw_ * dx_, AV); \
+    }
+#define Q8_FINAL_WRITE(K, AV) if (pc.T > K && lane == 0u) y[K * pc.OUT + o] = AV * pc.yscale;
+void main() {
+    if (pc.T > 8u) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint o = gl_WorkGroupID.x * 8u + wave;
+    uint nb = pc.IN >> 5u;
+    uint m = lane >> 3u;
+    uint w = lane & 7u;
+    bool valid_o = o < pc.OUT;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint gb = 0u; gb < nb; gb += 4u) {
+        uint chunk = min(4u, nb - gb);
+        uint total_words = pc.T * chunk * 8u;
+        for (uint vi = tid; vi < total_words; vi += 256u) {
+            uint t = vi / (chunk * 8u);
+            uint rem = vi - t * chunk * 8u;
+            uint gl = rem >> 3u;
+            uint ww = rem & 7u;
+            uint b = gb + gl;
+            sX[(t * 4u + gl) * 8u + ww] = xq[(t * nb + b) * 9u + 1u + ww];
+        }
+        for (uint idx = tid; idx < pc.T * chunk; idx += 256u) {
+            uint t = idx / chunk;
+            uint gl = idx - t * chunk;
+            uint b = gb + gl;
+            sXS[t * 4u + gl] = xq[(t * nb + b) * 9u] & 0xFFFFu;
+        }
+        barrier();
+        bool validg = m < chunk;
+        uint wv = 0u;
+        uint wm = 0u;
+        if (valid_o && validg) {
+            uint b = gb + m;
+            wv = wgt[(o * nb + b) * 9u + 1u + w];
+            if (w == 0u) wm = wgt[(o * nb + b) * 9u];
+        }
+        int s0, s1, s2, s3, s4, s5, s6, s7;
+        Q8_SUM(0u, s0) Q8_SUM(1u, s1) Q8_SUM(2u, s2) Q8_SUM(3u, s3)
+        Q8_SUM(4u, s4) Q8_SUM(5u, s5) Q8_SUM(6u, s6) Q8_SUM(7u, s7)
+        Q8_RED(0u, s0) Q8_RED(1u, s1) Q8_RED(2u, s2) Q8_RED(3u, s3)
+        Q8_RED(4u, s4) Q8_RED(5u, s5) Q8_RED(6u, s6) Q8_RED(7u, s7)
+        float dw_ = f16_to_f32(wm & 0xFFFFu);
+        for (uint gi = 0u; gi < 4u; ++gi) {
+            if (gb + gi < nb) {
+                uint wms = subgroupShuffle(wm, 8u * gi);
+                dw_ = f16_to_f32(wms & 0xFFFFu);
+                Q8_FLUSH(0u, s0, a0) Q8_FLUSH(1u, s1, a1) Q8_FLUSH(2u, s2, a2) Q8_FLUSH(3u, s3, a3)
+                Q8_FLUSH(4u, s4, a4) Q8_FLUSH(5u, s5, a5) Q8_FLUSH(6u, s6, a6) Q8_FLUSH(7u, s7, a7)
+            }
+        }
+        barrier();
+    }
+    if (valid_o) {
+        Q8_FINAL_WRITE(0u, a0) Q8_FINAL_WRITE(1u, a1) Q8_FINAL_WRITE(2u, a2) Q8_FINAL_WRITE(3u, a3)
+        Q8_FINAL_WRITE(4u, a4) Q8_FINAL_WRITE(5u, a5) Q8_FINAL_WRITE(6u, a6) Q8_FINAL_WRITE(7u, a7)
+    }
+}

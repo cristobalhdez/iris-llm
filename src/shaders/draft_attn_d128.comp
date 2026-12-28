@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// DFlash draft non-causal SWA attention: one wave32 per (token t, query head h); head_dim=128, 4 dims/lane.
+// Queries qpos=pos0+t; context keys p in [max(0,qpos-swa+1), pos0) from f16 draft KV; noise block keys
+// k=0..T-1 at positions pos0+k all visible (causal=false). Standard SWA mask is qpos-keypos < swa.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Qb { vec4 q4[]; };     // [T,NH,D/4] f32
+layout(std430, binding = 1) readonly buffer CK { uint ck[]; };      // f16 [seq, NKV, D]
+layout(std430, binding = 2) readonly buffer CV { uint cv[]; };      // f16 [seq, NKV, D]
+layout(std430, binding = 3) readonly buffer NK { vec4 nk[]; };      // [T, NKV, D/4] f32 noise K
+layout(std430, binding = 4) readonly buffer NV { vec4 nv[]; };      // [T, NKV, D/4] f32 noise V
+layout(std430, binding = 5) writeonly buffer Ob { vec4 o4[]; };     // [T, NH, D/4] f32
+layout(push_constant) uniform PC {
+    uint T; uint NH; uint NKV; uint seq_ctx; uint pos0; uint swa; float scale;
+} pc;
+const uint D = 128u;
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+float dot4_sub(vec4 a, vec4 b) {
+    float s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 16u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 8u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 4u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 2u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 1u));
+    return s;
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint task = gl_WorkGroupID.x * 8u + wave;
+    uint total = pc.T * pc.NH;
+    if (task >= total) return;
+    uint t = task / pc.NH;
+    uint h = task % pc.NH;
+    uint gqa = pc.NH / pc.NKV;
+    uint kh = h / gqa;
+    uint qpos = pc.pos0 + t;
+    vec4 q = q4[(t * pc.NH + h) * (D / 4u) + lane];
+    float m = -1e30f;
+    float l = 0.0f;
+    vec4 acc = vec4(0.0);
+    uint p_lo = 0u;
+    if (qpos + 1u > pc.swa) p_lo = qpos + 1u - pc.swa;
+    // context keys
+    for (uint p = p_lo; p < pc.seq_ctx && p < pc.pos0; ++p) {
+        uint elem = (p * pc.NKV + kh) * D + lane * 4u;
+        uint word = elem >> 1u;
+        uint wk = ck[word]; uint wk2 = ck[word + 1u];
+        uint wv = cv[word]; uint wv2 = cv[word + 1u];
+        vec4 k = vec4(f16_to_f32(wk & 0xFFFFu), f16_to_f32(wk >> 16u),
+                      f16_to_f32(wk2 & 0xFFFFu), f16_to_f32(wk2 >> 16u));
+        vec4 v = vec4(f16_to_f32(wv & 0xFFFFu), f16_to_f32(wv >> 16u),
+                      f16_to_f32(wv2 & 0xFFFFu), f16_to_f32(wv2 >> 16u));
+        float s = dot4_sub(q, k) * pc.scale;
+        float mn = max(m, s);
+        float alpha = exp(m - mn);
+        float pweight = exp(s - mn);
+        l = l * alpha + pweight;
+        acc = acc * alpha + v * pweight;
+        m = mn;
+    }
+    // noise block keys (all visible within block; non-causal)
+    for (uint kt = 0u; kt < pc.T; ++kt) {
+        vec4 kk = nk[(kt * pc.NKV + kh) * (D / 4u) + lane];
+        vec4 vv = nv[(kt * pc.NKV + kh) * (D / 4u) + lane];
+        float s = dot4_sub(q, kk) * pc.scale;
+        float mn = max(m, s);
+        float alpha = exp(m - mn);
+        float pweight = exp(s - mn);
+        l = l * alpha + pweight;
+        acc = acc * alpha + vv * pweight;
+        m = mn;
+    }
+    float inv = l > 0.0f ? (1.0f / l) : 0.0f;
+    o4[(t * pc.NH + h) * (D / 4u) + lane] = acc * inv;
+}

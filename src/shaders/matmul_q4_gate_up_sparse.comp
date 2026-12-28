@@ -1,0 +1,215 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// IRIS_MLP_GATE_UP_FUSED=1 fused T=1 decode gate + sparse-UP GEMV (Q4 affine G=128).
+// One dispatch per MLP layer replaces the unfused pair (w.gate matvec -> cmd.barrier()
+// -> matmul_q4_sparse_up w.up matvec), deleting the per-layer gate->up barrier.
+//   bindings 0/1: w.gate nib4 + w.gate meta plane
+//   bindings 2/3: w.up   nib4 + w.up   meta plane
+//   binding 4/5 : Q4 activation row (xq4_data + xmeta) — staged once, shared by both GEMVs
+//   binding 6   : writeonly b_up  (up GEMV output, layout [T, OUT])
+//   binding 7   : writeonly b_gate(gate GEMV output, layout [T, OUT]) — still written so the
+//                 downstream gelu_mul* sees the bit-exact gate activations (b_gate has no
+//                 other producer in this path)
+//   binding 8   : skip stats (stats[0]=waves skipped, stats[1]=waves owned)
+// Bit-exactness contract (exact_zero=1): the gate GEMV loop below is a verbatim copy of
+// matmul_q4.comp's (the exact kernel the unfused T=1 w.gate dispatch runs, scalar tiled or
+// rowmajor), so acc_g * yscale is bit-identical to the b_gate[o] the unfused path stores.
+// The wave-uniform skip predicate therefore evaluates the same bits, and the up GEMV loop
+// is a verbatim copy of matmul_q4_sparse_up.comp's, so Y matches the unfused pair exactly,
+// including +0.0f writes for skipped rows. No subgroup op or WG barrier is in flight at
+// the early-out branch; the only barrier() is the shared-memory staging barrier.
+// Approx mode (exact_zero=0, IRIS_SPARSE_UP_EPS=<float>): analytic tanh-gelu threshold
+// |gelu(g)| <= eps, quality gated externally (same contract as IRIS_SPARSE_UP_GATE).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WGNib { uvec4 gnib4[]; };
+layout(std430, binding = 1) readonly buffer WGM { uint gmeta[]; };
+layout(std430, binding = 2) readonly buffer WUNib { uvec4 unib4[]; };
+layout(std430, binding = 3) readonly buffer WUM { uint umeta[]; };
+layout(std430, binding = 4) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 5) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 6) writeonly buffer Y { float y[]; };
+layout(std430, binding = 7) writeonly buffer GATE { float gate[]; };
+layout(std430, binding = 8) buffer Stats { uint stats[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+    uint meta_g_off;     // word offset of w.gate meta plane inside gate buffer
+    uint meta_u_off;     // word offset of w.up meta plane inside up buffer
+    uint meta_stride_w;  // weight meta row stride in words (both tensors share it)
+    uint tiled;
+    float eps;
+    uint exact_zero;
+    uint stats_on;
+} pc;
+
+const uint MAXG = 80u;       // supports IN <= 10240
+shared uint sX[MAXG * 33u];
+shared uint sXM[MAXG];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint o = gl_WorkGroupID.x * 8u + wave;
+    uint t = gl_WorkGroupID.y;
+    if (t >= pc.T) return;
+    uint ng = pc.IN >> 7u;
+    uint row_x_u4 = pc.IN >> 4u;
+    // Stage activation row t in shared (padded group stride 33 words)
+    for (uint vi = tid; vi < row_x_u4; vi += 256u) {
+        uvec4 v = xd4[t * row_x_u4 + vi];
+        uint g = vi >> 3u;
+        uint sub = vi & 7u;
+        uint base = g * 33u + sub * 4u;
+        sX[base + 0u] = v.x;
+        sX[base + 1u] = v.y;
+        sX[base + 2u] = v.z;
+        sX[base + 3u] = v.w;
+    }
+    if (tid < ng) sXM[tid] = xmeta[t * ng + tid];
+    barrier();
+    if (o >= pc.OUT) return;
+    if (pc.stats_on != 0u && lane == 0u) atomicAdd(stats[1], 1u);
+
+    uint myg = lane >> 2u;
+    uint j = lane & 3u;
+    uint row_nib_u4 = pc.IN >> 5u;
+
+    // ---- gate GEMV: verbatim matmul_q4.comp accumulation order ----
+    float accg = 0.0f;
+    for (uint gb = 0u; gb < ng; gb += 8u) {
+        uint g = gb + myg;
+        int sum = 0;
+        uint wm = 0u;
+        uint am = 0u;
+        if (g < ng) {
+            uvec4 w4 = (pc.tiled != 0u) ? gnib4[(((o >> 6u) * ng + g) * 64u + (o & 63u)) * 4u + j] : gnib4[o * row_nib_u4 + g * 4u + j];
+            uint wb0 = w4.x & 0x0F0F0F0Fu;
+            uint wb1 = (w4.x >> 4u) & 0x0F0F0F0Fu;
+            uint wb2 = w4.y & 0x0F0F0F0Fu;
+            uint wb3 = (w4.y >> 4u) & 0x0F0F0F0Fu;
+            uint wb4 = w4.z & 0x0F0F0F0Fu;
+            uint wb5 = (w4.z >> 4u) & 0x0F0F0F0Fu;
+            uint wb6 = w4.w & 0x0F0F0F0Fu;
+            uint wb7 = (w4.w >> 4u) & 0x0F0F0F0Fu;
+            uint ab = g * 33u + j * 8u;
+            uint a0 = sX[ab + 0u]; uint a1 = sX[ab + 1u]; uint a2 = sX[ab + 2u]; uint a3 = sX[ab + 3u];
+            uint a4 = sX[ab + 4u]; uint a5 = sX[ab + 5u]; uint a6 = sX[ab + 6u]; uint a7 = sX[ab + 7u];
+            sum = dotPacked4x8EXT(int(wb0), int(a0)) + dotPacked4x8EXT(int(wb1), int(a1)) +
+                  dotPacked4x8EXT(int(wb2), int(a2)) + dotPacked4x8EXT(int(wb3), int(a3)) +
+                  dotPacked4x8EXT(int(wb4), int(a4)) + dotPacked4x8EXT(int(wb5), int(a5)) +
+                  dotPacked4x8EXT(int(wb6), int(a6)) + dotPacked4x8EXT(int(wb7), int(a7));
+            if (j == 0u) {
+                wm = gmeta[pc.meta_g_off + o * pc.meta_stride_w + g];
+                am = sXM[g];
+            }
+        }
+        uint baseLane = lane & ~3u;
+        uint jx = lane & 3u;
+        sum += subgroupShuffle(sum, baseLane + (jx ^ 1u));
+        sum += subgroupShuffle(sum, baseLane + (jx ^ 2u));
+        [[unroll]] for (uint gi = 0u; gi < 8u; ++gi) {
+            if (gb + gi < ng) {
+                int U = subgroupShuffle(sum, 4u * gi);
+                uint wmg = subgroupShuffle(wm, 4u * gi);
+                uint amg = subgroupShuffle(am, 4u * gi);
+                float s = f16_to_f32(wmg & 0xFFFFu);
+                float m = f16_to_f32(wmg >> 16u);
+                float dx = f16_to_f32(amg & 0xFFFFu);
+                int Sx = int(amg >> 16u);
+                if (Sx >= 32768) Sx -= 65536;
+                float sd = s * dx;
+                float md = m * dx;
+                accg = fma(float(U), sd, accg);
+                accg = fma(float(Sx), md, accg);
+            }
+        }
+    }
+    float gval = accg * pc.yscale;
+    if (lane == 0u) gate[t * pc.OUT + o] = gval;
+
+    // ---- gate-predicated wave-uniform early-out (before any w.up row read) ----
+    bool skip = false;
+    if (pc.exact_zero != 0u) {
+        // Downstream gelu_table() returns exactly 0.0f here -> gelu(g)*up == 0.
+        skip = (gval <= -10.0f);
+    } else {
+        float x2 = gval * gval;
+        float gv = (gval <= -10.0f) ? 0.0f
+                 : ((gval >= 10.0f) ? gval
+                 : 0.5f * gval * (1.0f + tanh(0.79788456080286536f * gval * (1.0f + 0.044715f * x2))));
+        skip = (abs(gv) <= pc.eps);
+    }
+    if (skip) {
+        if (pc.stats_on != 0u && lane == 0u) atomicAdd(stats[0], 1u);
+        if (lane == 0u) y[t * pc.OUT + o] = 0.0f;
+        return;
+    }
+
+    // ---- up GEMV: verbatim matmul_q4_sparse_up.comp accumulation order ----
+    float acc = 0.0f;
+    for (uint gb = 0u; gb < ng; gb += 8u) {
+        uint g = gb + myg;
+        int sum = 0;
+        uint wm = 0u;
+        uint am = 0u;
+        if (g < ng) {
+            uvec4 w4 = (pc.tiled != 0u) ? unib4[(((o >> 6u) * ng + g) * 64u + (o & 63u)) * 4u + j] : unib4[o * row_nib_u4 + g * 4u + j];
+            uint wb0 = w4.x & 0x0F0F0F0Fu;
+            uint wb1 = (w4.x >> 4u) & 0x0F0F0F0Fu;
+            uint wb2 = w4.y & 0x0F0F0F0Fu;
+            uint wb3 = (w4.y >> 4u) & 0x0F0F0F0Fu;
+            uint wb4 = w4.z & 0x0F0F0F0Fu;
+            uint wb5 = (w4.z >> 4u) & 0x0F0F0F0Fu;
+            uint wb6 = w4.w & 0x0F0F0F0Fu;
+            uint wb7 = (w4.w >> 4u) & 0x0F0F0F0Fu;
+            uint ab = g * 33u + j * 8u;
+            uint a0 = sX[ab + 0u]; uint a1 = sX[ab + 1u]; uint a2 = sX[ab + 2u]; uint a3 = sX[ab + 3u];
+            uint a4 = sX[ab + 4u]; uint a5 = sX[ab + 5u]; uint a6 = sX[ab + 6u]; uint a7 = sX[ab + 7u];
+            sum = dotPacked4x8EXT(int(wb0), int(a0)) + dotPacked4x8EXT(int(wb1), int(a1)) +
+                  dotPacked4x8EXT(int(wb2), int(a2)) + dotPacked4x8EXT(int(wb3), int(a3)) +
+                  dotPacked4x8EXT(int(wb4), int(a4)) + dotPacked4x8EXT(int(wb5), int(a5)) +
+                  dotPacked4x8EXT(int(wb6), int(a6)) + dotPacked4x8EXT(int(wb7), int(a7));
+            if (j == 0u) {
+                wm = umeta[pc.meta_u_off + o * pc.meta_stride_w + g];
+                am = sXM[g];
+            }
+        }
+        uint baseLane = lane & ~3u;
+        uint jx = lane & 3u;
+        sum += subgroupShuffle(sum, baseLane + (jx ^ 1u));
+        sum += subgroupShuffle(sum, baseLane + (jx ^ 2u));
+        [[unroll]] for (uint gi = 0u; gi < 8u; ++gi) {
+            if (gb + gi < ng) {
+                int U = subgroupShuffle(sum, 4u * gi);
+                uint wmg = subgroupShuffle(wm, 4u * gi);
+                uint amg = subgroupShuffle(am, 4u * gi);
+                float s = f16_to_f32(wmg & 0xFFFFu);
+                float m = f16_to_f32(wmg >> 16u);
+                float dx = f16_to_f32(amg & 0xFFFFu);
+                int Sx = int(amg >> 16u);
+                if (Sx >= 32768) Sx -= 65536;
+                float sd = s * dx;
+                float md = m * dx;
+                acc = fma(float(U), sd, acc);
+                acc = fma(float(Sx), md, acc);
+            }
+        }
+    }
+    if (lane == 0u) y[t * pc.OUT + o] = acc * pc.yscale;
+}

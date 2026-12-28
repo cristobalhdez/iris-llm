@@ -1,0 +1,3 @@
+#version 450
+#define DEC_ATTN_D 512u
+#include "decode_attn_common.glsl"

@@ -1,0 +1,52 @@
+#version 450
+// Batched scalar-order f32 x bf16_round(X) matmul: T<=8 tokens share each weight load; per-token
+// accumulation and shared reduction tree are bit-identical to matmul_f32 scalar (grid out x T).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint T; uint IN; uint OUT; float yscale; } pc;
+const uint TMAX = 8u;
+shared float sh[TMAX * 256u];
+float bf16_round(float v) {
+    uint u = floatBitsToUint(v);
+    uint r = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    return uintBitsToFloat(r);
+}
+#define ACC_T(K, AV) if (pc.T > K) AV += wv * bf16_round(x[(K * pc.IN) + k]);
+void main() {
+    uint o = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+    for (uint k = tid; k < pc.IN; k += 256u) {
+        float wv = w[o * pc.IN + k];
+        ACC_T(0u, a0) ACC_T(1u, a1) ACC_T(2u, a2) ACC_T(3u, a3)
+        ACC_T(4u, a4) ACC_T(5u, a5) ACC_T(6u, a6) ACC_T(7u, a7)
+    }
+    if (pc.T > 0u) sh[0u * 256u + tid] = a0;
+    if (pc.T > 1u) sh[1u * 256u + tid] = a1;
+    if (pc.T > 2u) sh[2u * 256u + tid] = a2;
+    if (pc.T > 3u) sh[3u * 256u + tid] = a3;
+    if (pc.T > 4u) sh[4u * 256u + tid] = a4;
+    if (pc.T > 5u) sh[5u * 256u + tid] = a5;
+    if (pc.T > 6u) sh[6u * 256u + tid] = a6;
+    if (pc.T > 7u) sh[7u * 256u + tid] = a7;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        for (uint K = 0u; K < TMAX; ++K) {
+            if (pc.T > K && tid < s) sh[K * 256u + tid] += sh[K * 256u + tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        float ys = pc.yscale;
+        if (pc.T > 0u) y[0u * pc.OUT + o] = sh[0u * 256u] * ys;
+        if (pc.T > 1u) y[1u * pc.OUT + o] = sh[1u * 256u] * ys;
+        if (pc.T > 2u) y[2u * pc.OUT + o] = sh[2u * 256u] * ys;
+        if (pc.T > 3u) y[3u * pc.OUT + o] = sh[3u * 256u] * ys;
+        if (pc.T > 4u) y[4u * pc.OUT + o] = sh[4u * 256u] * ys;
+        if (pc.T > 5u) y[5u * pc.OUT + o] = sh[5u * 256u] * ys;
+        if (pc.T > 6u) y[6u * pc.OUT + o] = sh[6u * 256u] * ys;
+        if (pc.T > 7u) y[7u * pc.OUT + o] = sh[7u * 256u] * ys;
+    }
+}

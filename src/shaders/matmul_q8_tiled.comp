@@ -1,0 +1,121 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Tiled Q8 x Q8 prefill GEMM (v1): Y[t,o] = yscale * sum_blocks (dw*dx) * sum_i wq*xq
+// Tile: BM=128 tokens x BN=32 outputs, K chunk = 4 Q8 blocks (128 values), 256 threads.
+// Shared row stride padded to 37 words to avoid 4-way bank conflicts.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer XQ { uvec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+} pc;
+
+const uint BM = 128u;
+const uint BN = 32u;
+const uint KB = 4u;
+const uint SHROW = 37u;
+shared uint sx[BM * SHROW];
+shared uint sw[BN * SHROW];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16;
+    uint exp = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        float v = float(mant) * (1.0 / 16777216.0);
+        return (sign != 0u) ? -v : v;
+    }
+    if (exp == 31u) return uintBitsToFloat(sign | 0x7F800000u | (mant << 13));
+    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tx = tid & 7u;
+    uint ty = tid >> 3u;
+    uint o0 = gl_WorkGroupID.x * BN;
+    uint tbase = gl_WorkGroupID.y * BM;
+    uint nb = pc.IN >> 5;
+    uint ktiles = nb / KB;
+    uint row_words = nb * 9u;
+
+    float acc[4][4];
+    [[unroll]] for (int t = 0; t < 4; ++t)
+        [[unroll]] for (int o = 0; o < 4; ++o) acc[t][o] = 0.0;
+
+    for (uint kt = 0u; kt < ktiles; ++kt) {
+        uint kstart = kt * KB;
+        for (uint idx = tid; idx < BM * 9u + BN * 9u; idx += 256u) {
+            uvec4 v = uvec4(0u, 0u, 0u, 0u);
+            uint dst;
+            if (idx < BM * 9u) {
+                uint row = idx / 9u;
+                uint c = idx % 9u;
+                uint t = tbase + row;
+                if (t < pc.T) {
+                    uint src = (t * row_words + kstart * 9u) / 4u + c;
+                    v = x4[src];
+                }
+                dst = row * SHROW + c * 4u;
+                sx[dst + 0u] = v.x; sx[dst + 1u] = v.y; sx[dst + 2u] = v.z; sx[dst + 3u] = v.w;
+            } else {
+                uint j = idx - BM * 9u;
+                uint row = j / 9u;
+                uint c = j % 9u;
+                uint orow = o0 + row;
+                if (orow < pc.OUT) {
+                    uint src = (orow * row_words + kstart * 9u) / 4u + c;
+                    v = w4[src];
+                }
+                dst = row * SHROW + c * 4u;
+                sw[dst + 0u] = v.x; sw[dst + 1u] = v.y; sw[dst + 2u] = v.z; sw[dst + 3u] = v.w;
+            }
+        }
+        barrier();
+        if (tbase + ty * 4u < pc.T) {
+            for (uint b = 0u; b < KB; ++b) {
+                uint ww[4][9];
+                float dw[4];
+                [[unroll]] for (uint oo = 0u; oo < 4u; ++oo) {
+                    uint wb = ((tx * 4u + oo) * SHROW) + b * 9u;
+                    [[unroll]] for (uint k = 0u; k < 9u; ++k) ww[oo][k] = sw[wb + k];
+                    dw[oo] = f16_to_f32(ww[oo][0] & 0xFFFFu);
+                }
+                [[unroll]] for (uint tt = 0u; tt < 4u; ++tt) {
+                    if (tbase + ty * 4u + tt < pc.T) {
+                        uint xb = ((ty * 4u + tt) * SHROW) + b * 9u;
+                        uint xw[9];
+                        [[unroll]] for (uint k = 0u; k < 9u; ++k) xw[k] = sx[xb + k];
+                        float dx = f16_to_f32(xw[0] & 0xFFFFu);
+                        [[unroll]] for (uint oo = 0u; oo < 4u; ++oo) {
+                            int s0 = 0, s1 = 0;
+                            [[unroll]] for (uint j = 0u; j < 8u; j += 2u) {
+                                s0 += dotPacked4x8EXT(int(ww[oo][j + 1u]), int(xw[j + 1u]));
+                                s1 += dotPacked4x8EXT(int(ww[oo][j + 2u]), int(xw[j + 2u]));
+                            }
+                            acc[tt][oo] += float(s0 + s1) * (dw[oo] * dx);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tbase + ty * 4u < pc.T) {
+        [[unroll]] for (uint tt = 0u; tt < 4u; ++tt) {
+            uint t = tbase + ty * 4u + tt;
+            if (t >= pc.T) continue;
+            [[unroll]] for (uint oo = 0u; oo < 4u; ++oo) {
+                uint o = o0 + tx * 4u + oo;
+                if (o < pc.OUT) y[t * pc.OUT + o] = acc[tt][oo] * pc.yscale;
+            }
+        }
+    }
+}

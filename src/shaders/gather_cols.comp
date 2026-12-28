@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer IDX { uint idx[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint T; uint IN; uint K; uint Kpad; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.T * pc.Kpad;
+    if (i >= total) return;
+    uint t = i / pc.Kpad;
+    uint k = i % pc.Kpad;
+    float v = 0.0;
+    if (k < pc.K) {
+        uint w = idx[k >> 1u];
+        uint id = (w >> (16u * (k & 1u))) & 0xFFFFu;
+        v = x[t * pc.IN + id];
+    }
+    y[i] = v;
+}

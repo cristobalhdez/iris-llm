@@ -1,0 +1,36 @@
+#version 450
+// Y[t,o] = yscale * sum_k W[o,k] * bf16_round(X[t,k])  (ggml BF16 x F32 semantics; W is bf16-exact)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+} pc;
+shared float sh[256];
+
+float bf16_round(float v) {
+    uint u = floatBitsToUint(v);
+    uint r = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    return uintBitsToFloat(r);
+}
+
+void main() {
+    uint o = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint k = tid; k < pc.IN; k += 256) {
+        acc += w[o * pc.IN + k] * bf16_round(x[t * pc.IN + k]);
+    }
+    sh[tid] = acc;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    if (tid == 0) y[t * pc.OUT + o] = sh[0] * pc.yscale;
+}

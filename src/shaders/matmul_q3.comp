@@ -1,0 +1,129 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// Q3 affine G=128 decode matvec (IRIS v2, opt-in IRIS_FWHT_Q3): consumes the same
+// quantize_q4_act split activation planes (int8 codes 4/word + per 128-group meta
+// low16 f16 d_x / high16 int16 S_x) but decodes 52 B Q3_AFFINE_G128 weight blocks:
+// word0 = fp16 s (low16) | fp16 m (high16); words 1..12 = 128 3-bit weights as a
+// contiguous little-endian bitstream (block-local value v at bit 3*v, straddling
+// word boundaries only at shifts 30/31 — mirrors unpack_q3_u128 in
+// src/iris_format.hpp exactly; within a 32-value chunk the straddle partner word is
+// always inside the chunk's 3-word window, so no out-of-bounds reads).
+// Y[t,o] = yscale * sum_groups (fma(U, s*d_x) then fma(S_x, m*d_x)) — same pinned
+// accumulation order as matmul_q4.comp (per-chunk int MACs are exact; int sums are
+// order-independent), so the CPU reference in selftest_q3 matches bit-for-bit.
+// WG=256 (8 wave32); one wave computes one output row (8 rows/WG), grid=(ceil(OUT/8), T, 1).
+// Lane l -> group g=gb+(l>>2) (8 groups per K iteration), chunk j=l&3 (32 weights/32 activations).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WQ3 { uint w3[]; };
+layout(std430, binding = 1) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 2) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+} pc;
+
+const uint MAXG = 80u;       // supports IN <= 10240
+shared uint sX[MAXG * 33u];
+shared uint sXM[MAXG];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint o = gl_WorkGroupID.x * 8u + wave;
+    uint t = gl_WorkGroupID.y;
+    if (t >= pc.T) return;
+    uint ng = pc.IN >> 7u;
+    uint row_x_u4 = pc.IN >> 4u;
+    // Stage activation row t in shared (padded group stride 33 words) — identical to matmul_q4.comp
+    for (uint vi = tid; vi < row_x_u4; vi += 256u) {
+        uvec4 v = xd4[t * row_x_u4 + vi];
+        uint g = vi >> 3u;
+        uint sub = vi & 7u;
+        uint base = g * 33u + sub * 4u;
+        sX[base + 0u] = v.x;
+        sX[base + 1u] = v.y;
+        sX[base + 2u] = v.z;
+        sX[base + 3u] = v.w;
+    }
+    if (tid < ng) sXM[tid] = xmeta[t * ng + tid];
+    barrier();
+    if (o >= pc.OUT) return;
+
+    uint myg = lane >> 2u;
+    uint j = lane & 3u;
+    uint wrow = o * ng * 13u; // word offset of output row o's first 52 B block
+    float acc = 0.0f;
+    for (uint gb = 0u; gb < ng; gb += 8u) {
+        uint g = gb + myg;
+        int sum = 0;
+        uint wm = 0u;
+        uint am = 0u;
+        if (g < ng) {
+            uint wbase = wrow + g * 13u;
+            uint u0 = w3[wbase + 1u + 3u * j + 0u];
+            uint u1 = w3[wbase + 1u + 3u * j + 1u];
+            uint u2 = w3[wbase + 1u + 3u * j + 2u];
+            uint ab = g * 33u + j * 8u;
+            uint aw[8];
+            aw[0] = sX[ab + 0u]; aw[1] = sX[ab + 1u]; aw[2] = sX[ab + 2u]; aw[3] = sX[ab + 3u];
+            aw[4] = sX[ab + 4u]; aw[5] = sX[ab + 5u]; aw[6] = sX[ab + 6u]; aw[7] = sX[ab + 7u];
+            // chunk j = weights 32j..32j+31 x activations 32j..32j+31 (exact int MACs)
+            for (uint v = 0u; v < 32u; ++v) {
+                uint bit = 3u * v;
+                uint wi = bit >> 5u;
+                uint sh = bit & 31u;
+                uint lo = (wi == 0u) ? u0 : ((wi == 1u) ? u1 : u2);
+                uint val = lo >> sh;
+                if (sh >= 30u) {
+                    uint hi = (wi == 0u) ? u1 : u2;
+                    val |= hi << (32u - sh);
+                }
+                uint wq = val & 7u;
+                uint awbits = (aw[v >> 2u] >> (8u * (v & 3u))) & 0xFFu;
+                int aq = (awbits >= 128u) ? int(awbits) - 256 : int(awbits);
+                sum += aq * int(wq);
+            }
+            if (j == 0u) {
+                wm = w3[wbase]; // low16 s, high16 m
+                am = sXM[g];
+            }
+        }
+        uint baseLane = lane & ~3u;
+        uint jx = lane & 3u;
+        sum += subgroupShuffle(sum, baseLane + (jx ^ 1u));
+        sum += subgroupShuffle(sum, baseLane + (jx ^ 2u));
+        [[unroll]] for (uint gi = 0u; gi < 8u; ++gi) {
+            if (gb + gi < ng) {
+                int U = subgroupShuffle(sum, 4u * gi);
+                uint wmg = subgroupShuffle(wm, 4u * gi);
+                uint amg = subgroupShuffle(am, 4u * gi);
+                float s = f16_to_f32(wmg & 0xFFFFu);
+                float m = f16_to_f32(wmg >> 16u);
+                float dx = f16_to_f32(amg & 0xFFFFu);
+                int Sx = int(amg >> 16u);
+                if (Sx >= 32768) Sx -= 65536;
+                float sd = s * dx;
+                float md = m * dx;
+                acc = fma(float(U), sd, acc);
+                acc = fma(float(Sx), md, acc);
+            }
+        }
+    }
+    if (lane == 0u) y[t * pc.OUT + o] = acc * pc.yscale;
+}

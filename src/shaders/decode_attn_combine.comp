@@ -1,0 +1,33 @@
+#version 450
+// Combine split-KV decode attention partials: O[h,d] = sum_s po_s[h,d]*exp(m_s-m) / sum_s l_s*exp(m_s-m)
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer PO { vec4 po4[]; };
+layout(std430, binding = 1) readonly buffer PML { vec2 pml[]; };
+layout(std430, binding = 2) writeonly buffer OUT { vec4 o4[]; };
+layout(push_constant) uniform PC { uint splits; uint NH; uint D; uint out_t; } pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint d4 = pc.D >> 2u;
+    float m = -1e30f;
+    for (uint s = 0u; s < pc.splits; ++s) {
+        float ms = pml[s * pc.NH + h].x;
+        if (ms > m) m = ms;
+    }
+    float l = 0.0f;
+    for (uint s = 0u; s < pc.splits; ++s) {
+        vec2 ml = pml[s * pc.NH + h];
+        l += ml.y * exp(ml.x - m);
+    }
+    float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (uint idx = tid; idx < d4; idx += 128u) {
+        vec4 acc = vec4(0.0f);
+        for (uint s = 0u; s < pc.splits; ++s) {
+            vec2 ml = pml[s * pc.NH + h];
+            float w = exp(ml.x - m);
+            acc += po4[(s * pc.NH + h) * d4 + idx] * w;
+        }
+        o4[(pc.out_t * pc.NH + h) * d4 + idx] = acc * inv;
+    }
+}

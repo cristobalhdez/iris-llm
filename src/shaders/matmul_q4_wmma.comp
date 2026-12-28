@@ -1,0 +1,195 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// Q4 affine G=128 prefill WMMA GEMM:
+//   Y[t,o] = yscale * sum_groups [ acc = fma(U, s*d_x, acc); acc = fma(S_x, m*d_x, acc) ]
+//   where U = sum_{128} q_i(int8 activation) * u_i(uint8 nibble 0..15), accumulated int32 over 8 K16 WMMAs.
+// WG=256 (8 wave32, 4 M x 2 N wave grid, 2x2 C fragments/wave); tile BM=128 tokens x BN=64 outputs.
+// N-inner grid: grid.x=ceil(OUT/64), grid.y=ceil(T/128); requires IN%128==0, OUT%64==0.
+// Single-buffered shared: sD[192 rows][36 u32 words] (A rows 0..127 int8 x32 words; B rows 128..191
+// unpacked uint8 0..15 x32 words; 4 pad words); scale planes sAD[128],sAS[128],sBS[64],sBM[64] floats.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WNib { uvec2 wn2[]; };
+layout(std430, binding = 1) readonly buffer WM { uint wmeta[]; };
+layout(std430, binding = 2) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 3) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+    uint meta_w_off;     // word offset of weight meta plane in weight buffer
+    uint meta_stride_w;  // weight meta row stride in words
+    uint tiled;
+} pc;
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint ROWS = 192u;
+const uint ROWV = 36u;
+shared uint sD[ROWS * ROWV];
+shared float sAD[BM];
+shared float sAS[BM];
+shared float sBS[BN];
+shared float sBM[BN];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+
+#define LOAD_GROUP(G) { \
+    uint _l8 = tid & 7u; \
+    [[unroll]] for (uint _p = 0u; _p < 6u; ++_p) { \
+        uint _row = _p * 32u + (tid >> 3u); \
+        bool _isA = _row < BM; \
+        if (_isA) { \
+            uint _t = gm * BM + _row; \
+            bool _valid = _t < pc.T; \
+            uvec4 _v = _valid ? xd4[_t * row_x_u4 + (G) * 8u + _l8] : uvec4(0u); \
+            sD[_row * ROWV + _l8 * 4u + 0u] = _v.x; \
+            sD[_row * ROWV + _l8 * 4u + 1u] = _v.y; \
+            sD[_row * ROWV + _l8 * 4u + 2u] = _v.z; \
+            sD[_row * ROWV + _l8 * 4u + 3u] = _v.w; \
+            if (_l8 == 0u) { \
+                uint _meta = _valid ? xmeta[_t * ng + (G)] : 0u; \
+                sAD[_row] = f16_to_f32(_meta & 0xFFFFu); \
+                int _S = int(_meta >> 16u); \
+                if (_S >= 32768) _S -= 65536; \
+                sAS[_row] = float(_S); \
+            } \
+        } else { \
+            uint _lr = _row - BM; \
+            uint _o = gn * BN + _lr; \
+            bool _valid = _o < pc.OUT; \
+            uvec2 _v2 = _valid ? ((pc.tiled != 0u) ? wn2[(((_o >> 6u) * ng + (G)) * 64u + (_o & 63u)) * 8u + _l8] : wn2[_o * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+            uint _a = _v2.x; \
+            uint _b = _v2.y; \
+            sD[_row * ROWV + _l8 * 4u + 0u] = _a & 0x0F0F0F0Fu; \
+            sD[_row * ROWV + _l8 * 4u + 1u] = (_a >> 4u) & 0x0F0F0F0Fu; \
+            sD[_row * ROWV + _l8 * 4u + 2u] = _b & 0x0F0F0F0Fu; \
+            sD[_row * ROWV + _l8 * 4u + 3u] = (_b >> 4u) & 0x0F0F0F0Fu; \
+            if (_l8 == 0u) { \
+                uint _mw = _valid ? wmeta[pc.meta_w_off + _o * pc.meta_stride_w + (G)] : 0u; \
+                sBS[_lr] = f16_to_f32(_mw & 0xFFFFu); \
+                sBM[_lr] = f16_to_f32(_mw >> 16u); \
+            } \
+        } \
+    } \
+}
+
+#define FLUSH_FRAG(M, N, CI, SC, MC) \
+    accf[M][N][0] = fma(float(CI[0]), (SC) * adx[0], accf[M][N][0]); \
+    accf[M][N][0] = fma(asx[0], (MC) * adx[0], accf[M][N][0]); \
+    accf[M][N][1] = fma(float(CI[1]), (SC) * adx[1], accf[M][N][1]); \
+    accf[M][N][1] = fma(asx[1], (MC) * adx[1], accf[M][N][1]); \
+    accf[M][N][2] = fma(float(CI[2]), (SC) * adx[2], accf[M][N][2]); \
+    accf[M][N][2] = fma(asx[2], (MC) * adx[2], accf[M][N][2]); \
+    accf[M][N][3] = fma(float(CI[3]), (SC) * adx[3], accf[M][N][3]); \
+    accf[M][N][3] = fma(asx[3], (MC) * adx[3], accf[M][N][3]); \
+    accf[M][N][4] = fma(float(CI[4]), (SC) * adx[4], accf[M][N][4]); \
+    accf[M][N][4] = fma(asx[4], (MC) * adx[4], accf[M][N][4]); \
+    accf[M][N][5] = fma(float(CI[5]), (SC) * adx[5], accf[M][N][5]); \
+    accf[M][N][5] = fma(asx[5], (MC) * adx[5], accf[M][N][5]); \
+    accf[M][N][6] = fma(float(CI[6]), (SC) * adx[6], accf[M][N][6]); \
+    accf[M][N][6] = fma(asx[6], (MC) * adx[6], accf[M][N][6]); \
+    accf[M][N][7] = fma(float(CI[7]), (SC) * adx[7], accf[M][N][7]); \
+    accf[M][N][7] = fma(asx[7], (MC) * adx[7], accf[M][N][7]);
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wave_m = wave & 3u;
+    uint wave_n = wave >> 2u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    uint ng = pc.IN >> 7u;
+    uint row_nib_u2 = pc.IN >> 4u; // (IN/2 bytes)/8
+    uint row_x_u4 = pc.IN >> 4u;   // (IN bytes)/16
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    uint arow0 = wave_m * 32u;
+    uint brow0 = BM + wave_n * 32u;
+
+    float accf[2][2][8];
+    [[unroll]] for (int m = 0; m < 2; ++m)
+        [[unroll]] for (int n = 0; n < 2; ++n)
+            [[unroll]] for (int k = 0; k < 8; ++k) accf[m][n][k] = 0.0;
+
+    LOAD_GROUP(0u)
+    barrier();
+    for (uint g = 0u; g < ng; ++g) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa0, fa1;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0, fb1;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci00, ci01, ci10, ci11;
+        ci00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        ci01 = ci00; ci10 = ci00; ci11 = ci00;
+        for (uint ks = 0u; ks < 8u; ++ks) {
+            uint off = ks * 4u;
+            coopMatLoad(fa0, sD, (arow0 + 0u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fa1, sD, (arow0 + 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb0, sD, (brow0 + 0u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(fb1, sD, (brow0 + 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ci00 = coopMatMulAdd(fa0, fb0, ci00);
+            ci01 = coopMatMulAdd(fa0, fb1, ci01);
+            ci10 = coopMatMulAdd(fa1, fb0, ci10);
+            ci11 = coopMatMulAdd(fa1, fb1, ci11);
+        }
+        {
+            float adx[8], asx[8];
+            [[unroll]] for (int k = 0; k < 8; ++k) {
+                uint rr = arow0 + 2u * uint(k) + rpar;
+                adx[k] = sAD[rr];
+                asx[k] = sAS[rr];
+            }
+            float sc0 = sBS[wave_n * 32u + 0u + col_local];
+            float mc0 = sBM[wave_n * 32u + 0u + col_local];
+            float sc1 = sBS[wave_n * 32u + 16u + col_local];
+            float mc1 = sBM[wave_n * 32u + 16u + col_local];
+            FLUSH_FRAG(0, 0, ci00, sc0, mc0)
+            FLUSH_FRAG(0, 1, ci01, sc1, mc1)
+        }
+        {
+            float adx[8], asx[8];
+            [[unroll]] for (int k = 0; k < 8; ++k) {
+                uint rr = arow0 + 16u + 2u * uint(k) + rpar;
+                adx[k] = sAD[rr];
+                asx[k] = sAS[rr];
+            }
+            float sc0 = sBS[wave_n * 32u + 0u + col_local];
+            float mc0 = sBM[wave_n * 32u + 0u + col_local];
+            float sc1 = sBS[wave_n * 32u + 16u + col_local];
+            float mc1 = sBM[wave_n * 32u + 16u + col_local];
+            FLUSH_FRAG(1, 0, ci10, sc0, mc0)
+            FLUSH_FRAG(1, 1, ci11, sc1, mc1)
+        }
+        barrier();
+        if (g + 1u < ng) LOAD_GROUP(g + 1u)
+        barrier();
+    }
+
+    [[unroll]] for (int m = 0; m < 2; ++m) {
+        [[unroll]] for (int n = 0; n < 2; ++n) {
+            uint o = gn * BN + wave_n * 32u + uint(n) * 16u + col_local;
+            if (o < pc.OUT) {
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rloc = wave_m * 32u + uint(m) * 16u + 2u * uint(k) + rpar;
+                    uint t = gm * BM + rloc;
+                    if (t < pc.T) y[t * pc.OUT + o] = accf[m][n][k] * pc.yscale;
+                }
+            }
+        }
+    }
+}

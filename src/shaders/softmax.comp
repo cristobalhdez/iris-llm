@@ -1,0 +1,47 @@
+#version 450
+// In-place softmax over the valid causal/sliding-window slice of each row.
+// Rows outside [lo,end) are not touched (attention consumers use the same bounds).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer S { float s[]; };
+layout(push_constant) uniform PC {
+    uint rows;
+    uint n;
+    uint NH;
+    uint pos0;
+    uint sliding;
+} pc;
+shared float sh[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint qi = r / pc.NH;
+    uint qpos = pc.pos0 + qi;
+    uint lo = 0u;
+    if (pc.sliding != 0u && qpos + 1u > pc.sliding) lo = qpos + 1u - pc.sliding;
+    uint end = min(qpos + 1u, pc.n);
+    uint base = r * pc.n;
+    // Residue-aligned start preserves the exact per-thread element partition vs full-row loop.
+    uint start = lo + ((tid + 256u - (lo & 255u)) & 255u);
+    float mx = -1e30;
+    for (uint i = start; i < end; i += 256u) mx = max(mx, s[base + i]);
+    sh[tid] = mx;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) sh[tid] = max(sh[tid], sh[tid + st]);
+        barrier();
+    }
+    float m = sh[0];
+    float sum = 0.0;
+    for (uint i = start; i < end; i += 256u) sum += exp(s[base + i] - m);
+    sh[tid] = sum;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        barrier();
+    }
+    float inv = 1.0 / sh[0];
+    for (uint i = start; i < end; i += 256u) {
+        s[base + i] = exp(s[base + i] - m) * inv;
+    }
+}

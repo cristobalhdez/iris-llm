@@ -1,0 +1,88 @@
+#version 450
+// Row-wise argmax over [rows, vocab] f32 logits.
+// One workgroup (256 threads) per row. Writes per row: uvec2(index, floatBitsToUint(max_value)).
+//
+// Exact CPU semantics (std::max_element / strict less-than, i.e. C++
+// `int best = 0; float bv = row[0]; for v: if (row[v] > bv) {bv=row[v]; best=v;}`):
+//   - result is the FIRST (lowest) index attaining the maximum value;
+//   - ties on equal f32 bit patterns always resolve to the lowest index;
+//   - if row[0] is NaN the CPU never replaces its initial candidate, so the
+//     answer is index 0 (a NaN at index 0 is "poison");
+//   - a NaN at index j>0 can never be selected (NaN > bv is false);
+//   - an all-NaN row also yields index 0.
+// Per-thread candidates skip NaN entries entirely; the workgroup then applies
+// the two row[0]-NaN rules via s_row0_nan / empty-candidate -> index 0.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uvec2 out_pairs[]; }; // [row] = (index, bits(max))
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint vocab;
+} pc;
+
+shared uvec2 sh[256]; // (floatBitsToUint(value), index)
+shared uint s_row0_nan;
+shared uint s_row0_bits;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    const uint base = row * pc.vocab;
+
+    // Thread 0 records whether row[0] is NaN (CPU initial-candidate poison) and its bits.
+    if (lid == 0) {
+        s_row0_bits = (pc.vocab > 0u) ? floatBitsToUint(logits[base]) : 0u;
+        s_row0_nan = (pc.vocab > 0u && isnan(logits[base])) ? 1u : 0u;
+    }
+
+    // Per-thread first-index-max over this thread's strided segment, NaN skipped.
+    // Start at lid (NOT the global invocation id): every lane must cover the
+    // row-local offsets lid, lid+256, ... so the whole row is scanned.
+    uint best_idx = 0xFFFFFFFFu;
+    uint best_bits = 0u;
+    for (uint i = lid; i < pc.vocab; i += 256u) {
+        float v = logits[base + i];
+        if (isnan(v)) continue;
+        if (best_idx == 0xFFFFFFFFu || v > uintBitsToFloat(best_bits)) {
+            best_idx = i;
+            best_bits = floatBitsToUint(v);
+        }
+    }
+    sh[lid] = uvec2(best_bits, best_idx);
+    barrier();
+
+    // Tree reduction: candidate b replaces a iff (b.val > a.val) or
+    // (b.val == a.val && b.idx < a.idx). All candidates are finite (NaN skipped),
+    // so comparisons are exact IEEE and tie-breaking matches the CPU scan.
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            uvec2 a = sh[lid];
+            uvec2 b = sh[lid + stride];
+            bool take_b;
+            if (b.y == 0xFFFFFFFFu) {
+                take_b = false;
+            } else if (a.y == 0xFFFFFFFFu) {
+                take_b = true;
+            } else {
+                float av = uintBitsToFloat(a.x);
+                float bv = uintBitsToFloat(b.x);
+                take_b = (bv > av) || (bv == av && b.y < a.y);
+            }
+            if (take_b) sh[lid] = b;
+        }
+        barrier();
+    }
+
+    if (lid == 0) {
+        uint idx = sh[0].y;
+        // CPU: initial candidate is row[0] itself; a NaN there is never replaced,
+        // and an all-NaN row also keeps the initial index 0 (and row[0] bits).
+        if (s_row0_nan == 1u || idx == 0xFFFFFFFFu) {
+            out_pairs[row] = uvec2(0u, s_row0_bits);
+        } else {
+            out_pairs[row] = uvec2(idx, sh[0].x);
+        }
+    }
+}

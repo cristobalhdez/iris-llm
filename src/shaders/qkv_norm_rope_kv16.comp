@@ -1,0 +1,128 @@
+#version 450
+// Fused RMSNorm (+ optional weight) -> HF half-split RoPE -> optional f16 KV store.
+// Bit-exact with sequential rmsnorm -> rope -> f32_to_f16 (manual RNE fp16 packing).
+// One workgroup (256 threads) per (t, h) head row r = t * NH + h.
+// Requires D <= 512 && (D % 2) == 0; rope_angles <= 256.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer KV16 { uint kv16[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint NH;
+    uint D;
+    float eps;
+    uint has_w;
+    uint rope_angles;
+    float base;
+    uint pos0;
+    uint write_x;
+    uint write_kv16;
+    uint dst_word_off;
+} pc;
+shared double sh[256];
+shared float sy[512];
+shared float ssh_scale;
+
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.T * pc.NH) return; // uniform per workgroup
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D;
+    uint rd = r * D;
+
+    // Phase 1: RMSNorm sum of squares (matches rmsnorm.comp: f32 square, fp64 accumulate).
+    double ss = 0.0;
+    for (uint i = tid; i < D; i += 256u) {
+        float v = x[rd + i];
+        float sq = v * v;
+        ss += double(sq);
+    }
+    sh[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    // Compute the uniform scale once (thread 0) and broadcast: identical bits to
+    // rmsnorm.comp's per-thread expression, but removes 255 redundant fp64 divisions.
+    if (tid == 0u) {
+        float mean = float(sh[0] / double(D));
+        float me = mean + pc.eps;
+        float sq_me = sqrt(me);
+        ssh_scale = float(1.0 / double(sq_me));
+    }
+    barrier();
+    float scale = ssh_scale;
+
+    // Phase 2: normalize into shared sy (matches rmsnorm.comp output bits).
+    // NOTE: do NOT use `precise` here: glslang's precise handling makes ACO mark
+    // downstream angle ops exact, lowering frcp(D) to the exact reciprocal, which
+    // differs from rope.comp's frcp by ~1 ULP and breaks bit-exactness (selftest).
+    for (uint i = tid; i < D; i += 256u) {
+        float v = x[rd + i] * scale;
+        if (pc.has_w != 0u) {
+            float vw = v * w[i];
+            v = vw;
+        }
+        sy[i] = v;
+    }
+    barrier();
+
+    // Phase 3: in-shared HF half-split RoPE (matches rope.comp, idx2 = D/2 + j).
+    if (pc.rope_angles > 0u) {
+        if (tid < pc.rope_angles) {
+            uint j = tid;
+            uint j2 = (D >> 1u) + j;
+            uint t = r / pc.NH;
+            float inv = pow(pc.base, -2.0 * float(j) / float(D));
+            float ang = float(pc.pos0 + t) * inv;
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = sy[j];
+            float b = sy[j2];
+            sy[j] = a * c - b * s;
+            sy[j2] = a * s + b * c;
+        }
+        barrier();
+    }
+
+    // Phase 4: outputs.
+    if (pc.write_x != 0u) {
+        for (uint i = tid; i < D; i += 256u) x[rd + i] = sy[i];
+    }
+    if (pc.write_kv16 != 0u) {
+        uint npairs = D >> 1u;
+        if (tid < npairs) {
+            kv16[pc.dst_word_off + r * npairs + tid] =
+                f32_to_f16(sy[2u * tid]) | (f32_to_f16(sy[2u * tid + 1u]) << 16);
+        }
+    }
+}

@@ -1,0 +1,129 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// Q4 affine G=128 small-T WMMA GEMM BN128: tile BM=16 tokens x BN=128 outputs.
+// WG=256 (8 wave32 = 8 N16 waves); shared rows BM+BN=144 stride 36 u32 words; bit-exact group flush.
+// Grid: grid.x=ceil(OUT/128), grid.y=ceil(T/16); requires IN%128==0.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WNib { uvec2 wn2[]; };
+layout(std430, binding = 1) readonly buffer WM { uint wmeta[]; };
+layout(std430, binding = 2) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 3) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T; uint IN; uint OUT; float yscale; uint meta_w_off; uint meta_stride_w;
+} pc;
+const uint BM = 16u;
+const uint BN = 128u;
+const uint ROWS = 144u;
+const uint ROWV = 36u;
+shared uint sD[ROWS * ROWV];
+shared float sAD[BM];
+shared float sAS[BM];
+shared float sBS[BN];
+shared float sBM[BN];
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+#define LOAD_GROUP(G) { \
+    uint _l8 = tid & 7u; \
+    [[unroll]] for (uint _p = 0u; _p < 5u; ++_p) { \
+        uint _row = _p * 32u + (tid >> 3u); \
+        if (_row >= ROWS) continue; \
+        bool _isA = _row < BM; \
+        if (_isA) { \
+            uint _t = gm * BM + _row; \
+            bool _valid = _t < pc.T; \
+            uvec4 _v = _valid ? xd4[_t * row_x_u4 + (G) * 8u + _l8] : uvec4(0u); \
+            sD[_row * ROWV + _l8 * 4u + 0u] = _v.x; \
+            sD[_row * ROWV + _l8 * 4u + 1u] = _v.y; \
+            sD[_row * ROWV + _l8 * 4u + 2u] = _v.z; \
+            sD[_row * ROWV + _l8 * 4u + 3u] = _v.w; \
+            if (_l8 == 0u) { \
+                uint _meta = _valid ? xmeta[_t * ng + (G)] : 0u; \
+                sAD[_row] = f16_to_f32(_meta & 0xFFFFu); \
+                int _S = int(_meta >> 16u); \
+                if (_S >= 32768) _S -= 65536; \
+                sAS[_row] = float(_S); \
+            } \
+        } else { \
+            uint _lr = _row - BM; \
+            uint _o = gn * BN + _lr; \
+            bool _valid = _o < pc.OUT; \
+            uvec2 _v2 = _valid ? wn2[_o * row_nib_u2 + (G) * 8u + _l8] : uvec2(0u); \
+            uint _a = _v2.x; \
+            uint _b = _v2.y; \
+            sD[_row * ROWV + _l8 * 4u + 0u] = _a & 0x0F0F0F0Fu; \
+            sD[_row * ROWV + _l8 * 4u + 1u] = (_a >> 4u) & 0x0F0F0F0Fu; \
+            sD[_row * ROWV + _l8 * 4u + 2u] = _b & 0x0F0F0F0Fu; \
+            sD[_row * ROWV + _l8 * 4u + 3u] = (_b >> 4u) & 0x0F0F0F0Fu; \
+            if (_l8 == 0u) { \
+                uint _mw = _valid ? wmeta[pc.meta_w_off + _o * pc.meta_stride_w + (G)] : 0u; \
+                sBS[_lr] = f16_to_f32(_mw & 0xFFFFu); \
+                sBM[_lr] = f16_to_f32(_mw >> 16u); \
+            } \
+        } \
+    } \
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    uint ng = pc.IN >> 7u;
+    uint row_nib_u2 = pc.IN >> 4u;
+    uint row_x_u4 = pc.IN >> 4u;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    float accf[8];
+    [[unroll]] for (int k = 0; k < 8; ++k) accf[k] = 0.0f;
+    LOAD_GROUP(0u)
+    barrier();
+    for (uint g = 0u; g < ng; ++g) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci;
+        ci = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        for (uint ks = 0u; ks < 8u; ++ks) {
+            uint off = ks * 4u;
+            coopMatLoad(fa, sD, off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, sD, (BM + wave * 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ci = coopMatMulAdd(fa, fb, ci);
+        }
+        float adx[8], asx[8];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint rr = 2u * uint(k) + rpar;
+            adx[k] = sAD[rr];
+            asx[k] = sAS[rr];
+        }
+        float sc = sBS[wave * 16u + col_local];
+        float mc = sBM[wave * 16u + col_local];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            accf[k] = fma(float(ci[k]), sc * adx[k], accf[k]);
+            accf[k] = fma(asx[k], mc * adx[k], accf[k]);
+        }
+        barrier();
+        if (g + 1u < ng) LOAD_GROUP(g + 1u)
+        barrier();
+    }
+    uint o = gn * BN + wave * 16u + col_local;
+    if (o < pc.OUT) {
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint rloc = 2u * uint(k) + rpar;
+            uint t = gm * BM + rloc;
+            if (t < pc.T) y[t * pc.OUT + o] = accf[k] * pc.yscale;
+        }
+    }
+}

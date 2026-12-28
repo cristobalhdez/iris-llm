@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) writeonly buffer Out { float o[]; };
+layout(push_constant) uniform PC {
+    uint iters;
+} pc;
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    float x = float(tid & 1023u) * 1e-4;
+    float y = 0.9999;
+    float a0 = 1.0 + x, a1 = 2.0 + x, a2 = 3.0 + x, a3 = 4.0 + x;
+    float a4 = 5.0 + x, a5 = 6.0 + x, a6 = 7.0 + x, a7 = 8.0 + x;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        a0 = fma(a0, y, x);
+        a1 = fma(a1, y, x);
+        a2 = fma(a2, y, x);
+        a3 = fma(a3, y, x);
+        a4 = fma(a4, y, x);
+        a5 = fma(a5, y, x);
+        a6 = fma(a6, y, x);
+        a7 = fma(a7, y, x);
+    }
+    o[tid] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}

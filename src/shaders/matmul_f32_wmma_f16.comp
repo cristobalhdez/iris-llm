@@ -1,0 +1,178 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+// Persistent-workgroup f16-input/fp32-acc WMMA GEMM for f32 weights+acts.
+// P persistent WGs; each tile = BM=256 tokens x BN=128 outputs.
+// Tiles are visited in SM x SN L2 superblock order so concurrent WGs share X/W
+// tiles inside the 16 MiB L2.
+layout(local_size_x = 512) in;
+layout(std430, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+} pc;
+
+#define SM 3u
+#define SN 4u
+const uint BM = 256u;
+const uint BN = 128u;
+const uint KC = 16u;
+const uint SHK = 20u;
+
+shared float16_t sA0[BM * SHK];
+shared float16_t sB0[BN * SHK];
+shared float16_t sA1[BM * SHK];
+shared float16_t sB1[BN * SHK];
+
+float bf16_round(float v) {
+    uint u = floatBitsToUint(v);
+    uint r = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    return uintBitsToFloat(r);
+}
+
+vec4 g_stage[3];
+
+void load_stage(uint tid, uint tbase, uint o0, uint kc, uint rowvec) {
+    uint kvec = kc * (KC / 4u);
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+        uint idx = tid + i * 512u;
+        uint row = idx >> 2u;
+        uint c = idx & 3u;
+        vec4 v = vec4(0.0);
+        if (row < BM) {
+            uint t = tbase + row;
+            if (t < pc.T) v = x4[t * rowvec + kvec + c];
+        } else {
+            uint orow = o0 + (row - BM);
+            if (orow < pc.OUT) v = w4[orow * rowvec + kvec + c];
+        }
+        g_stage[i] = v;
+    }
+}
+
+void store_shared(bool second) {
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {
+        uint idx = gl_LocalInvocationIndex + i * 512u;
+        uint row = idx >> 2u;
+        uint c = idx & 3u;
+        vec4 v = g_stage[i];
+        if (row < BM) {
+            uint base = row * SHK + c * 4u;
+            if (second) {
+                sA1[base + 0u] = float16_t(bf16_round(v.x));
+                sA1[base + 1u] = float16_t(bf16_round(v.y));
+                sA1[base + 2u] = float16_t(bf16_round(v.z));
+                sA1[base + 3u] = float16_t(bf16_round(v.w));
+            } else {
+                sA0[base + 0u] = float16_t(bf16_round(v.x));
+                sA0[base + 1u] = float16_t(bf16_round(v.y));
+                sA0[base + 2u] = float16_t(bf16_round(v.z));
+                sA0[base + 3u] = float16_t(bf16_round(v.w));
+            }
+        } else {
+            uint brow = row - BM;
+            uint base = brow * SHK + c * 4u;
+            if (second) {
+                sB1[base + 0u] = float16_t(v.x);
+                sB1[base + 1u] = float16_t(v.y);
+                sB1[base + 2u] = float16_t(v.z);
+                sB1[base + 3u] = float16_t(v.w);
+            } else {
+                sB0[base + 0u] = float16_t(v.x);
+                sB0[base + 1u] = float16_t(v.y);
+                sB0[base + 2u] = float16_t(v.z);
+                sB0[base + 3u] = float16_t(v.w);
+            }
+        }
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wm = warp & 3u;
+    uint wn = warp >> 2u;
+    uint arow = wm * 64u;
+    uint brow = wn * 32u;
+    uint nk = pc.IN / KC;
+    uint rowvec = pc.IN / 4u;
+    uint nm = (pc.T + BM - 1u) / BM;
+    uint nn = (pc.OUT + BN - 1u) / BN;
+    uint sm = (nm >= 2u) ? SM : 1u;
+    uint sn = (nm >= 2u) ? SN : (SM * SN);
+    uint gsz = sm * sn;
+    uint nbm = (nm + sm - 1u) / sm;
+    uint nbn = (nn + sn - 1u) / sn;
+    uint total = nbm * nbn * gsz;
+    uint numwg = gl_NumWorkGroups.x;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+
+    for (uint L = gl_WorkGroupID.x; L < total; L += numwg) {
+        uint gid = L / gsz;
+        uint rem = L % gsz;
+        uint bm_i = gid % nbm;
+        uint bn_i = gid / nbm;
+        uint tm = bm_i * sm + (rem % sm);
+        uint tn = bn_i * sn + (rem / sm);
+        if (tm >= nm || tn >= nn) continue;
+        uint o0 = tn * BN;
+        uint tbase = tm * BM;
+
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[4][2];
+        [[unroll]] for (int m = 0; m < 4; ++m)
+            [[unroll]] for (int n = 0; n < 2; ++n)
+                acc[m][n] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+        load_stage(tid, tbase, o0, 0u, rowvec);
+        store_shared(false);
+        barrier();
+
+        for (uint kt = 0u; kt < nk; ++kt) {
+            bool has_next = (kt + 1u) < nk;
+            if (has_next) load_stage(tid, tbase, o0, kt + 1u, rowvec);
+            bool cur_second = (kt & 1u) != 0u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0, fb1;
+            if (cur_second) {
+                coopMatLoad(fb0, sB1, (brow + 0u) * SHK, SHK, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(fb1, sB1, (brow + 16u) * SHK, SHK, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+                    coopMatLoad(fa, sA1, (arow + m * 16u) * SHK, SHK, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[m][0] = coopMatMulAdd(fa, fb0, acc[m][0]);
+                    acc[m][1] = coopMatMulAdd(fa, fb1, acc[m][1]);
+                }
+            } else {
+                coopMatLoad(fb0, sB0, (brow + 0u) * SHK, SHK, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(fb1, sB0, (brow + 16u) * SHK, SHK, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+                    coopMatLoad(fa, sA0, (arow + m * 16u) * SHK, SHK, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[m][0] = coopMatMulAdd(fa, fb0, acc[m][0]);
+                    acc[m][1] = coopMatMulAdd(fa, fb1, acc[m][1]);
+                }
+            }
+            if (has_next) store_shared(!cur_second);
+            barrier();
+        }
+
+        [[unroll]] for (int n = 0; n < 2; ++n) {
+            uint o = o0 + brow + uint(n) * 16u + col_local;
+            if (o < pc.OUT) {
+                [[unroll]] for (int m = 0; m < 4; ++m) {
+                    uint trow0 = tbase + arow + uint(m) * 16u + rpar;
+                    [[unroll]] for (int k = 0; k < 8; ++k) {
+                        uint t = trow0 + 2u * uint(k);
+                        if (t < pc.T) y[t * pc.OUT + o] = acc[m][n][k] * pc.yscale;
+                    }
+                }
+            }
+        }
+    }
+}

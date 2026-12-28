@@ -1,0 +1,50 @@
+#version 450
+// Y[r,i] = RMSNorm(X[r,:], weight) fused with residual add: DST[r,i] += Y[r,i],
+// optionally followed by a post scale (DST *= post_scale) folded in-register.
+// Bit-exact with rmsnorm.comp followed by add_inplace and (when post_scale != 1.0)
+// scale_inplace: identical fp32 sqrt + fp64 reciprocal scale and identical
+// multiply/add/scale rounding (no contraction/reassociation).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer DST { float dst[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(push_constant) uniform PC {
+    uint rows;
+    uint H;
+    float eps;
+    uint has_w;
+    float post_scale;
+} pc;
+shared double sh[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint rh = r * pc.H;
+    double ss = 0.0;
+    for (uint i = tid; i < pc.H; i += 256) {
+        float v = x[rh + i];
+        float sq = v * v;
+        ss += double(sq);
+    }
+    sh[tid] = ss;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float mean = float(sh[0] / double(pc.H));
+    float me = mean + pc.eps;
+    float sq_me = sqrt(me);
+    float scale = float(1.0 / double(sq_me));
+    for (uint i = tid; i < pc.H; i += 256) {
+        precise float v = x[rh + i] * scale;
+        if (pc.has_w != 0u) v = v * w[i];
+        precise float d = dst[rh + i] + v;
+        if (pc.post_scale != 1.0f) {
+            precise float ds = d * pc.post_scale;
+            d = ds;
+        }
+        dst[rh + i] = d;
+    }
+}

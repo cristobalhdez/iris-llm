@@ -1,0 +1,21 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// FWHT round-trip selftest kernel (IRIS_FWHT_Q3 gate): Y = R_a(R_a(X)) per
+// 128-group, i.e. the activation-side scale (0.0625) applied twice. Exact fp32
+// arithmetic gives Y = X/2 bit-exactly on dyadic inputs (H(H x/16)/16 = 128x/256).
+// Uses the same shared butterfly as fwht_quantize_q4_act.comp, so a bit-exact
+// round trip against the CPU reference proves the GPU butterfly is stage-matched.
+// One wave32 per 128-group.
+#include "fwht_g128.glsl"
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 1) writeonly buffer Y { vec4 y4[]; };
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    vec4 v = x4[g * 32u + lane];
+    fwht_rotate128(v, lane, 0.0625); // FWHT_SCALE_A (activation side)
+    fwht_rotate128(v, lane, 0.0625);
+    y4[g * 32u + lane] = v;
+}

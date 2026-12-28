@@ -1,0 +1,3 @@
+#version 450
+#define FA2_D 256u
+#include "fa2_online_v4_common.glsl"

@@ -1,0 +1,291 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// Fused prefill gate+up Q4 G=128 WMMA GEMM + GELU multiply, BK=64 low-LDS variant.
+//   gate[t,o] = yscale * q4_gemm(w_gate, x)   (bit-identical to matmul_q4_wmma_bk64 / mm_q8)
+//   up[t,o]   = yscale * q4_gemm(w_up,   x)
+//   Y[t,o]    = gelu_table(gate[t,o]) * up[t,o]        (f32 b_mlp output, b_gelu_table LUT)
+// BM=128 x BN=32 with dual-B computed concurrently per BK=64 sub-tile (A loaded ONCE per tile):
+//   WG=256 (8 wave32, 4 M x 2 N wave grid, each wave covers 32 rows x 16 output cols).
+//   sD[192 rows][18 u32 words] = 13,824 B (128 A + 32 gate B + 32 up B rows, 16 data words
+//   + 2 pad words) + 6 scale planes (1,536 B) = 15,360 B LDS (<= 32 KB/WG target, no spill).
+//   Each sub-tile runs 4 x K16 = 16 WMMAs per weight while the next sub-tile is prefetched into
+//   registers; 2 sub-tiles per G=128 group = 8 sequential K16 additions per weight (same order
+//   as matmul_q4_wmma / bk64) and FLUSH runs once per group => bit-exact vs two mm_q8 dispatches
+//   plus gelu_mul (b_gelu_table). The 2 x [T,intermediate] f32 gate/up intermediates are never
+//   written to global memory (~320 MiB/layer saved at 4k prefill).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WGNib { uvec2 wn2g[]; };
+layout(std430, binding = 1) readonly buffer WGM { uint wmetag[]; };
+layout(std430, binding = 2) readonly buffer WUNib { uvec2 wn2u[]; };
+layout(std430, binding = 3) readonly buffer WUM { uint wmetau[]; };
+layout(std430, binding = 4) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 5) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 6) writeonly buffer Y { float y[]; };
+layout(std430, binding = 7) readonly buffer TAB { uint tab[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+    uint meta_w_off_g;   // word offset of gate weight meta plane in gate weight buffer
+    uint meta_w_off_u;   // word offset of up weight meta plane in up weight buffer
+    uint meta_stride_w;  // weight meta row stride in words (same for both: same IN)
+    uint tiled;          // bit0 = tiled weight layout, bits>=8 = L2 swizzle group_n
+} pc;
+
+#include "gelu_table.glsl"
+
+const uint BM = 128u;
+const uint BN = 32u;
+const uint ROWS = 192u; // 128 A rows + 32 gate B rows + 32 up B rows
+const uint ROWV = 18u;
+shared uint sD[ROWS * ROWV];
+shared float sAD[BM];
+shared float sAS[BM];
+shared float sBDg[BN];
+shared float sBMg[BN];
+shared float sBDu[BN];
+shared float sBMu[BN];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+
+// Scale metadata for group G into one register per thread:
+//   tid<128 -> A row tid; 128..159 -> gate B row; 160..191 -> up B row.
+#define LOAD_META_REGS(G) { \
+    if (tid < 128u) { \
+        uint _t = gm * BM + tid; \
+        pm = (_t < pc.T) ? xmeta[_t * ng + (G)] : 0u; \
+    } else if (tid < 160u) { \
+        uint _o = gn * BN + (tid - 128u); \
+        pm = (_o < pc.OUT) ? wmetag[pc.meta_w_off_g + _o * pc.meta_stride_w + (G)] : 0u; \
+    } else if (tid < 192u) { \
+        uint _o = gn * BN + (tid - 160u); \
+        pm = (_o < pc.OUT) ? wmetau[pc.meta_w_off_u + _o * pc.meta_stride_w + (G)] : 0u; \
+    } \
+}
+#define STORE_META { \
+    if (tid < 128u) { \
+        sAD[tid] = f16_to_f32(pm & 0xFFFFu); \
+        int _S = int(pm >> 16u); \
+        if (_S >= 32768) _S -= 65536; \
+        sAS[tid] = float(_S); \
+    } else if (tid < 160u) { \
+        uint _lr = tid - 128u; \
+        sBDg[_lr] = f16_to_f32(pm & 0xFFFFu); \
+        sBMg[_lr] = f16_to_f32(pm >> 16u); \
+    } else if (tid < 192u) { \
+        uint _lr = tid - 160u; \
+        sBDu[_lr] = f16_to_f32(pm & 0xFFFFu); \
+        sBMu[_lr] = f16_to_f32(pm >> 16u); \
+    } \
+}
+
+// One BK=64 data sub-tile of group G prefetched into registers, zero divergence over 256 threads:
+//   A: 128 rows x 64 int8 = 512 uvec4 -> 2 threads/row (_arow=tid>>1, _ahalf=tid&1), 2 uvec4 each.
+//   B: gate 32 rows + up 32 rows x 32 bytes = 256 uvec2 -> 1 uvec2 per thread
+//      (tid<128 gate row=(tid&127)>>2, tid>=128 up row=(tid&127)>>2; _bq=tid&3).
+#define LOAD_DATA_REGS(G, SUB) { \
+    uint _arow = tid >> 1u; \
+    uint _ahalf = tid & 1u; \
+    uint _t = gm * BM + _arow; \
+    if (_t < pc.T) { \
+        uint _au4 = _t * row_x_u4 + (G) * 8u + (SUB) * 4u + _ahalf * 2u; \
+        pvA0 = xd4[_au4 + 0u]; \
+        pvA1 = xd4[_au4 + 1u]; \
+    } else { \
+        pvA0 = uvec4(0u); \
+        pvA1 = uvec4(0u); \
+    } \
+    uint _br = (tid & 127u) >> 2u; \
+    uint _bq = tid & 3u; \
+    uint _o = gn * BN + _br; \
+    pvB = uvec2(0u); \
+    if (_o < pc.OUT) { \
+        if (tid < 128u) { \
+            pvB = (is_tiled != 0u) \
+                ? wn2g[(((_o >> 6u) * ng + (G)) * 64u + (_o & 63u)) * 8u + (SUB) * 4u + _bq] \
+                : wn2g[_o * row_nib_u2 + (G) * 8u + (SUB) * 4u + _bq]; \
+        } else { \
+            pvB = (is_tiled != 0u) \
+                ? wn2u[(((_o >> 6u) * ng + (G)) * 64u + (_o & 63u)) * 8u + (SUB) * 4u + _bq] \
+                : wn2u[_o * row_nib_u2 + (G) * 8u + (SUB) * 4u + _bq]; \
+        } \
+    } \
+}
+#define STORE_DATA { \
+    uint _arow = tid >> 1u; \
+    uint _ahalf = tid & 1u; \
+    uint _da = _arow * ROWV + _ahalf * 8u; \
+    sD[_da + 0u] = pvA0.x; \
+    sD[_da + 1u] = pvA0.y; \
+    sD[_da + 2u] = pvA0.z; \
+    sD[_da + 3u] = pvA0.w; \
+    sD[_da + 4u] = pvA1.x; \
+    sD[_da + 5u] = pvA1.y; \
+    sD[_da + 6u] = pvA1.z; \
+    sD[_da + 7u] = pvA1.w; \
+    uint _br = (tid & 127u) >> 2u; \
+    uint _bq = tid & 3u; \
+    uint _brow = BM + ((tid >= 128u) ? BN : 0u) + _br; \
+    uint _db = _brow * ROWV + _bq * 4u; \
+    uint _a = pvB.x; \
+    uint _b = pvB.y; \
+    sD[_db + 0u] = _a & 0x0F0F0F0Fu; \
+    sD[_db + 1u] = (_a >> 4u) & 0x0F0F0F0Fu; \
+    sD[_db + 2u] = _b & 0x0F0F0F0Fu; \
+    sD[_db + 3u] = (_b >> 4u) & 0x0F0F0F0Fu; \
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wave_m = wave & 3u;
+    uint wave_n = wave >> 2u;
+    uint is_tiled = pc.tiled & 1u;
+    uint group_n = pc.tiled >> 8u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    if (group_n > 1u && gl_NumWorkGroups.y > 1u) {
+        uint grid_n = gl_NumWorkGroups.x;
+        uint grid_m = gl_NumWorkGroups.y;
+        uint pid = gl_WorkGroupID.y * grid_n + gl_WorkGroupID.x;
+        uint num_pid_in_group = grid_m * group_n;
+        uint group_id = pid / num_pid_in_group;
+        uint first_n = group_id * group_n;
+        uint group_size_n = min(grid_n - first_n, group_n);
+        uint in_group = pid % num_pid_in_group;
+        gn = first_n + (in_group % group_size_n);
+        gm = in_group / group_size_n;
+    }
+    uint ng = pc.IN >> 7u;
+    uint row_nib_u2 = pc.IN >> 4u; // (IN/2 bytes)/8
+    uint row_x_u4 = pc.IN >> 4u;   // (IN bytes)/16
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    uint arow0 = wave_m * 32u;
+    uint browg = BM + wave_n * 16u;
+    uint browu = BM + BN + wave_n * 16u;
+
+    // [m=0..1][k=0..7] float accumulators: 16 gate + 16 up = 32 floats/lane.
+    float accg[2][8];
+    float accu[2][8];
+    [[unroll]] for (int m = 0; m < 2; ++m)
+        [[unroll]] for (int k = 0; k < 8; ++k) { accg[m][k] = 0.0; accu[m][k] = 0.0; }
+
+    uvec4 pvA0, pvA1;
+    uvec2 pvB;
+    uint pm = 0u;
+
+    LOAD_META_REGS(0u)
+    LOAD_DATA_REGS(0u, 0u)
+    STORE_META
+    STORE_DATA
+    barrier();
+
+    for (uint g = 0u; g < ng; ++g) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa0, fa1;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cig0, cig1, ciu0, ciu1;
+        cig0 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        cig1 = cig0; ciu0 = cig0; ciu1 = cig0;
+        // 2 sub-tiles x 4 K16 steps = 8 sequential K16 WMMAs per weight (same order as
+        // matmul_q4_wmma_bk64 ks=0..7), gate and up share the A fragment loads/staging.
+        for (uint sub = 0u; sub < 2u; ++sub) {
+            if (sub == 0u) {
+                LOAD_DATA_REGS(g, 1u)
+            } else if (g + 1u < ng) {
+                LOAD_META_REGS(g + 1u)
+                LOAD_DATA_REGS(g + 1u, 0u)
+            }
+            [[unroll]] for (uint ksl = 0u; ksl < 4u; ++ksl) {
+                uint off = ksl * 4u;
+                coopMatLoad(fa0, sD, (arow0 + 0u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(fa1, sD, (arow0 + 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(fb0, sD, browg * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+                cig0 = coopMatMulAdd(fa0, fb0, cig0);
+                cig1 = coopMatMulAdd(fa1, fb0, cig1);
+                coopMatLoad(fb0, sD, browu * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+                ciu0 = coopMatMulAdd(fa0, fb0, ciu0);
+                ciu1 = coopMatMulAdd(fa1, fb0, ciu1);
+            }
+            if (sub == 0u) {
+                barrier();
+                STORE_DATA
+                barrier();
+            } else {
+                {
+                    float adx[8], asx[8];
+                    [[unroll]] for (int k = 0; k < 8; ++k) {
+                        uint rr = arow0 + 2u * uint(k) + rpar;
+                        adx[k] = sAD[rr];
+                        asx[k] = sAS[rr];
+                    }
+                    float sg = sBDg[wave_n * 16u + col_local];
+                    float mg = sBMg[wave_n * 16u + col_local];
+                    float su = sBDu[wave_n * 16u + col_local];
+                    float mu = sBMu[wave_n * 16u + col_local];
+                    [[unroll]] for (int k = 0; k < 8; ++k) {
+                        accg[0][k] = fma(float(cig0[k]), sg * adx[k], accg[0][k]);
+                        accg[0][k] = fma(asx[k], mg * adx[k], accg[0][k]);
+                        accu[0][k] = fma(float(ciu0[k]), su * adx[k], accu[0][k]);
+                        accu[0][k] = fma(asx[k], mu * adx[k], accu[0][k]);
+                    }
+                }
+                {
+                    float adx[8], asx[8];
+                    [[unroll]] for (int k = 0; k < 8; ++k) {
+                        uint rr = arow0 + 16u + 2u * uint(k) + rpar;
+                        adx[k] = sAD[rr];
+                        asx[k] = sAS[rr];
+                    }
+                    float sg = sBDg[wave_n * 16u + col_local];
+                    float mg = sBMg[wave_n * 16u + col_local];
+                    float su = sBDu[wave_n * 16u + col_local];
+                    float mu = sBMu[wave_n * 16u + col_local];
+                    [[unroll]] for (int k = 0; k < 8; ++k) {
+                        accg[1][k] = fma(float(cig1[k]), sg * adx[k], accg[1][k]);
+                        accg[1][k] = fma(asx[k], mg * adx[k], accg[1][k]);
+                        accu[1][k] = fma(float(ciu1[k]), su * adx[k], accu[1][k]);
+                        accu[1][k] = fma(asx[k], mu * adx[k], accu[1][k]);
+                    }
+                }
+                if (g + 1u < ng) {
+                    barrier();
+                    STORE_META
+                    STORE_DATA
+                    barrier();
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (int m = 0; m < 2; ++m) {
+        uint o = gn * BN + wave_n * 16u + col_local;
+        if (o < pc.OUT) {
+            [[unroll]] for (int k = 0; k < 8; ++k) {
+                uint rloc = wave_m * 32u + uint(m) * 16u + 2u * uint(k) + rpar;
+                uint t = gm * BM + rloc;
+                if (t < pc.T) {
+                    float gv = accg[m][k] * pc.yscale;
+                    float uv = accu[m][k] * pc.yscale;
+                    y[t * pc.OUT + o] = gelu_table(gv) * uv;
+                }
+            }
+        }
+    }
+}

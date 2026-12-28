@@ -1,0 +1,71 @@
+#version 450
+// Token-tiled Q8 x Q8 matmul: Y[t,o] = yscale * dot(W[o,:], XQ[t,:]) for 8 tokens per workgroup.
+// Per-token accumulation order is identical to matmul_q8 (thread-strided blocks, same tree reduce).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+} pc;
+shared float sh[256];
+
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16;
+    uint exp = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return uintBitsToFloat(sign);
+        float v = float(mant) * (1.0 / 16777216.0);
+        return (sign != 0u) ? -v : v;
+    }
+    if (exp == 31u) return uintBitsToFloat(sign | 0x7F800000u | (mant << 13));
+    return uintBitsToFloat(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
+int q8(uint word, uint k) {
+    int q = int((word >> (8u * k)) & 0xFFu);
+    if (q >= 128) q -= 256;
+    return q;
+}
+
+void main() {
+    uint o = gl_WorkGroupID.x;
+    uint tbase = gl_WorkGroupID.y * 8u;
+    uint tid = gl_LocalInvocationID.x;
+    uint nt = min(8u, pc.T - tbase);
+    uint nb = pc.IN >> 5;
+    uint wrow = o * nb;
+    float acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
+
+    for (uint b = tid; b < nb; b += 256) {
+        uint wb = (wrow + b) * 9u;
+        float dw = f16_to_f32(w[wb] & 0xFFFFu);
+        uint ww[8];
+        for (uint j = 0; j < 8u; ++j) ww[j] = w[wb + 1u + j];
+        for (uint tt = 0; tt < nt; ++tt) {
+            uint xb = ((tbase + tt) * nb + b) * 9u;
+            float dx = f16_to_f32(xq[xb] & 0xFFFFu);
+            int sumi = 0;
+            for (uint j = 0; j < 8u; ++j) {
+                uint xw = xq[xb + 1u + j];
+                for (uint k = 0; k < 4u; ++k) sumi += q8(ww[j], k) * q8(xw, k);
+            }
+            acc[tt] += float(sumi) * (dw * dx);
+        }
+    }
+    for (uint tt = 0; tt < nt; ++tt) {
+        sh[tid] = acc[tt];
+        barrier();
+        for (uint s = 128; s > 0; s >>= 1) {
+            if (tid < s) sh[tid] += sh[tid + s];
+            barrier();
+        }
+        if (tid == 0) y[(tbase + tt) * pc.OUT + o] = sh[0] * pc.yscale;
+        barrier();
+    }
+}

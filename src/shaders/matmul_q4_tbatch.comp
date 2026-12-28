@@ -1,0 +1,140 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Q4 affine G=128 batched-T decode/verify matvec: T<=8 tokens, R=4 output rows/wave (32 rows/WG).
+// Weight loads reused across T tokens; per 8-group chunk activations staged once in shared for all 32 rows.
+// Group-local accumulation (partial per lane group myg over g=myg,myg+8,...), final cross-group reduce.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WNib { uvec4 nib4[]; };
+layout(std430, binding = 1) readonly buffer WM { uint wmeta[]; };
+layout(std430, binding = 2) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 3) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T; uint IN; uint OUT; float yscale; uint meta_w_off; uint meta_stride_w;
+} pc;
+const uint TMAX = 8u;
+const uint R = 4u;
+shared uint sX[TMAX * 8u * 33u];
+shared uint sXM[TMAX * 8u];
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+#define Q4_SUM(K, SV) \
+    SV = 0; \
+    if (pc.T > K && validg) { \
+        uint b_ = (K * 8u + myg) * 33u + j * 8u; \
+        uint a0_ = sX[b_ + 0u]; uint a1_ = sX[b_ + 1u]; uint a2_ = sX[b_ + 2u]; uint a3_ = sX[b_ + 3u]; \
+        uint a4_ = sX[b_ + 4u]; uint a5_ = sX[b_ + 5u]; uint a6_ = sX[b_ + 6u]; uint a7_ = sX[b_ + 7u]; \
+        SV = dotPacked4x8EXT(int(wb0), int(a0_)) + dotPacked4x8EXT(int(wb1), int(a1_)) + \
+             dotPacked4x8EXT(int(wb2), int(a2_)) + dotPacked4x8EXT(int(wb3), int(a3_)) + \
+             dotPacked4x8EXT(int(wb4), int(a4_)) + dotPacked4x8EXT(int(wb5), int(a5_)) + \
+             dotPacked4x8EXT(int(wb6), int(a6_)) + dotPacked4x8EXT(int(wb7), int(a7_)); \
+    }
+#define Q4_RED(SV) \
+    { int v_ = SV; \
+      v_ += int(subgroupShuffle(v_, baseLane + (jx ^ 1u))); \
+      v_ += int(subgroupShuffle(v_, baseLane + (jx ^ 2u))); \
+      SV = v_; }
+#define Q4_FLUSH(K, SV, AV) \
+    if (pc.T > K && vrow && validg) { \
+        uint am_ = sXM[K * 8u + myg]; \
+        float dx_ = f16_to_f32(am_ & 0xFFFFu); \
+        int sx_ = int(am_ >> 16u); \
+        if (sx_ >= 32768) sx_ -= 65536; \
+        AV = fma(float(SV), sw_ * dx_, AV); \
+        AV = fma(float(sx_), mw_ * dx_, AV); \
+    }
+#define Q4_ROW(RI, A0, A1, A2, A3, A4, A5, A6, A7) { \
+    uint o_ = o_base + RI; \
+    bool vrow = o_ < pc.OUT; \
+    uvec4 w4 = uvec4(0u); uint wm = 0u; \
+    if (vrow && validg) { \
+        w4 = nib4[o_ * row_nib_u4 + (gb + myg) * 4u + j]; \
+        wm = wmeta[pc.meta_w_off + o_ * pc.meta_stride_w + gb + myg]; \
+    } \
+    uint wb0 = w4.x & 0x0F0F0F0Fu; uint wb1 = (w4.x >> 4u) & 0x0F0F0F0Fu; \
+    uint wb2 = w4.y & 0x0F0F0F0Fu; uint wb3 = (w4.y >> 4u) & 0x0F0F0F0Fu; \
+    uint wb4 = w4.z & 0x0F0F0F0Fu; uint wb5 = (w4.z >> 4u) & 0x0F0F0F0Fu; \
+    uint wb6 = w4.w & 0x0F0F0F0Fu; uint wb7 = (w4.w >> 4u) & 0x0F0F0F0Fu; \
+    int s0, s1, s2, s3, s4, s5, s6, s7; \
+    Q4_SUM(0u, s0) Q4_SUM(1u, s1) Q4_SUM(2u, s2) Q4_SUM(3u, s3) \
+    Q4_SUM(4u, s4) Q4_SUM(5u, s5) Q4_SUM(6u, s6) Q4_SUM(7u, s7) \
+    if (pc.T > 0u) Q4_RED(s0) if (pc.T > 1u) Q4_RED(s1) if (pc.T > 2u) Q4_RED(s2) if (pc.T > 3u) Q4_RED(s3) \
+    if (pc.T > 4u) Q4_RED(s4) if (pc.T > 5u) Q4_RED(s5) if (pc.T > 6u) Q4_RED(s6) if (pc.T > 7u) Q4_RED(s7) \
+    float sw_ = f16_to_f32(wm & 0xFFFFu); float mw_ = f16_to_f32(wm >> 16u); \
+    Q4_FLUSH(0u, s0, A0) Q4_FLUSH(1u, s1, A1) Q4_FLUSH(2u, s2, A2) Q4_FLUSH(3u, s3, A3) \
+    Q4_FLUSH(4u, s4, A4) Q4_FLUSH(5u, s5, A5) Q4_FLUSH(6u, s6, A6) Q4_FLUSH(7u, s7, A7) \
+}
+#define Q4_FINAL(K, AV) \
+    if (pc.T > K) { \
+        float tot_ = 0.0f; \
+        [[unroll]] for (uint gi_ = 0u; gi_ < 8u; ++gi_) tot_ += subgroupShuffle(AV, 4u * gi_); \
+        AV = tot_; \
+    }
+#define Q4_WRITE(K, AV) if (pc.T > K) y[K * pc.OUT + o_] = AV * pc.yscale;
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint o_base = (gl_WorkGroupID.x * 8u + wave) * R;
+    uint ng = pc.IN >> 7u;
+    uint row_x_u4 = pc.IN >> 4u;
+    uint row_nib_u4 = pc.IN >> 5u;
+    uint myg = lane >> 2u;
+    uint j = lane & 3u;
+    uint baseLane = lane & ~3u;
+    uint jx = lane & 3u;
+    float a00=0.0f,a01=0.0f,a02=0.0f,a03=0.0f,a04=0.0f,a05=0.0f,a06=0.0f,a07=0.0f;
+    float a10=0.0f,a11=0.0f,a12=0.0f,a13=0.0f,a14=0.0f,a15=0.0f,a16=0.0f,a17=0.0f;
+    float a20=0.0f,a21=0.0f,a22=0.0f,a23=0.0f,a24=0.0f,a25=0.0f,a26=0.0f,a27=0.0f;
+    float a30=0.0f,a31=0.0f,a32=0.0f,a33=0.0f,a34=0.0f,a35=0.0f,a36=0.0f,a37=0.0f;
+    for (uint gb = 0u; gb < ng; gb += 8u) {
+        uint chunk = min(8u, ng - gb);
+        uint total_vec = pc.T * chunk * 8u;
+        for (uint vi = tid; vi < total_vec; vi += 256u) {
+            uint t = vi / (chunk * 8u);
+            uint rem = vi - t * chunk * 8u;
+            uint gl = rem >> 3u;
+            uint sub = rem & 7u;
+            uint g = gb + gl;
+            uvec4 v = xd4[t * row_x_u4 + g * 8u + sub];
+            uint b = (t * 8u + gl) * 33u + sub * 4u;
+            sX[b + 0u] = v.x; sX[b + 1u] = v.y; sX[b + 2u] = v.z; sX[b + 3u] = v.w;
+        }
+        for (uint idx = tid; idx < pc.T * chunk; idx += 256u) {
+            uint t = idx / chunk;
+            uint gl = idx - t * chunk;
+            sXM[t * 8u + gl] = xmeta[t * ng + gb + gl];
+        }
+        barrier();
+        bool validg = myg < chunk;
+        Q4_ROW(0u, a00,a01,a02,a03,a04,a05,a06,a07)
+        Q4_ROW(1u, a10,a11,a12,a13,a14,a15,a16,a17)
+        Q4_ROW(2u, a20,a21,a22,a23,a24,a25,a26,a27)
+        Q4_ROW(3u, a30,a31,a32,a33,a34,a35,a36,a37)
+        barrier();
+    }
+    Q4_FINAL(0u,a00) Q4_FINAL(1u,a01) Q4_FINAL(2u,a02) Q4_FINAL(3u,a03)
+    Q4_FINAL(4u,a04) Q4_FINAL(5u,a05) Q4_FINAL(6u,a06) Q4_FINAL(7u,a07)
+    Q4_FINAL(0u,a10) Q4_FINAL(1u,a11) Q4_FINAL(2u,a12) Q4_FINAL(3u,a13)
+    Q4_FINAL(4u,a14) Q4_FINAL(5u,a15) Q4_FINAL(6u,a16) Q4_FINAL(7u,a17)
+    Q4_FINAL(0u,a20) Q4_FINAL(1u,a21) Q4_FINAL(2u,a22) Q4_FINAL(3u,a23)
+    Q4_FINAL(4u,a24) Q4_FINAL(5u,a25) Q4_FINAL(6u,a26) Q4_FINAL(7u,a27)
+    Q4_FINAL(0u,a30) Q4_FINAL(1u,a31) Q4_FINAL(2u,a32) Q4_FINAL(3u,a33)
+    Q4_FINAL(4u,a34) Q4_FINAL(5u,a35) Q4_FINAL(6u,a36) Q4_FINAL(7u,a37)
+    if (lane == 0u) {
+        uint o_ = o_base + 0u; if (o_ < pc.OUT) { Q4_WRITE(0u,a00) Q4_WRITE(1u,a01) Q4_WRITE(2u,a02) Q4_WRITE(3u,a03) Q4_WRITE(4u,a04) Q4_WRITE(5u,a05) Q4_WRITE(6u,a06) Q4_WRITE(7u,a07) }
+        o_ = o_base + 1u; if (o_ < pc.OUT) { Q4_WRITE(0u,a10) Q4_WRITE(1u,a11) Q4_WRITE(2u,a12) Q4_WRITE(3u,a13) Q4_WRITE(4u,a14) Q4_WRITE(5u,a15) Q4_WRITE(6u,a16) Q4_WRITE(7u,a17) }
+        o_ = o_base + 2u; if (o_ < pc.OUT) { Q4_WRITE(0u,a20) Q4_WRITE(1u,a21) Q4_WRITE(2u,a22) Q4_WRITE(3u,a23) Q4_WRITE(4u,a24) Q4_WRITE(5u,a25) Q4_WRITE(6u,a26) Q4_WRITE(7u,a27) }
+        o_ = o_base + 3u; if (o_ < pc.OUT) { Q4_WRITE(0u,a30) Q4_WRITE(1u,a31) Q4_WRITE(2u,a32) Q4_WRITE(3u,a33) Q4_WRITE(4u,a34) Q4_WRITE(5u,a35) Q4_WRITE(6u,a36) Q4_WRITE(7u,a37) }
+    }
+}

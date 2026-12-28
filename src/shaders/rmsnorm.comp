@@ -1,0 +1,40 @@
+#version 450
+// Y[r,i] = RMSNorm(X[r,:], weight) for rows r, length H.
+// Matches ggml CPU: sum += (double)(x*x) [f32 term], mean = float(sum/H), scale = 1/sqrtf(mean+eps) in f32.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(push_constant) uniform PC {
+    uint rows;
+    uint H;
+    float eps;
+    uint has_w;
+} pc;
+shared double sh[256];
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    double ss = 0.0;
+    for (uint i = tid; i < pc.H; i += 256) {
+        float v = x[r * pc.H + i];
+        float sq = v * v;
+        ss += double(sq);
+    }
+    sh[tid] = ss;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float mean = float(sh[0] / double(pc.H));
+    float me = mean + pc.eps;
+    float sq_me = sqrt(me);
+    float scale = float(1.0 / double(sq_me));
+    for (uint i = tid; i < pc.H; i += 256) {
+        float v = x[r * pc.H + i] * scale;
+        if (pc.has_w != 0u) v = v * w[i];
+        y[r * pc.H + i] = v;
+    }
+}

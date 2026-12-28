@@ -1,0 +1,129 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer IDX { uint idx[]; };
+layout(std430, binding = 2) readonly buffer W { uint w[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(std430, binding = 4) writeonly buffer DBG { uint dbg[]; };
+layout(push_constant) uniform PC { uint T; uint IN; uint OUT; uint K; uint Kpad; uint debug; } pc;
+shared float sx_f[128];
+shared int sx_q[128];
+shared float sx_d[4];
+shared uint sx_w[32];
+shared uint sw[128 * 9];
+float round_even(float x) {
+    float r = floor(x); float diff = x - r;
+    if (diff > 0.5) return r + 1.0;
+    if (diff == 0.5 && mod(r, 2.0) != 0.0) return r + 1.0;
+    return r;
+}
+float div_rn(float a, float b) { return float(double(a) / double(b)); }
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+float f16_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 31u;
+    uint mant = h & 1023u;
+    uint nbits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    uint sbits = sign | floatBitsToUint(float(mant) * (1.0 / 16777216.0));
+    uint ibits = sign | 0x7F800000u | (mant << 13u);
+    uint outb = (exp == 0u) ? sbits : ((exp == 31u) ? ibits : nbits);
+    return uintBitsToFloat(outb);
+}
+int unpack_i8(uint word, uint k) {
+    int q = int((word >> (8u * k)) & 0xFFu);
+    if (q >= 128) q -= 256;
+    return q;
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint t = gl_WorkGroupID.y;
+    uint o = gl_WorkGroupID.x * 128u + tid;
+    uint blocks = pc.Kpad >> 5u;
+    if (tid < pc.Kpad) {
+        float v = 0.0;
+        if (tid < pc.K) {
+            uint w = idx[tid >> 1u];
+            uint id = (w >> (16u * (tid & 1u))) & 0xFFFFu;
+            v = x[t * pc.IN + id];
+        }
+        sx_f[tid] = v;
+    }
+    barrier();
+    if (tid < blocks) {
+        uint b = tid;
+        float amax = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            float a = abs(sx_f[b * 32u + j]);
+            if (a > amax) amax = a;
+        }
+        float d = div_rn(amax, 127.0);
+        float id = (amax != 0.0) ? div_rn(127.0, amax) : 0.0;
+        uint dbits = f32_to_f16(d);
+        sx_d[b] = f16_to_f32(dbits);
+        for (uint w = 0u; w < 8u; ++w) {
+            uint word = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint j = w * 4u + k;
+                int q = int(round_even(sx_f[b * 32u + j] * id));
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                sx_q[b * 32u + j] = q;
+                word |= (uint(q) & 0xFFu) << (8u * k);
+            }
+            sx_w[b * 8u + w] = word;
+            if (pc.debug != 0u) dbg[b * 9u + 1u + w] = word;
+        }
+        if (pc.debug != 0u) dbg[b * 9u] = dbits;
+    }
+    barrier();
+    float acc = 0.0;
+    for (uint b = 0u; b < blocks; ++b) {
+        for (uint idx = tid; idx < 128u * 9u; idx += 128u) {
+            uint r = idx / 9u;
+            uint wd = idx - r * 9u;
+            uint oo = gl_WorkGroupID.x * 128u + r;
+            sw[idx] = (oo < pc.OUT) ? w[(oo * blocks + b) * 9u + wd] : 0u;
+        }
+        barrier();
+        if (o < pc.OUT) {
+            uint base = tid * 9u;
+            float sd = f16_to_f32(sw[base] & 0xFFFFu);
+            int sum = 0;
+            for (uint wd = 0u; wd < 8u; ++wd) {
+                uint ww = sw[base + 1u + wd];
+                uint xw = sx_w[b * 8u + wd];
+                for (uint k = 0u; k < 4u; ++k) sum += unpack_i8(ww, k) * unpack_i8(xw, k);
+            }
+            acc = fma(float(sum), sd * sx_d[b], acc);
+        }
+        barrier();
+    }
+    if (o < pc.OUT) y[t * pc.OUT + o] += acc;
+}
