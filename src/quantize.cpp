@@ -73,6 +73,7 @@ void pread_exact(int fd, void* buf, size_t n, uint64_t off) {
     char* p = (char*)buf;
     while (n > 0) {
         ssize_t r = ::pread(fd, p, n, (off_t)off);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             char msg[256];
             std::snprintf(msg, sizeof(msg), "pread failed: off=%llu n=%zu r=%zd errno=%d",
@@ -149,8 +150,14 @@ bool is_kv_shared_ignored(const std::string& name, int first_shared) {
     size_t q = pfx.size();
     size_t dot = name.find('.', q);
     if (dot == std::string::npos) return false;
-    int layer = std::atoi(name.substr(q, dot - q).c_str());
-    if (layer < first_shared) return false;
+    std::string lstr = name.substr(q, dot - q);
+    if (lstr.empty()) return false;
+    for (unsigned char c : lstr) if (c < '0' || c > '9') return false;
+    char* lend = nullptr;
+    errno = 0;
+    long long layer = std::strtoll(lstr.c_str(), &lend, 10);
+    if (errno != 0 || lend != lstr.c_str() + lstr.size() || layer < 0 || layer > INT32_MAX) return false;
+    if ((int)layer < first_shared) return false;
     return ends_with(name, ".self_attn.k_proj.weight") ||
            ends_with(name, ".self_attn.v_proj.weight") ||
            ends_with(name, ".self_attn.k_norm.weight");
@@ -177,7 +184,17 @@ int main(int argc, char** argv) try {
         if (a == "--index" && i + 1 < argc) index_path = argv[++i];
         else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
-        else if (a == "--bits" && i + 1 < argc) bits = std::atoi(argv[++i]);
+        else if (a == "--bits" && i + 1 < argc) {
+            std::string bs = argv[++i];
+            char* bend = nullptr;
+            errno = 0;
+            long bv = std::strtol(bs.c_str(), &bend, 10);
+            if (errno != 0 || bend == bs.c_str() || *bend != '\0' || (bv != 4 && bv != 8)) {
+                std::fprintf(stderr, "unsupported --bits '%s' (use 4 or 8)\n", bs.c_str());
+                return 2;
+            }
+            bits = (int)bv;
+        }
         else if (a == "--keep-q8" && i + 1 < argc) { keep_q8_spec = argv[++i]; keep_q8_seen = true; }
         else if (a == "--preset" && i + 1 < argc) { preset = argv[++i]; preset_seen = true; }
         else if (a == "--quant-ple-proj") g_quant_ple_proj = true;
@@ -194,6 +211,10 @@ int main(int argc, char** argv) try {
     }
     if (const char* ev = std::getenv("IRIS_QUANT_PLE_PROJ")) {
         if (std::string(ev) == "1") g_quant_ple_proj = true;
+    }
+    if (g_quant_ple_proj && bits != 4) {
+        std::fprintf(stderr, "error: --quant-ple-proj / IRIS_QUANT_PLE_PROJ=1 requires --bits 4 (runtime accepts F32 or Q4_AFFINE_G128)\n");
+        return 2;
     }
     if (preset_seen) {
         if (keep_q8_seen) {
@@ -220,7 +241,7 @@ int main(int argc, char** argv) try {
         }
         std::fprintf(stderr, "iris-quantize: preset '%s' -> keep_q8=%s\n", preset.c_str(), keep_q8_spec.c_str());
     }
-    if (index_path.empty() || out_path.empty()) { std::fprintf(stderr, "missing args\n"); return 2; }
+    if (index_path.empty() || config_path.empty() || out_path.empty()) { std::fprintf(stderr, "missing args (--index, --config, --out are required)\n"); return 2; }
     if (bits == 4) {
         if (!q4_format_selftest_quiet()) { std::fprintf(stderr, "q4_format_selftest FAILED\n"); return 5; }
         std::fprintf(stderr, "q4_format_selftest: PASS\n");
@@ -243,17 +264,18 @@ int main(int argc, char** argv) try {
     const Json* weight_map = index.find("weight_map");
     if (!weight_map || !weight_map->is_object()) { std::fprintf(stderr, "bad index\n"); return 2; }
 
-    std::string config_json = config_path.empty() ? "{}" : read_text_file(config_path);
+    std::string config_json = read_text_file(config_path);
     int first_shared_layer = 24;
-    try {
+    {
         Json cj = parse_json(config_json);
+        if (!cj.is_object()) throw std::runtime_error("config JSON root must be an object");
         const Json* tc = cj.find("text_config");
         const Json& c = (tc && tc->is_object()) ? *tc : cj;
-        int nl = (int)c.get_int("num_hidden_layers", 0);
-        int nsh = (int)c.get_int("num_kv_shared_layers", 0);
-        if (nl > 0 && nsh >= 0) first_shared_layer = nl - nsh;
-    } catch (const std::exception&) {
-        std::fprintf(stderr, "warning: could not parse config for num_kv_shared_layers, using default %d\n", first_shared_layer);
+        int64_t nl = c.get_int("num_hidden_layers", 0);
+        int64_t nsh = c.get_int("num_kv_shared_layers", 0);
+        if (nl < 0 || nsh < 0 || (nl > 0 && nsh >= nl) || nl > INT32_MAX)
+            throw std::runtime_error("invalid num_hidden_layers / num_kv_shared_layers in config");
+        if (nl > 0) first_shared_layer = (int)(nl - nsh);
     }
 
     // Open each referenced safetensors file once.
@@ -325,6 +347,9 @@ int main(int argc, char** argv) try {
                         p0 = p1 + 1;
                     }
                 }
+                // Runtime PLE embed gather always requires Q8_0; PLE model_proj opt-in always requires Q4_AFFINE_G128.
+                if (s.name.find("embed_tokens_per_layer.weight") != std::string::npos) keep8 = true;
+                if (g_quant_ple_proj && s.name == "model.language_model.per_layer_model_projection.weight") keep8 = false;
                 if (!keep8) {
                     if (row % Q4_GROUP == 0 && numel % Q4_GROUP == 0) dt = DType::Q4_AFFINE_G128;
                     else keep8 = true;
@@ -349,6 +374,25 @@ int main(int argc, char** argv) try {
                  : numel * sizeof(float);
         t.offset = 0;
     }
+    if (g_fwht_q3_mlp) {
+        // Enforce gate/up FWHT-Q3 pairing so custom --keep-q8 cannot emit mismatched pairs.
+        std::unordered_map<std::string, DType> gate_dt, up_dt;
+        for (const auto& t : hdr.tensors) {
+            if (ends_with(t.name, ".mlp.gate_proj.weight"))
+                gate_dt[t.name.substr(0, t.name.size() - 21)] = t.dtype;
+            else if (ends_with(t.name, ".mlp.up_proj.weight"))
+                up_dt[t.name.substr(0, t.name.size() - 19)] = t.dtype;
+        }
+        for (const auto& kv : gate_dt) {
+            auto uit = up_dt.find(kv.first);
+            if (uit != up_dt.end()) {
+                bool g3 = (kv.second == DType::Q3_AFFINE_G128);
+                bool u3 = (uit->second == DType::Q3_AFFINE_G128);
+                if (g3 != u3)
+                    throw std::runtime_error("FWHT-Q3 gate/up dtype mismatch for " + kv.first);
+            }
+        }
+    }
     hdr.version = 1;
     for (const auto& t : hdr.tensors) {
         if (t.dtype == DType::Q3_AFFINE_G128) { hdr.version = 2; break; }
@@ -356,7 +400,12 @@ int main(int argc, char** argv) try {
     uint64_t data_start = 0;
     serialize_iris_header(hdr, data_start);
     uint64_t off = data_start;
-    for (auto& t : hdr.tensors) { t.offset = off; off += t.nbytes; }
+    for (auto& t : hdr.tensors) {
+        if (t.nbytes > (uint64_t)std::numeric_limits<int64_t>::max() - off)
+            throw std::runtime_error("output file offset exceeds INT64_MAX");
+        t.offset = off;
+        off += t.nbytes;
+    }
     uint64_t total_size = off;
     auto header_bytes = serialize_iris_header(hdr, data_start);
 
@@ -378,7 +427,7 @@ int main(int argc, char** argv) try {
                  hdr.tensors.size(), (unsigned long long)data_start,
                  (unsigned long long)total_size, (double)total_size / (1024.0*1024.0*1024.0));
 
-    const std::string tmp_out = out_path + ".tmp";
+    std::string tmp_tmpl = out_path + ".tmp.XXXXXX";
     struct OutGuard {
         int fd = -1;
         std::string path;
@@ -388,15 +437,19 @@ int main(int argc, char** argv) try {
             if (fd >= 0) ::close(fd);
             if (created && !committed && !path.empty()) ::unlink(path.c_str());
         }
-    } out_g{-1, tmp_out, false, false};
-    out_g.fd = ::open(tmp_out.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (out_g.fd < 0) { std::perror("open out"); return 4; }
+    } out_g{-1, "", false, false};
+    out_g.fd = ::mkstemp(tmp_tmpl.data());
+    if (out_g.fd < 0) { std::perror("mkstemp out"); return 4; }
+    ::fchmod(out_g.fd, 0644);
+    const std::string tmp_out = tmp_tmpl;
+    out_g.path = tmp_out;
     out_g.created = true;
     int out_fd = out_g.fd;
     auto write_exact = [&](const void* data, size_t n, uint64_t pos) {
         const char* p = (const char*)data;
         while (n > 0) {
             ssize_t w = ::pwrite(out_fd, p, n, (off_t)pos);
+            if (w < 0 && errno == EINTR) continue;
             if (w <= 0) {
                 char msg[256];
                 std::snprintf(msg, sizeof(msg), "pwrite failed: pos=%llu n=%zu errno=%d",
@@ -510,14 +563,25 @@ int main(int argc, char** argv) try {
             write_exact(fbuf.data(), numel * sizeof(float), t.offset);
         }
     }
-    if (::close(out_g.fd) != 0) throw std::runtime_error("close output failed");
+    if (::fsync(out_g.fd) != 0) throw std::runtime_error("fsync output failed");
+    int cfd = out_g.fd;
     out_g.fd = -1;
+    if (::close(cfd) != 0) throw std::runtime_error("close output failed");
     if (::rename(tmp_out.c_str(), out_path.c_str()) != 0) {
         char msg[256];
         std::snprintf(msg, sizeof(msg), "rename failed: errno=%d", errno);
         throw std::runtime_error(msg);
     }
     out_g.committed = true;
+    {
+        std::string pdir = dirname_of(out_path);
+        if (pdir.empty()) pdir = ".";
+        int dfd = ::open(pdir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) {
+            ::fsync(dfd);
+            ::close(dfd);
+        }
+    }
 
     auto t_end = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(t_end - t_start).count();

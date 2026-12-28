@@ -532,7 +532,15 @@ struct IrisTensorInfo {
     DType dtype;
     uint64_t offset;   // absolute from file start
     uint64_t nbytes;
-    uint64_t numel() const { uint64_t n = 1; for (auto d : dims) n *= d; return n; }
+    uint64_t numel() const {
+        uint64_t n = 1;
+        for (auto d : dims) {
+            if (d != 0 && n > std::numeric_limits<uint64_t>::max() / d)
+                throw std::runtime_error("IrisTensorInfo::numel overflow for " + name);
+            n *= d;
+        }
+        return n;
+    }
     uint32_t ndim() const { return (uint32_t)dims.size(); }
 };
 
@@ -545,6 +553,16 @@ struct IrisHeader {
 
 // Serialize header + directory (everything before tensor data); sets data_start.
 inline std::vector<uint8_t> serialize_iris_header(const IrisHeader& h, uint64_t& data_start) {
+    if (h.tensors.size() > (1u << 20))
+        throw std::runtime_error("IRIS header ntensors exceeds cap");
+    if (h.config_json.size() > (64ull << 20))
+        throw std::runtime_error("IRIS header config_json exceeds 64 MiB cap");
+    for (const auto& t : h.tensors) {
+        if (t.name.size() > 4096u)
+            throw std::runtime_error("IRIS header tensor name exceeds 4096 bytes: " + t.name);
+        if (t.dims.size() > 8u)
+            throw std::runtime_error("IRIS header tensor ndim exceeds 8: " + t.name);
+    }
     std::vector<uint8_t> buf;
     auto put = [&](const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; buf.insert(buf.end(), b, b + n); };
     auto put_u32 = [&](uint32_t v) { put(&v, 4); };
