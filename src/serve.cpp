@@ -831,7 +831,8 @@ struct ServerState {
     bool microbatch_enabled = false;
     int microbatch_max = 1; // effective B after KV-arena memory guard
     bool microbatch_guard_fallback = false;
-    MicroBatcher* batcher = nullptr;
+    std::shared_ptr<MicroBatcher> batcher;
+    std::mutex batcher_mtx;
     uint64_t mb_batches = 0;
     uint64_t mb_max_batch_seen = 0;
     // Opt-in IRIS_SERVE_DFLASH=1 telemetry (aggregated under gen_mutex).
@@ -1597,9 +1598,28 @@ static size_t utf8_safe_prefix_len(const std::string& s, size_t max_len) {
 // Incremental parser: emits reasoning_content during the thought channel and
 // content after <channel|>. Keeps only the minimal lookahead window needed to
 // recognize markers split across token fragments.
+static size_t trailing_partial_marker_len(const std::string& s,
+                                          std::initializer_list<const char*> markers) {
+    size_t best = 0;
+    for (const char* m : markers) {
+        size_t mlen = std::strlen(m);
+        size_t lim = std::min(s.size(), mlen > 0 ? mlen - 1 : 0);
+        for (size_t k = lim; k > best; --k) {
+            if (s.compare(s.size() - k, k, m, 0, k) == 0) {
+                best = k;
+                break;
+            }
+        }
+    }
+    return best;
+}
+
 class ReasoningStreamParser {
 public:
     using Fn = std::function<void(const std::string&)>;
+
+    explicit ReasoningStreamParser(bool initial_reasoning = false)
+        : state_(initial_reasoning ? Reasoning : Start) {}
 
     void feed(const std::string& frag, const Fn& on_reasoning, const Fn& on_content) {
         if (frag.empty()) return;
@@ -1661,8 +1681,29 @@ public:
 
     void flush(const Fn& on_reasoning, const Fn& on_content) {
         if (buf_.empty()) return;
-        if (state_ == Reasoning) emit(on_reasoning, buf_);
-        else emit(on_content, buf_);
+        if (state_ == Header) {
+            buf_.clear();
+            return;
+        }
+        if (state_ == Start) {
+            size_t nw = 0;
+            while (nw < buf_.size() &&
+                   (buf_[nw] == ' ' || buf_[nw] == '\t' || buf_[nw] == '\r' || buf_[nw] == '\n')) {
+                ++nw;
+            }
+            size_t avail = buf_.size() - nw;
+            if (avail > 0 && avail < kReasoningOpen.size() &&
+                kReasoningOpen.compare(0, avail, buf_, nw, avail) == 0) {
+                buf_.clear();
+                return;
+            }
+        }
+        if (state_ == Reasoning) {
+            size_t drop = trailing_partial_marker_len(buf_, {kReasoningClose.c_str()});
+            if (drop < buf_.size()) emit(on_reasoning, buf_.substr(0, buf_.size() - drop));
+        } else {
+            emit(on_content, buf_);
+        }
         buf_.clear();
     }
 
@@ -1829,24 +1870,40 @@ private:
     Json parse_number() {
         size_t start = p_;
         if (cur() == '-') ++p_;
-        size_t digits = 0;
-        while (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') { ++p_; ++digits; }
+        if (p_ >= s_.size()) { ok_ = false; return Json(); }
+        if (s_[p_] == '0') {
+            ++p_;
+            if (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') { ok_ = false; return Json(); }
+        } else if (s_[p_] >= '1' && s_[p_] <= '9') {
+            while (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') ++p_;
+        } else {
+            ok_ = false;
+            return Json();
+        }
         if (p_ < s_.size() && s_[p_] == '.') {
             ++p_;
-            while (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') { ++p_; ++digits; }
+            size_t fd = 0;
+            while (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') { ++p_; ++fd; }
+            if (fd == 0) { ok_ = false; return Json(); }
         }
-        if (digits == 0) { ok_ = false; Json j; return j; }
         if (p_ < s_.size() && (s_[p_] == 'e' || s_[p_] == 'E')) {
             ++p_;
             if (p_ < s_.size() && (s_[p_] == '+' || s_[p_] == '-')) ++p_;
             size_t ed = 0;
             while (p_ < s_.size() && s_[p_] >= '0' && s_[p_] <= '9') { ++p_; ++ed; }
-            if (ed == 0) { ok_ = false; Json j; return j; }
+            if (ed == 0) { ok_ = false; return Json(); }
         }
         std::string tok = s_.substr(start, p_ - start);
+        errno = 0;
+        char* ep = nullptr;
+        double val = std::strtod(tok.c_str(), &ep);
+        if (ep != tok.c_str() + tok.size() || errno == ERANGE || !std::isfinite(val)) {
+            ok_ = false;
+            return Json();
+        }
         Json j;
         j.type = Json::Type::Number;
-        j.num = std::strtod(tok.c_str(), nullptr);
+        j.num = val;
         return j;
     }
     Json parse_value() {
@@ -1992,10 +2049,10 @@ bool parse_tool_call_body(const std::string& body, std::string& name_out, std::s
     try {
         Json chk = parse_json(compact);
         if (!chk.is_object()) return false;
+        args_out = json_serialize(chk);
     } catch (const std::exception&) {
         return false;
     }
-    args_out = std::move(compact);
     return true;
 }
 
@@ -2022,9 +2079,29 @@ public:
     void flush() {
         if (state_ == Done) { buf_.clear(); return; }
         if (!buf_.empty()) {
-            if (state_ == Reasoning) emit_reasoning(buf_);
-            else if (state_ == ToolCall) { had_invalid_ = true; emit_content(buf_); }
-            else emit_content(buf_);
+            if (state_ == Header) {
+                buf_.clear();
+            } else if (state_ == Start) {
+                size_t nw = 0;
+                while (nw < buf_.size() &&
+                       (buf_[nw] == ' ' || buf_[nw] == '\t' || buf_[nw] == '\r' || buf_[nw] == '\n')) {
+                    ++nw;
+                }
+                size_t avail = buf_.size() - nw;
+                if (!(avail > 0 && avail < 10 &&
+                      std::string("<|channel>").compare(0, avail, buf_, nw, avail) == 0)) {
+                    emit_content(buf_);
+                }
+            } else if (state_ == Reasoning) {
+                size_t drop = trailing_partial_marker_len(buf_, {"<channel|>", "<|tool_call>", "<|tool_response>"});
+                if (drop < buf_.size()) emit_reasoning(buf_.substr(0, buf_.size() - drop));
+            } else if (state_ == ToolCall) {
+                had_invalid_ = true;
+                emit_content(buf_);
+            } else {
+                size_t drop = trailing_partial_marker_len(buf_, {"<|tool_call>", "<|tool_response>", "<tool_response|>"});
+                if (drop < buf_.size()) emit_content(buf_.substr(0, buf_.size() - drop));
+            }
             buf_.clear();
         }
         if (state_ == ToolCall) had_invalid_ = true;
@@ -2149,11 +2226,48 @@ private:
                 return;
             }
             if (state_ == ToolCall) {
-                size_t pc = buf_.find(kToolClose);
-                size_t pr = buf_.find(kToolResp);
-                if (pc != npos || pr != npos) {
-                    bool use_close = (pc != npos && (pr == npos || pc < pr));
-                    size_t pos = use_close ? pc : pr;
+                // Scan quote/Gemma-string-aware so markers inside string literals do not truncate.
+                bool in_json_str = false;
+                bool json_esc = false;
+                bool in_gemma_str = false;
+                size_t pos = npos;
+                bool use_close = false;
+                for (size_t i = 0; i < buf_.size(); ) {
+                    if (in_gemma_str) {
+                        if (buf_.compare(i, 5, "<|\"|>") == 0) {
+                            in_gemma_str = false;
+                            i += 5;
+                            continue;
+                        }
+                        ++i;
+                        continue;
+                    }
+                    if (in_json_str) {
+                        if (json_esc) { json_esc = false; ++i; continue; }
+                        if (buf_[i] == '\\') { json_esc = true; ++i; continue; }
+                        if (buf_[i] == '"') in_json_str = false;
+                        ++i;
+                        continue;
+                    }
+                    if (buf_.compare(i, kToolClose.size(), kToolClose) == 0) {
+                        pos = i; use_close = true; break;
+                    }
+                    if (buf_.compare(i, kToolResp.size(), kToolResp) == 0) {
+                        pos = i; use_close = false; break;
+                    }
+                    if (buf_.compare(i, 5, "<|\"|>") == 0) {
+                        in_gemma_str = true;
+                        i += 5;
+                        continue;
+                    }
+                    if (buf_[i] == '"') {
+                        in_json_str = true;
+                        ++i;
+                        continue;
+                    }
+                    ++i;
+                }
+                if (pos != npos) {
                     std::string body = buf_.substr(0, pos);
                     size_t consumed = pos + (use_close ? kToolClose.size() : kToolResp.size());
                     buf_.erase(0, consumed);
@@ -2314,6 +2428,16 @@ public:
         j->gr.finish_reason = "length";
         {
             std::lock_guard<std::mutex> lk(q_mtx);
+            if (stop_flag || g_stop) {
+                j->gr.finish_reason = "stop";
+                std::lock_guard<std::mutex> lk2(j->mtx);
+                j->done = true;
+                j->cv.notify_all();
+                return j;
+            }
+            const size_t max_pending = (size_t)std::max(1, max_batch) * 16u;
+            if (pending.size() >= max_pending)
+                throw std::runtime_error("server busy: micro-batch queue full");
             pending.push_back(j);
         }
         q_cv.notify_one();
@@ -2342,7 +2466,7 @@ private:
     std::deque<MbJobPtr> pending;
     std::mutex q_mtx;
     std::condition_variable q_cv;
-    bool stop_flag = false;
+    std::atomic<bool> stop_flag{false};
     std::thread worker;
 
     void emit_token(const MbJobPtr& j, int32_t ntok) {
@@ -2368,9 +2492,15 @@ private:
         }
     }
 
-    void finish_job(MbJobPtr j) {
-        std::string utail = j->utf8_buf.flush();
-        if (j->on_fragment && !utail.empty()) j->on_fragment(utail);
+    void finish_job(MbJobPtr j) noexcept {
+        if (j->on_fragment) {
+            try {
+                std::string utail = j->utf8_buf.flush();
+                if (!utail.empty()) j->on_fragment(utail);
+            } catch (...) {
+                if (!j->err) j->err = std::current_exception();
+            }
+        }
         auto now = Clock::now();
         j->gr.prompt_tokens = (int)j->ids.size();
         j->gr.cached_tokens = 0;
@@ -2486,13 +2616,22 @@ private:
         }
     }
 
-    void abort_all() {
+    void abort_all(std::vector<MbJobPtr>* extra = nullptr) noexcept {
         for (int s = 0; s < 4; ++s) {
             if (slots[s]) {
                 slots[s]->stopped = true;
                 slots[s]->gr.finish_reason = "stop";
                 finish_job(slots[s]);
             }
+        }
+        if (extra) {
+            for (auto& j : *extra) {
+                if (!j || j->done) continue;
+                j->stopped = true;
+                j->gr.finish_reason = "stop";
+                finish_job(j);
+            }
+            extra->clear();
         }
         std::deque<MbJobPtr> dropped;
         {
@@ -2523,19 +2662,25 @@ private:
                 if (!any_slot && pending.empty()) {
                     while (pending.empty() && !stop_flag && !g_stop) q_cv.wait(lk);
                 }
-                if (!any_slot && pending.empty() && (stop_flag || g_stop)) {
-                    aborted_loop_break = true;
+                if (stop_flag || g_stop) {
+                    lk.unlock();
+                    abort_all();
                     break;
                 }
                 if (!any_slot && !pending.empty()) {
                     // Coalesce a short window when idle so concurrent B requests
                     // enter the same micro-batch even if their HTTP arrivals straddle.
-                    if (max_batch > 1 && !g_stop) {
+                    if (max_batch > 1 && !stop_flag && !g_stop) {
                         auto deadline = Clock::now() + std::chrono::milliseconds(coalesce_ms);
                         while (!stop_flag && !g_stop && pending.size() < (size_t)max_batch) {
                             if (q_cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
                         }
                     }
+                }
+                if (stop_flag || g_stop) {
+                    lk.unlock();
+                    abort_all();
+                    break;
                 }
                 int free_slots = 0;
                 for (int s = 0; s < max_batch; ++s) if (!slots[s]) ++free_slots;
@@ -2544,13 +2689,25 @@ private:
                     pending.pop_front();
                 }
             }
-            if (g_stop) { abort_all(); break; }
-            for (auto& j : incoming) {
+            if (stop_flag || g_stop) { abort_all(&incoming); break; }
+            for (size_t ii = 0; ii < incoming.size(); ++ii) {
+                MbJobPtr j = std::move(incoming[ii]);
+                if (!j) continue;
+                if (j->cancel && j->cancel->load()) {
+                    j->stopped = true;
+                    j->gr.finish_reason = "stop";
+                    finish_job(j);
+                    continue;
+                }
                 int slot = -1;
                 for (int s = 0; s < max_batch; ++s) if (!slots[s]) { slot = s; break; }
                 if (slot < 0) {
                     std::lock_guard<std::mutex> lk(q_mtx);
                     pending.push_front(j);
+                    for (size_t k = incoming.size(); k-- > ii + 1; ) {
+                        if (incoming[k]) pending.push_front(std::move(incoming[k]));
+                    }
+                    incoming.clear();
                     break;
                 }
                 j->slot = slot;
@@ -2561,9 +2718,9 @@ private:
                     j->err = std::current_exception();
                     finish_job(j);
                 }
-                if (g_stop) break;
+                if (stop_flag || g_stop) break;
             }
-            if (g_stop) { abort_all(); break; }
+            if (stop_flag || g_stop) { abort_all(&incoming); break; }
             bool any_active = false;
             for (int s = 0; s < 4; ++s) if (slots[s]) any_active = true;
             if (any_active) {
@@ -2580,10 +2737,7 @@ private:
                 }
             }
         }
-        (void)aborted_loop_break;
     }
-
-    bool aborted_loop_break = false;
 };
 
 // Micro-batched request entry: enqueue + wait on the batch worker, then update
@@ -2591,8 +2745,13 @@ private:
 void run_generation_mb(ServerState& st, const std::vector<int>& ids, int max_tokens,
                        const SampleParams& sp, const std::function<void(const std::string&)>& on_fragment,
                        GenResult& gr, std::atomic<bool>* cancel = nullptr) {
-    if (!st.batcher) throw std::runtime_error("micro-batch worker unavailable");
-    MbJobPtr j = st.batcher->submit(ids, max_tokens, sp, on_fragment, cancel);
+    std::shared_ptr<MicroBatcher> b;
+    {
+        std::lock_guard<std::mutex> blk(st.batcher_mtx);
+        b = st.batcher;
+    }
+    if (!b) throw std::runtime_error("micro-batch worker unavailable");
+    MbJobPtr j = b->submit(ids, max_tokens, sp, on_fragment, cancel);
     MicroBatcher::wait_job(j);
     gr = j->gr;
     {
@@ -3364,7 +3523,7 @@ void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat
         auto on_content = [&](const std::string& s) { send_delta("content", s); };
 
         if (!cp.tools_enabled) {
-            ReasoningStreamParser rparser;
+            ReasoningStreamParser rparser(ends_in_thought);
             auto on_content_stop = [&](const std::string& s) {
                 std::string allowed = stop_filter.feed(s);
                 if (!allowed.empty()) on_content(allowed);
@@ -3642,7 +3801,7 @@ void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat
     }
 
     std::string reasoning, content;
-    ReasoningStreamParser rparser;
+    ReasoningStreamParser rparser(ends_in_thought);
     auto ns_on_reason = [&](const std::string& s) { reasoning += s; };
     auto ns_on_cont = [&](const std::string& s) {
         std::string allowed = stop_filter.feed(s);
@@ -4074,10 +4233,13 @@ int main(int argc, char** argv) {
                              "IRIS_SERVE_MICROBATCH fallback: effective_B=%d (KV-arena memory guard)\n", eff);
             std::fflush(stderr);
         }
-        std::unique_ptr<MicroBatcher> batcher;
+        std::shared_ptr<MicroBatcher> batcher;
         if (st.microbatch_enabled) {
-            batcher = std::make_unique<MicroBatcher>(&ctx, &model, &tok, &st, st.microbatch_max, mb_wait_ms);
-            st.batcher = batcher.get();
+            batcher = std::make_shared<MicroBatcher>(&ctx, &model, &tok, &st, st.microbatch_max, mb_wait_ms);
+            {
+                std::lock_guard<std::mutex> blk(st.batcher_mtx);
+                st.batcher = batcher;
+            }
             batcher->start();
         }
 
@@ -4133,12 +4295,16 @@ int main(int argc, char** argv) {
             }
         }
         if (st.microbatch_enabled) {
+            {
+                std::lock_guard<std::mutex> blk(st.batcher_mtx);
+                st.batcher.reset();
+            }
+            if (batcher) batcher->stop_and_join();
             for (int i = 0; i < 1000 && active_clients.load() > 0; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (active_clients.load() > 0)
                 std::fprintf(stderr, "iris-serve: shutdown with %d client thread(s) still active\n",
                              active_clients.load());
-            if (batcher) batcher->stop_and_join();
         }
         ::close(lfd);
         std::fprintf(stderr, "SERVE_SHUTDOWN requests=%llu chat_requests=%llu prefix_kv_hits=%llu prefix_kv_misses=%llu\n",
