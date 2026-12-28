@@ -30,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -521,10 +522,11 @@ bool write_all(int fd, const char* data, size_t n) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(CLIENT_TIMEOUT_S);
     size_t off = 0;
     while (off < n) {
+        if (g_stop) return false;
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) return false;
         auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        int timeout_ms = (rem_ms > 0) ? (int)std::min<int64_t>(rem_ms, CLIENT_TIMEOUT_S * 1000) : 1;
+        int timeout_ms = (rem_ms > 0) ? (int)std::min<int64_t>(rem_ms, 500) : 1;
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLOUT;
@@ -533,7 +535,7 @@ bool write_all(int fd, const char* data, size_t n) {
             if (errno == EINTR) continue;
             return false;
         }
-        if (pr == 0) return false;
+        if (pr == 0) continue;
         ssize_t w = ::send(fd, data + off, n - off, 0);
         if (w < 0) {
             if (errno == EINTR) continue;
@@ -602,6 +604,11 @@ static ssize_t recv_with_deadline(int fd, void* buf, size_t len,
                                   std::chrono::steady_clock::time_point deadline,
                                   int& err_status, std::string& err_msg) {
     while (true) {
+        if (g_stop) {
+            err_status = 503;
+            err_msg = "server shutting down";
+            return -2;
+        }
         auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             err_status = 408;
@@ -609,7 +616,7 @@ static ssize_t recv_with_deadline(int fd, void* buf, size_t len,
             return -2;
         }
         auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        int timeout_ms = (rem_ms > 0) ? (int)std::min<int64_t>(rem_ms, CLIENT_TIMEOUT_S * 1000) : 1;
+        int timeout_ms = (rem_ms > 0) ? (int)std::min<int64_t>(rem_ms, 500) : 1;
         struct pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLIN;
@@ -618,11 +625,7 @@ static ssize_t recv_with_deadline(int fd, void* buf, size_t len,
             if (errno == EINTR) continue;
             return -1;
         }
-        if (pr == 0) {
-            err_status = 408;
-            err_msg = "receive timeout";
-            return -2;
-        }
+        if (pr == 0) continue;
         ssize_t n = ::recv(fd, buf, len, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -1598,22 +1601,6 @@ static size_t utf8_safe_prefix_len(const std::string& s, size_t max_len) {
 // Incremental parser: emits reasoning_content during the thought channel and
 // content after <channel|>. Keeps only the minimal lookahead window needed to
 // recognize markers split across token fragments.
-static size_t trailing_partial_marker_len(const std::string& s,
-                                          std::initializer_list<const char*> markers) {
-    size_t best = 0;
-    for (const char* m : markers) {
-        size_t mlen = std::strlen(m);
-        size_t lim = std::min(s.size(), mlen > 0 ? mlen - 1 : 0);
-        for (size_t k = lim; k > best; --k) {
-            if (s.compare(s.size() - k, k, m, 0, k) == 0) {
-                best = k;
-                break;
-            }
-        }
-    }
-    return best;
-}
-
 class ReasoningStreamParser {
 public:
     using Fn = std::function<void(const std::string&)>;
@@ -1685,25 +1672,8 @@ public:
             buf_.clear();
             return;
         }
-        if (state_ == Start) {
-            size_t nw = 0;
-            while (nw < buf_.size() &&
-                   (buf_[nw] == ' ' || buf_[nw] == '\t' || buf_[nw] == '\r' || buf_[nw] == '\n')) {
-                ++nw;
-            }
-            size_t avail = buf_.size() - nw;
-            if (avail > 0 && avail < kReasoningOpen.size() &&
-                kReasoningOpen.compare(0, avail, buf_, nw, avail) == 0) {
-                buf_.clear();
-                return;
-            }
-        }
-        if (state_ == Reasoning) {
-            size_t drop = trailing_partial_marker_len(buf_, {kReasoningClose.c_str()});
-            if (drop < buf_.size()) emit(on_reasoning, buf_.substr(0, buf_.size() - drop));
-        } else {
-            emit(on_content, buf_);
-        }
+        if (state_ == Reasoning) emit(on_reasoning, buf_);
+        else emit(on_content, buf_);
         buf_.clear();
     }
 
@@ -2081,26 +2051,13 @@ public:
         if (!buf_.empty()) {
             if (state_ == Header) {
                 buf_.clear();
-            } else if (state_ == Start) {
-                size_t nw = 0;
-                while (nw < buf_.size() &&
-                       (buf_[nw] == ' ' || buf_[nw] == '\t' || buf_[nw] == '\r' || buf_[nw] == '\n')) {
-                    ++nw;
-                }
-                size_t avail = buf_.size() - nw;
-                if (!(avail > 0 && avail < 10 &&
-                      std::string("<|channel>").compare(0, avail, buf_, nw, avail) == 0)) {
-                    emit_content(buf_);
-                }
             } else if (state_ == Reasoning) {
-                size_t drop = trailing_partial_marker_len(buf_, {"<channel|>", "<|tool_call>", "<|tool_response>"});
-                if (drop < buf_.size()) emit_reasoning(buf_.substr(0, buf_.size() - drop));
+                emit_reasoning(buf_);
             } else if (state_ == ToolCall) {
                 had_invalid_ = true;
                 emit_content(buf_);
             } else {
-                size_t drop = trailing_partial_marker_len(buf_, {"<|tool_call>", "<|tool_response>", "<tool_response|>"});
-                if (drop < buf_.size()) emit_content(buf_.substr(0, buf_.size() - drop));
+                emit_content(buf_);
             }
             buf_.clear();
         }
@@ -2850,18 +2807,31 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         std::fprintf(stderr, "GREEDY_GPU_ARGMAX=1 active\n");
     int last_start = compute_from;
     int lastT = 0;
-    for (int pos = compute_from; pos < P;) {
-        int T = std::min<int>((int)model.MAX_T, P - pos);
-        model.forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot);
-        last_start = pos;
-        lastT = T;
-        pos += T;
-    }
-    (void)last_start;
     Model::ArgmaxRow gpu_row{};
     std::vector<float> logits;
-    if (greedy_gpu) gpu_row = model.argmax_rows_from(cmd, model.b_y, lastT - 1, 1, true)[0];
-    else logits = model.lm_head_rows(cmd, lastT - 1, 1);
+    try {
+        for (int pos = compute_from; pos < P;) {
+            int T = std::min<int>((int)model.MAX_T, P - pos);
+            model.forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot);
+            last_start = pos;
+            lastT = T;
+            pos += T;
+        }
+        (void)last_start;
+        if (greedy_gpu) gpu_row = model.argmax_rows_from(cmd, model.b_y, lastT - 1, 1, true)[0];
+        else logits = model.lm_head_rows(cmd, lastT - 1, 1);
+    } catch (...) {
+        // Invalidate prefix metadata committed during recording if prefill threw before submit.
+        if (model.prefix_reuse_enabled) {
+            if (model.prefix_pool_slots > 1 && kv_slot >= 0 &&
+                kv_slot < (int)model.prefix_slots_meta.size()) {
+                model.prefix_slots_meta[(size_t)kv_slot].tokens.clear();
+            } else {
+                model.kv_token_history.clear();
+            }
+        }
+        throw;
+    }
     auto t_pre1 = std::chrono::steady_clock::now();
     gr.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
@@ -2951,9 +2921,21 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             double norm = 0.0;
             rd.ids.reserve(pd.ids.size());
             rd.p.reserve(pd.p.size());
-            for (size_t i = 0; i < pd.ids.size(); ++i) {
-                float w = pd.p[i] - dist_lookup(qd, pd.ids[i]);
-                if (w > 0.0f) { rd.ids.push_back(pd.ids[i]); rd.p.push_back(w); norm += w; }
+            if (qd.ids.size() <= 64u) {
+                for (size_t i = 0; i < pd.ids.size(); ++i) {
+                    float w = pd.p[i] - dist_lookup(qd, pd.ids[i]);
+                    if (w > 0.0f) { rd.ids.push_back(pd.ids[i]); rd.p.push_back(w); norm += w; }
+                }
+            } else {
+                std::unordered_map<int32_t, float> qmap;
+                qmap.reserve(qd.ids.size() * 2u);
+                for (size_t j = 0; j < qd.ids.size(); ++j) qmap[qd.ids[j]] = qd.p[j];
+                for (size_t i = 0; i < pd.ids.size(); ++i) {
+                    auto it = qmap.find(pd.ids[i]);
+                    float qv = (it != qmap.end()) ? it->second : 0.0f;
+                    float w = pd.p[i] - qv;
+                    if (w > 0.0f) { rd.ids.push_back(pd.ids[i]); rd.p.push_back(w); norm += w; }
+                }
             }
             if (rd.ids.empty() || norm <= 0.0) return smp.sample_from(pd);
             for (size_t i = 0; i < rd.p.size(); ++i) rd.p[i] = (float)(rd.p[i] / norm);
@@ -3338,7 +3320,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
     std::fflush(stderr);
 }
 
-void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat_seq) {
+void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat_seq, bool& headers_sent) {
     Json root;
     try {
         root = parse_json(body);
@@ -3499,6 +3481,7 @@ void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat
     if (cp.stream) {
         std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
                           "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        headers_sent = true;
         if (!write_all(fd, hdr.data(), hdr.size())) return;
         std::atomic<bool> cancel{false};
         auto send_sse = [&](const std::string& payload) {
@@ -3626,6 +3609,7 @@ void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat
     auto enforce_response_format = [&](std::string& content, std::string& reasoning) {
         if (!((cp.response_format == "json_schema" || cp.response_format == "json_object") &&
               gr.finish_reason == "stop")) return;
+        if (cancel.load() || g_stop || stop_filter.hit()) return;
         auto check_rf = [&](const std::string& txt, std::string& out_clean, std::string& out_err) -> bool {
             std::string cleaned = strip_json_fences(txt);
             Json parsed;
@@ -3725,6 +3709,14 @@ void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat
                 gr.prefill_ms = rgr.prefill_ms;
                 gr.decode_ms = rgr.decode_ms;
                 gr.total_ms = rgr.total_ms;
+                gr.dflash_enabled = rgr.dflash_enabled;
+                gr.spec_cycles = rgr.spec_cycles;
+                gr.spec_drafted = rgr.spec_drafted;
+                gr.spec_accepted = rgr.spec_accepted;
+                gr.spec_tau = rgr.spec_tau;
+                gr.spec_accept_rate = rgr.spec_accept_rate;
+                gr.draft_ms = rgr.draft_ms;
+                gr.verify_ms = rgr.verify_ms;
                 std::fprintf(stderr, "iris-serve info response_format repair retry succeeded (orig_total_ms=%.1f retry_total_ms=%.1f)\n",
                              orig_ms, rgr.total_ms);
             } else {
@@ -3837,6 +3829,8 @@ void handle_chat(int fd, ServerState& st, const std::string& body, uint64_t chat
 }
 
 void handle_client(int fd, ServerState& st, uint64_t conn_seq) {
+    bool headers_sent = false;
+    try {
     struct timeval tv;
     tv.tv_sec = CLIENT_TIMEOUT_S;
     tv.tv_usec = 0;
@@ -3925,7 +3919,7 @@ void handle_client(int fd, ServerState& st, uint64_t conn_seq) {
             send_error_json(fd, 405, "method not allowed", "Allow: POST\r\n");
             return;
         }
-        handle_chat(fd, st, req.body, conn_seq);
+        handle_chat(fd, st, req.body, conn_seq, headers_sent);
         return;
     }
     if (req.path == "/health" || req.path == "/v1/models") {
@@ -3933,6 +3927,25 @@ void handle_client(int fd, ServerState& st, uint64_t conn_seq) {
         return;
     }
     send_error_json(fd, 404, "not found: " + req.path);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "SERVE_ERROR handle_client: %s\n", e.what());
+        if (!headers_sent) {
+            static constexpr char kResp500[] =
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+                "Content-Length: 38\r\nConnection: close\r\n\r\n"
+                "{\"error\":{\"message\":\"internal error\"}}";
+            write_all(fd, kResp500, sizeof(kResp500) - 1);
+        }
+    } catch (...) {
+        std::fprintf(stderr, "SERVE_ERROR handle_client: unknown exception\n");
+        if (!headers_sent) {
+            static constexpr char kResp500[] =
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
+                "Content-Length: 38\r\nConnection: close\r\n\r\n"
+                "{\"error\":{\"message\":\"internal error\"}}";
+            write_all(fd, kResp500, sizeof(kResp500) - 1);
+        }
+    }
 }
 
 bool forbidden_port(int p) {
@@ -3950,6 +3963,9 @@ std::string derive_model_name(const std::string& path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
     std::string model_path, tokenizer_path, shader_dir = IRIS_SHADER_DIR;
     std::string host = "127.0.0.1";
     std::string alias;
@@ -4177,14 +4193,11 @@ int main(int argc, char** argv) {
             ::close(lfd);
             throw std::runtime_error("bind(" + host + ":" + std::to_string(port) + ") failed: " + std::strerror(e));
         }
-        if (::listen(lfd, 16) != 0) {
+        if (::listen(lfd, 128) != 0) {
             int e = errno;
             ::close(lfd);
             throw std::runtime_error("listen() failed: " + std::string(std::strerror(e)));
         }
-        std::signal(SIGPIPE, SIG_IGN);
-        std::signal(SIGINT, on_signal);
-        std::signal(SIGTERM, on_signal);
 
         ServerState st;
         st.ctx = &ctx;
@@ -4257,6 +4270,8 @@ int main(int argc, char** argv) {
 
         uint64_t conn_seq = 0;
         std::atomic<int> active_clients{0};
+        std::mutex clients_mtx;
+        std::condition_variable clients_cv;
         while (!g_stop) {
             pollfd pfd{lfd, POLLIN, 0};
             int pr = ::poll(&pfd, 1, 100);
@@ -4283,10 +4298,20 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     ++active_clients;
-                    std::thread([cfd, &st, conn_seq, &active_clients]() {
-                        handle_client(cfd, st, conn_seq);
+                    std::thread([cfd, &st, conn_seq, &active_clients, &clients_mtx, &clients_cv]() {
+                        try {
+                            handle_client(cfd, st, conn_seq);
+                        } catch (const std::exception& e) {
+                            std::fprintf(stderr, "SERVE_ERROR client thread: %s\n", e.what());
+                        } catch (...) {
+                            std::fprintf(stderr, "SERVE_ERROR client thread: unknown exception\n");
+                        }
                         ::close(cfd);
-                        --active_clients;
+                        {
+                            std::lock_guard<std::mutex> clk(clients_mtx);
+                            --active_clients;
+                            clients_cv.notify_all();
+                        }
                     }).detach();
                 } else {
                     handle_client(cfd, st, conn_seq);
@@ -4300,16 +4325,23 @@ int main(int argc, char** argv) {
                 st.batcher.reset();
             }
             if (batcher) batcher->stop_and_join();
-            for (int i = 0; i < 1000 && active_clients.load() > 0; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            if (active_clients.load() > 0)
-                std::fprintf(stderr, "iris-serve: shutdown with %d client thread(s) still active\n",
-                             active_clients.load());
+            // Wait until every client thread exits so ServerState/Model/VkCtx are never UAF'd.
+            // Client sockets abort within <=500ms via g_stop checks in poll loops.
+            std::unique_lock<std::mutex> clk(clients_mtx);
+            clients_cv.wait(clk, [&]() { return active_clients.load() == 0; });
         }
         ::close(lfd);
+        uint64_t sh_req = 0, sh_chat = 0, sh_hits = 0, sh_misses = 0;
+        {
+            std::lock_guard<std::mutex> lock(st.gen_mutex);
+            sh_req = st.requests;
+            sh_chat = st.chat_requests;
+            sh_hits = st.prefix_kv_hits;
+            sh_misses = st.prefix_kv_misses;
+        }
         std::fprintf(stderr, "SERVE_SHUTDOWN requests=%llu chat_requests=%llu prefix_kv_hits=%llu prefix_kv_misses=%llu\n",
-                     (unsigned long long)st.requests, (unsigned long long)st.chat_requests,
-                     (unsigned long long)st.prefix_kv_hits, (unsigned long long)st.prefix_kv_misses);
+                     (unsigned long long)sh_req, (unsigned long long)sh_chat,
+                     (unsigned long long)sh_hits, (unsigned long long)sh_misses);
         std::fflush(stderr);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "iris-serve ERROR: %s\n", e.what());
