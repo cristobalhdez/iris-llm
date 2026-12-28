@@ -3840,6 +3840,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     const uint32_t VPLE = NL * cfg.ple_dim;
 
     auto quant = [&](VkBuf& X, uint32_t tin, uint32_t in) {
+        if ((in % Q8_BLOCK) != 0u) throw std::runtime_error("Q8 quantize requires IN % 32 == 0");
         PC_QuantQ8 pq{tin, in};
         uint32_t blocks = tin * (in / Q8_BLOCK);
         cmd.dispatch(p_quant_q8, {&X, &b_xq}, &pq, sizeof(pq), (blocks + 3u) / 4u, 1, 1);
@@ -4005,6 +4006,12 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             ++q3_ct_decode;
             return;
         }
+        if (W.ir_dtype != (uint32_t)DType::Q8_0)
+            throw std::runtime_error("mm_q8 unexpected weight dtype");
+        if ((in % Q8_BLOCK) != 0u)
+            throw std::runtime_error("Q8 matmul requires IN % 32 == 0");
+        if ((uint64_t)out * (uint64_t)(in / Q8_BLOCK) * 9ull > UINT32_MAX)
+            throw std::runtime_error("Q8 matmul exceeds 32-bit word offset");
         uint32_t blocks = tin * (in / Q8_BLOCK);
         if (!prequant) quant(X, tin, in);
         if (!dump_dir.empty() && !dumped_xq && tin == 1 && in == 2560 && out == 2048) {
@@ -4118,6 +4125,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             cmd.dispatch(p_embed_q4, {top.embed, top.embed, &b_ids, &b_x}, &pcq, sizeof(pcq), T, 1, 1, !fast_sync);
             if (top.embed->q4_tiled) ++q4_ct_embed_t; else ++q4_ct_embed_r;
         } else if (top.embed->ir_dtype == (uint32_t)DType::Q8_0) {
+            if ((H % Q8_BLOCK) != 0u)
+                throw std::runtime_error("Q8 embed table requires hidden % 32 == 0");
             PC_Embed pc{(uint32_t)T, H, escale};
             cmd.dispatch(p_embed, {top.embed, &b_ids, &b_x}, &pc, sizeof(pc), T, 1, 1, !fast_sync);
         } else {
@@ -4125,6 +4134,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         }
         if (top.ple_embed->ir_dtype != (uint32_t)DType::Q8_0)
             throw std::runtime_error("PLE embed gather currently requires Q8 weights");
+        if ((VPLE % Q8_BLOCK) != 0u)
+            throw std::runtime_error("PLE embed table requires n_layers * ple_dim % 32 == 0");
         PC_Embed pcp{(uint32_t)T, VPLE, std::sqrt((float)cfg.ple_dim)};
         // PLE token gather only reads b_ids and writes b_ple_token; under fast_sync the
         // token-embed dispatch above runs without an intermediate barrier and this
@@ -4137,6 +4148,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             if (!env_on("IRIS_PLE_PROJ_Q4"))
                 throw std::runtime_error("per_layer_model_projection is Q4_AFFINE_G128; set IRIS_PLE_PROJ_Q4=1 (opt-in) or use an F32-PLE model");
             mm_q8(*top.ple_model_proj, b_x, (uint32_t)T, H, VPLE, b_ple_proj, 1.0f / std::sqrt((float)cfg.hidden));
+        } else if (top.ple_model_proj->ir_dtype != (uint32_t)DType::F32) {
+            throw std::runtime_error("per_layer_model_projection must be F32 or Q4_AFFINE_G128");
         } else if (ple_wmma_ok && wmma_ok && !env_on("IRIS_NO_WMMA") && T >= 16 &&
                    (H % 16u) == 0u && (VPLE % 16u) == 0u) {
             PC_Matmul pcpw{(uint32_t)T, H, VPLE, 1.0f / std::sqrt((float)cfg.hidden)};
@@ -4625,10 +4638,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             LayerW& nw = layers[i + 1];
             const bool nkv_active = (cfg.kv_src[i + 1] < 0);
             auto nis4 = [](VkBuf* b) { return b && b->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128; };
-            auto nis8 = [](VkBuf* b) { return b && b->ir_dtype == (uint32_t)DType::Q8_0; };
-            const bool nneed8 = nis8(nw.q_proj) || (nkv_active && (nis8(nw.k_proj) || nis8(nw.v_proj)));
-            const bool nneed4 = nis4(nw.q_proj) || (nkv_active && (nis4(nw.k_proj) || nis4(nw.v_proj)));
-            if (nneed4 && !nneed8) {
+            const bool nall4 = nis4(nw.q_proj) && (!nkv_active || (nis4(nw.k_proj) && nis4(nw.v_proj)));
+            if (nall4) {
                 uint32_t write_yn = (!no_q4_side &&
                     ((nw.q_proj && nw.q_proj->out8) ||
                      (nkv_active && ((nw.k_proj && nw.k_proj->out8) || (nw.v_proj && nw.v_proj->out8))))) ? 1u : 0u;
@@ -4723,6 +4734,12 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
 }
 
 void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale) {
+    if (W.ir_dtype != (uint32_t)DType::Q8_0)
+        throw std::runtime_error("q8_gemm unexpected weight dtype");
+    if ((in % Q8_BLOCK) != 0u)
+        throw std::runtime_error("Q8 matmul requires IN % 32 == 0");
+    if ((uint64_t)out * (uint64_t)(in / Q8_BLOCK) * 9ull > UINT32_MAX)
+        throw std::runtime_error("Q8 matmul exceeds 32-bit word offset");
     PC_Matmul pc{tin, in, out, yscale};
     if (tin >= 2u) {
         const bool in_ok = (in % 128u) == 0u;
