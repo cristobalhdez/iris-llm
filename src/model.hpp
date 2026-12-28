@@ -297,7 +297,7 @@ public:
     PrefixReusePlan prefix_reuse_plan(const std::vector<int>& tokens);
     // Records tokens [pos0, pos0+T) as the valid KV prefix (opt-in path only).
     void prefix_commit(const int* tokens, int T, int pos0);
-    void debug_dump_target_kv(Cmd& cmd, const std::string& dir, int64_t positions);
+    void debug_dump_target_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot = 0);
     void debug_dump_draft_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot = 0);
 
     // Computes logits for `count` rows of b_y starting at row `start` and downloads them.

@@ -2917,6 +2917,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
                 if (is_eos_token(st.eos_ids, ntok)) { gr.finish_reason = "stop"; return false; }
                 std::string frag = utf8_buf.push(st.tok->decode(std::vector<int32_t>{ntok}));
                 if (on_fragment && !frag.empty()) on_fragment(frag);
+                if (cancelled()) { gr.finish_reason = "stop"; return false; }
                 return true;
             });
         }

@@ -2463,6 +2463,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     cfg.intermediate = (int)c.get_int("intermediate_size", 10240);
     cfg.rms_eps = (float)c.get_double("rms_norm_eps", 1e-6);
     cfg.softcap = (float)c.get_double("final_logit_softcapping", 30.0);
+    if (!std::isfinite(cfg.softcap) || cfg.softcap < 0.0f)
+        throw std::runtime_error("invalid final_logit_softcapping");
     cfg.n_kv_shared = (int)c.get_int("num_kv_shared_layers", 18);
     if (cfg.hidden <= 0 || cfg.n_layers <= 0 || cfg.n_heads <= 0 || cfg.n_kv <= 0 ||
         cfg.head_dim_sliding <= 0 || cfg.head_dim_full <= 0 || cfg.sliding_window <= 0 ||
@@ -5040,13 +5042,23 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
     const uint32_t edt = top.embed->ir_dtype;
     if (edt != (uint32_t)DType::Q8_0 && edt != (uint32_t)DType::Q4_AFFINE_G128)
         throw std::runtime_error("lm_head weight must be Q8_0 or Q4_AFFINE_G128");
+    if (start < 0 || cn <= 0 || (uint32_t)cn > LM_CHUNK)
+        throw std::runtime_error("lm_head_chunk start/cn out of range");
+    const uint64_t src_off = (uint64_t)start * (uint64_t)cfg.hidden * 4ull;
+    const uint64_t copy_bytes = (uint64_t)cn * (uint64_t)cfg.hidden * 4ull;
+    if (src_off > src.bytes || copy_bytes > src.bytes - src_off || copy_bytes > b_tmp.bytes)
+        throw std::runtime_error("lm_head_chunk source/tmp bounds exceeded");
+    const uint64_t logits_bytes = (uint64_t)cn * (uint64_t)cfg.vocab * 4ull;
+    if (logits_bytes > b_logits.bytes)
+        throw std::runtime_error("lm_head_chunk logits buffer too small");
     // copy hidden rows [start .. start+cn] into b_tmp
-    uint64_t src_off = (uint64_t)start * cfg.hidden * 4;
-    cmd.copy_buf(src, b_tmp, src_off, 0, (uint64_t)cn * cfg.hidden * 4);
+    cmd.copy_buf(src, b_tmp, src_off, 0, copy_bytes);
     if (edt == (uint32_t)DType::Q4_AFFINE_G128) {
         if (!q4_ok) throw std::runtime_error("Q4 lm_head requested but Q4 kernels not ready");
         if ((cfg.hidden % 128) != 0 || (cfg.hidden / 128) > 80)
             throw std::runtime_error("Q4 lm_head requires HIDDEN % 128 == 0 and <= 10240");
+        if ((top.embed->q4_meta_off / 4ull) > UINT32_MAX || (top.embed->q4_meta_stride / 4ull) > UINT32_MAX)
+            throw std::runtime_error("Q4 lm_head meta offset exceeds 32-bit word offset");
         PC_QuantQ4 pq{(uint32_t)cn, (uint32_t)cfg.hidden};
         uint32_t groups = (uint32_t)cn * ((uint32_t)cfg.hidden / Q4_GROUP);
         cmd.dispatch(p_quant_q4_act, {&b_tmp, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
@@ -5068,6 +5080,10 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
                     cmd.dispatch(p_matmul_q4_wmma16, {top.embed, top.embed, &b_xq4_data, &b_xq4_meta, &b_logits},
                                  &pc, sizeof(pc), (uint32_t)((cfg.vocab + 63) / 64), (uint32_t)((cn + 15) / 16), 1);
                     ++q4_ct_base_t;
+                } else if (q4_wmma_tiled_ok && (cfg.vocab % 64) == 0) {
+                    cmd.dispatch(p_matmul_q4_wmma, {top.embed, top.embed, &b_xq4_data, &b_xq4_meta, &b_logits},
+                                 &pc, sizeof(pc), (uint32_t)((cfg.vocab + 63) / 64), (uint32_t)((cn + 127) / 128), 1);
+                    ++q4_ct_bm128_t;
                 } else throw std::runtime_error("no tiled Q4 lm_head route available");
             } else {
                 cmd.dispatch(p_matmul_q4_wmma, {top.embed, top.embed, &b_xq4_data, &b_xq4_meta, &b_logits},
@@ -5094,6 +5110,10 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
                          &pc, sizeof(pc), (uint32_t)((cfg.vocab + 7) / 8), (uint32_t)cn, 1); ++q4_ct_scalar_r;
         }
     } else {
+        if ((cfg.hidden % Q8_BLOCK) != 0)
+            throw std::runtime_error("Q8 lm_head requires HIDDEN % 32 == 0");
+        if ((uint64_t)cfg.vocab * (uint64_t)(cfg.hidden / Q8_BLOCK) * 9ull > UINT32_MAX)
+            throw std::runtime_error("Q8 lm_head exceeds 32-bit word offset");
         {
             PC_QuantQ8 pq{(uint32_t)cn, (uint32_t)cfg.hidden};
             uint32_t blocks = (uint32_t)cn * ((uint32_t)cfg.hidden / Q8_BLOCK);
@@ -5116,10 +5136,13 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
             q8_gemm(cmd, *top.embed, (uint32_t)cn, (uint32_t)cfg.hidden, (uint32_t)cfg.vocab, b_logits, 1.0f);
         }
     }
-    if (softcap) {
-        uint32_t n = (uint32_t)cn * cfg.vocab;
+    if (softcap && cfg.softcap > 0.0f) {
+        const uint64_t n64 = (uint64_t)cn * (uint64_t)cfg.vocab;
+        if (n64 > UINT32_MAX)
+            throw std::runtime_error("softcap element count exceeds uint32");
+        const uint32_t n = (uint32_t)n64;
         PC_Softcap psc{n, cfg.softcap};
-        uint32_t groups = (n + 255) / 256;
+        const uint32_t groups = (uint32_t)((n64 + 255ull) / 256ull);
         cmd.dispatch(p_softcap, {&b_logits}, &psc, sizeof(psc), groups, 1, 1);
     }
 }
@@ -5128,6 +5151,13 @@ std::vector<float> Model::lm_head_rows_from(Cmd& cmd, VkBuf& src, int start, int
     const uint32_t edt = top.embed->ir_dtype;
     if (edt != (uint32_t)DType::Q8_0 && edt != (uint32_t)DType::Q4_AFFINE_G128)
         throw std::runtime_error("lm_head weight must be Q8_0 or Q4_AFFINE_G128");
+    if (start < 0 || count < 0)
+        throw std::runtime_error("lm_head_rows_from start/count out of range");
+    if (count == 0) return {};
+    const uint64_t src_off = (uint64_t)start * (uint64_t)cfg.hidden * 4ull;
+    const uint64_t src_bytes = (uint64_t)count * (uint64_t)cfg.hidden * 4ull;
+    if (src_off > src.bytes || src_bytes > src.bytes - src_off)
+        throw std::runtime_error("lm_head_rows_from source bounds exceeded");
     std::vector<float> result((size_t)count * cfg.vocab);
     int done = 0;
     while (done < count) {
@@ -5146,6 +5176,15 @@ std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int 
     if (edt != (uint32_t)DType::Q8_0 && edt != (uint32_t)DType::Q4_AFFINE_G128)
         throw std::runtime_error("lm_head weight must be Q8_0 or Q4_AFFINE_G128");
     if (p_argmax.pipe == VK_NULL_HANDLE) throw std::runtime_error("argmax_rows pipeline unavailable");
+    if (start < 0 || count < 0)
+        throw std::runtime_error("argmax_rows_from start/count out of range");
+    if (count == 0) return {};
+    const uint64_t src_off = (uint64_t)start * (uint64_t)cfg.hidden * 4ull;
+    const uint64_t src_bytes = (uint64_t)count * (uint64_t)cfg.hidden * 4ull;
+    if (src_off > src.bytes || src_bytes > src.bytes - src_off)
+        throw std::runtime_error("argmax_rows_from source bounds exceeded");
+    if (b_argmax.bytes < (uint64_t)std::min<int>(LM_CHUNK, count) * 8ull)
+        throw std::runtime_error("argmax_rows_from b_argmax buffer too small");
     std::vector<ArgmaxRow> result((size_t)count);
     int done = 0;
     while (done < count) {
@@ -5203,7 +5242,7 @@ bool Model::decode_ring_greedy(int32_t first_tok, int pos0, int kv_slot, int max
     };
     if (ctx->profiling) return fail("IRIS_PROFILE profiling active (shared query pool)");
     if (dflash_enabled || draft) return fail("DFlash active");
-    if (kv_slots > 1) return fail("microbatch KV slots active");
+    if (kv_slots > 1 && prefix_pool_slots <= 1) return fail("microbatch KV slots active");
     if (!dump_dir.empty()) return fail("dump_dir active");
     if (!b_ids.mapped || !b_ids.host_visible || !b_ids.coherent)
         return fail("b_ids is not host-coherent mapped memory");
@@ -5211,9 +5250,11 @@ bool Model::decode_ring_greedy(int32_t first_tok, int pos0, int kv_slot, int max
         return fail("b_argmax is not host-coherent mapped memory");
     if (p_argmax.pipe == VK_NULL_HANDLE) return fail("argmax_rows pipeline unavailable");
     if (kv_slot < 0 || kv_slot >= std::max(1, kv_slots)) return fail("kv_slot out of range");
+    if (first_tok < 0 || first_tok >= cfg.vocab) return fail("first_tok out of vocab range");
     if (max_tokens <= 0) return true;
     if (pos0 < 0 || pos0 >= (int)MAX_SEQ) return fail("position out of range");
-    if (pos0 + max_tokens - 1 >= (int)MAX_SEQ) max_tokens = (int)MAX_SEQ - pos0;
+    const int64_t max_legal = (int64_t)MAX_SEQ - (int64_t)pos0 + 1;
+    if ((int64_t)max_tokens > max_legal) max_tokens = (int)max_legal;
     if (max_tokens <= 0) return true;
     if (!decode_ring_logged) {
         decode_ring_logged = true;
@@ -5319,6 +5360,8 @@ bool Model::decode_ring_greedy(int32_t first_tok, int pos0, int kv_slot, int max
             }
             // Wait for slot s (fence-gated reuse: slot s is only recycled after this).
             tok = wait_slot_token(s);
+            if (tok < 0 || tok >= cfg.vocab)
+                throw std::runtime_error("decode ring argmax token out of vocab range: " + std::to_string(tok));
         }
         // Any pending unsubmitted recording (EOS / stop / max_tokens) is dropped: its
         // Cmd is freed by unique_ptr teardown and no GPU work was ever submitted for it.
@@ -5344,10 +5387,12 @@ void Model::reset_draft_kv_state() {
 
 void Model::reset_draft_kv_from(int start_pos, int kv_slot) {
     if (!draft || draft_kv_k.empty()) return;
+    const int n_dslots = std::max(1, draft_kv_slots);
+    if (kv_slot < 0 || kv_slot >= n_dslots)
+        throw std::runtime_error("reset_draft_kv_from kv_slot out of range");
     if (start_pos < 0) start_pos = 0;
     if (start_pos >= (int)MAX_SEQ) return;
-    const int ds = (kv_slot >= 0 && kv_slot < draft_kv_slots) ? kv_slot : 0;
-    const size_t dbase = (size_t)ds * (size_t)draft->n_layers;
+    const size_t dbase = (size_t)kv_slot * (size_t)draft->n_layers;
     const uint64_t dt = (uint64_t)draft->n_kv * draft->head_dim;
     const uint64_t byte_off = (uint64_t)start_pos * dt * 2;
     for (int l = 0; l < draft->n_layers; ++l) {
@@ -5403,6 +5448,10 @@ Model::PrefixReusePlan Model::prefix_reuse_plan(const std::vector<int>& tokens) 
 
 void Model::prefix_commit(const int* tokens, int T, int pos0) {
     if (!tokens || T <= 0 || pos0 < 0) return;
+    if ((uint64_t)pos0 + (uint64_t)T > (uint64_t)MAX_SEQ) {
+        kv_token_history.clear();
+        return;
+    }
     if (pos0 > (int)kv_token_history.size()) {
         // Non-contiguous prefill leaves a gap in cached history: drop the claim.
         kv_token_history.clear();
@@ -5498,6 +5547,10 @@ void Model::prefix_pool_commit(const int* tokens, int T, int pos0, int slot) {
     if (slot < 0 || slot >= (int)prefix_slots_meta.size()) return;
     if (!tokens || T <= 0 || pos0 < 0) return;
     auto& hist = prefix_slots_meta[(size_t)slot].tokens;
+    if ((uint64_t)pos0 + (uint64_t)T > (uint64_t)MAX_SEQ) {
+        hist.clear();
+        return;
+    }
     if (pos0 > (int)hist.size()) {
         // Non-contiguous prefill leaves a gap in cached history: drop the claim.
         hist.clear();
@@ -5508,35 +5561,54 @@ void Model::prefix_pool_commit(const int* tokens, int T, int pos0, int slot) {
     hist.insert(hist.end(), tokens, tokens + T);
 }
 
-void Model::debug_dump_target_kv(Cmd& cmd, const std::string& dir, int64_t positions) {
+void Model::debug_dump_target_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot) {
+    if (kv_slot < 0 || kv_slot >= std::max(1, kv_slots))
+        throw std::runtime_error("debug_dump_target_kv kv_slot out of range");
+    if (positions < 0 || positions > (int64_t)MAX_SEQ)
+        throw std::runtime_error("debug_dump_target_kv positions out of range");
+    if (positions == 0) return;
     cmd.flush();
     int nlayers = (int)kv_k.size();
     for (int l = 0; l < nlayers; ++l) {
         if (kv_k[l].bytes == 0) continue;
         uint64_t D = (uint64_t)cfg.n_kv * (cfg.layer_types[l] == 1 ? cfg.head_dim_full : cfg.head_dim_sliding);
-        uint64_t bytes = (uint64_t)positions * D * 2ull;
-        if (bytes == 0 || bytes > kv_k[l].bytes) continue;
-        std::vector<uint16_t> tmp(bytes / 2);
-        ctx->download(kv_k[l], tmp.data(), bytes, 0);
+        if (D > UINT64_MAX / 2ull || (uint64_t)MAX_SEQ > UINT64_MAX / (D * 2ull))
+            throw std::runtime_error("debug_dump_target_kv size overflow");
+        uint64_t row_bytes = D * 2ull;
+        uint64_t slot_off = (uint64_t)kv_slot * (uint64_t)MAX_SEQ * row_bytes;
+        uint64_t bytes = (uint64_t)positions * row_bytes;
+        if (bytes == 0 || slot_off > kv_k[l].bytes || bytes > kv_k[l].bytes - slot_off) continue;
+        if (slot_off > kv_v[l].bytes || bytes > kv_v[l].bytes - slot_off) continue;
+        std::vector<uint16_t> tmp((size_t)(bytes / 2ull));
+        ctx->download(kv_k[l], tmp.data(), bytes, slot_off);
         FILE* f = std::fopen((dir + "/tgt_kv_k" + std::to_string(l) + ".bin").c_str(), "wb");
         if (f) { std::fwrite(tmp.data(), 2, tmp.size(), f); std::fclose(f); }
-        ctx->download(kv_v[l], tmp.data(), bytes, 0);
+        ctx->download(kv_v[l], tmp.data(), bytes, slot_off);
         f = std::fopen((dir + "/tgt_kv_v" + std::to_string(l) + ".bin").c_str(), "wb");
         if (f) { std::fwrite(tmp.data(), 2, tmp.size(), f); std::fclose(f); }
     }
 }
 void Model::debug_dump_draft_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot) {
     if (!draft) return;
-    cmd.flush();
-    const int ds = (kv_slot >= 0 && kv_slot < draft_kv_slots) ? kv_slot : 0;
-    const size_t dbase = (size_t)ds * (size_t)draft->n_layers;
-    uint64_t dt = (uint64_t)draft->n_kv * draft->head_dim;
+    const int n_dslots = std::max(1, draft_kv_slots);
+    if (kv_slot < 0 || kv_slot >= n_dslots)
+        throw std::runtime_error("debug_dump_draft_kv kv_slot out of range");
+    if (positions < 0 || positions > (int64_t)MAX_SEQ)
+        throw std::runtime_error("debug_dump_draft_kv positions out of range");
+    if (positions == 0) return;
+    uint64_t dt = (uint64_t)draft->n_kv * (uint64_t)draft->head_dim;
+    if (dt > UINT64_MAX / 2ull || (uint64_t)positions > UINT64_MAX / (dt * 2ull))
+        throw std::runtime_error("debug_dump_draft_kv size overflow");
     uint64_t bytes = (uint64_t)positions * dt * 2ull;
     if (bytes == 0) return;
-    std::vector<uint16_t> tmp(bytes / 2);
+    cmd.flush();
+    const size_t dbase = (size_t)kv_slot * (size_t)draft->n_layers;
+    std::vector<uint16_t> tmp;
     for (int l = 0; l < draft->n_layers; ++l) {
         size_t idx = dbase + (size_t)l;
-        if (idx >= draft_kv_k.size() || bytes > draft_kv_k[idx].bytes) continue;
+        if (idx >= draft_kv_k.size() || idx >= draft_kv_v.size()) continue;
+        if (bytes > draft_kv_k[idx].bytes || bytes > draft_kv_v[idx].bytes) continue;
+        if (tmp.empty()) tmp.resize((size_t)(bytes / 2ull));
         ctx->download(draft_kv_k[idx], tmp.data(), bytes, 0);
         FILE* f = std::fopen((dir + "/draft_kv_k" + std::to_string(l) + ".bin").c_str(), "wb");
         if (f) { std::fwrite(tmp.data(), 2, tmp.size(), f); std::fclose(f); }
