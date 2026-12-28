@@ -3443,6 +3443,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             draft->n_heads <= 0 || draft->n_kv <= 0 || draft->head_dim <= 0 ||
             draft->block_size <= 0)
             throw std::runtime_error("draft config contains non-positive dimension");
+        if (draft->head_dim != 128)
+            throw std::runtime_error("draft head_dim must be 128");
+        if (draft->n_heads < draft->n_kv || (draft->n_heads % draft->n_kv) != 0)
+            throw std::runtime_error("draft n_heads must be divisible by and >= n_kv");
         if (draft->hidden != cfg.hidden)
             throw std::runtime_error("draft hidden mismatch with target model");
         if (draft->target_layers.empty())
@@ -4707,6 +4711,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             if (bt && !no_block) {
                 int blk_id = 0, blk_pos = 0;
                 if (std::sscanf(bt, "%d,%d", &blk_id, &blk_pos) == 2) {
+                    if (blk_id < 0 || blk_id >= cfg.vocab)
+                        throw std::runtime_error("IRIS_DFLASH_BLOCK_TEST token id out of range");
                     if (blk_pos < 0 || (uint64_t)blk_pos + (uint64_t)draft->block_size > (uint64_t)MAX_SEQ)
                         throw std::runtime_error("IRIS_DFLASH_BLOCK_TEST pos out of range");
                     auto dlog = draft_block_forward(cmd, blk_id, draft->block_size, blk_pos, kv_slot);
@@ -4770,12 +4776,24 @@ void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out,
 void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int kv_slot) {
     if (!draft) return;
     DraftModel& D = *draft;
-    const int ds = (kv_slot >= 0 && kv_slot < draft_kv_slots) ? kv_slot : 0;
-    const size_t dbase = (size_t)ds * (size_t)D.n_layers;
+    const int n_dslots = std::max(1, draft_kv_slots);
+    if (kv_slot < 0 || kv_slot >= n_dslots)
+        throw std::runtime_error("draft_inject_features kv_slot out of range");
+    if (T <= 0 || (uint32_t)T > MAX_T)
+        throw std::runtime_error("draft_inject_features T out of range");
+    if (feat_row0 < 0 || (uint64_t)feat_row0 + (uint64_t)T > (uint64_t)MAX_T)
+        throw std::runtime_error("draft_inject_features feat_row0+T out of range");
+    if (pos0 < 0 || (uint64_t)pos0 + (uint64_t)T > (uint64_t)MAX_SEQ)
+        throw std::runtime_error("draft_inject_features pos0+T exceeds MAX_SEQ");
+    const size_t dbase = (size_t)kv_slot * (size_t)D.n_layers;
     const uint32_t H = (uint32_t)D.hidden;
     const uint32_t ntaps = (uint32_t)D.target_layers.size();
     const uint32_t fcin = ntaps * H;
     const uint32_t dt = (uint32_t)(D.n_kv * D.head_dim);
+    if ((fcin % Q8_BLOCK) != 0u || (H % Q8_BLOCK) != 0u)
+        throw std::runtime_error("draft_inject_features requires Q8-aligned widths");
+    if ((dt % 2u) != 0u || ((uint64_t)pos0 * (uint64_t)dt / 2ull) > std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("draft_inject_features KV offset invalid");
     // 1) copy selected feature rows into scratch then quantize + fc projection
     {
         uint64_t fbytes = (uint64_t)T * fcin * 4ull;
@@ -4842,6 +4860,10 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
 
 void Model::q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant) {
     if (!prequant) throw std::runtime_error("q8_gemm_draft requires prequantized b_xq");
+    if (W.ir_dtype != (uint32_t)DType::Q8_0)
+        throw std::runtime_error("q8_gemm_draft unexpected weight dtype");
+    if ((in % Q8_BLOCK) != 0u)
+        throw std::runtime_error("q8_gemm_draft requires IN % 32 == 0");
     if (q8_wmma16_ok && tin >= 2u && tin <= 16u && (in % 128u) == 0u && in <= 16384u &&
         (uint64_t)out * (uint64_t)(in / 32u) * 9ull <= UINT32_MAX) {
         PC_Matmul pc{tin, in, out, 1.0f};
@@ -4855,8 +4877,10 @@ void Model::q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_
 void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int kv_slot) {
     if (!draft) throw std::runtime_error("draft_block_forward without draft model");
     DraftModel& D = *draft;
-    const int ds = (kv_slot >= 0 && kv_slot < draft_kv_slots) ? kv_slot : 0;
-    const size_t dbase = (size_t)ds * (size_t)D.n_layers;
+    const int n_dslots = std::max(1, draft_kv_slots);
+    if (kv_slot < 0 || kv_slot >= n_dslots)
+        throw std::runtime_error("draft_block_forward kv_slot out of range");
+    const size_t dbase = (size_t)kv_slot * (size_t)D.n_layers;
     const uint32_t H = (uint32_t)D.hidden;
     const uint32_t FF = (uint32_t)D.ff;
     const uint32_t NH = (uint32_t)D.n_heads;
@@ -4867,6 +4891,12 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
     if (T <= 0 || T > D.block_size) throw std::runtime_error("draft block T out of range");
     if (pos0 < 0 || (uint64_t)pos0 + (uint64_t)T > (uint64_t)MAX_SEQ)
         throw std::runtime_error("draft block pos0+T exceeds MAX_SEQ");
+    if (id_last < 0 || id_last >= cfg.vocab)
+        throw std::runtime_error("draft block id_last out of vocab range");
+    if (T > 1 && (D.mask_token_id < 0 || D.mask_token_id >= cfg.vocab))
+        throw std::runtime_error("draft block mask_token_id out of vocab range");
+    if ((H % Q8_BLOCK) != 0u || (FF % Q8_BLOCK) != 0u || ((NH * HD) % Q8_BLOCK) != 0u)
+        throw std::runtime_error("draft block requires Q8-aligned widths");
     std::vector<int32_t> ids((size_t)T);
     ids[0] = id_last;
     for (int t = 1; t < T; ++t) ids[t] = D.mask_token_id;
