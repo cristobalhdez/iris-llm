@@ -2870,7 +2870,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
 
     std::vector<uint32_t> gram_bits;
     auto maybe_mask = [&](float* row, const JsonGrammarGuard* g) {
-        if (g && g->is_masking()) g->apply_mask(row, model.cfg.vocab, gram_bits);
+        if (g && g->enabled()) g->apply_mask(row, model.cfg.vocab, gram_bits);
     };
     if (spec_req) {
         gr.dflash_enabled = true;

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -120,10 +121,12 @@ inline std::string json_literal(const Json& v) {
         case Json::Type::Bool: return v.b ? "true" : "false";
         case Json::Type::Number: {
             if (!std::isfinite(v.num)) return "null";
-            if (std::floor(v.num) == v.num && std::fabs(v.num) <= 9.0e15)
+            if (std::floor(v.num) == v.num && std::fabs(v.num) <= 9007199254740992.0)
                 return std::to_string((long long)v.num);
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.15g", v.num);
+            auto r = std::to_chars(buf, buf + sizeof(buf), v.num);
+            if (r.ec == std::errc()) return std::string(buf, (size_t)(r.ptr - buf));
+            std::snprintf(buf, sizeof(buf), "%.17g", v.num);
             return buf;
         }
         case Json::Type::String: return json_escape_str(v.str);
@@ -298,6 +301,8 @@ struct JsonSchemaGraph {
         // Object fields
         std::vector<PropDef> props;
         std::unordered_map<std::string, int> prop_index; // escaped_key -> index in props
+        std::unordered_set<std::string> forbidden_props; // escaped_key for `false` optional props
+        size_t max_key_len = 0;                          // max escaped_key len in props/forbidden_props
         uint64_t required_mask = 0;                      // valid for props.size() <= 64
         bool has_extra_required = false;                 // fallback when props.size() > 64
         bool additional_allowed = true;
@@ -336,30 +341,37 @@ struct JsonSchemaGraph {
         g.nodes.push_back(std::move(any)); // id 0 always Any
         // Fail closed (valid=false -> validator/retry fallback) for non-object roots
         // or unsupported constructs rather than silently allowing scalars/arrays.
-        if (schema.is_bool() && !schema.as_bool()) return g;
-        if (schema.is_object()) {
-            if (const Json* tp = schema.find("type")) {
-                if (tp->is_string() && tp->as_string() != "object") return g;
-                if (tp->is_array()) {
-                    bool all_obj = true;
-                    for (const auto& t : tp->arr)
-                        if (!t.is_string() || t.as_string() != "object") all_obj = false;
-                    if (!all_obj) return g;
-                }
-            } else if (!schema.find("properties") && !schema.find("required") && !schema.find("additionalProperties")) {
-                return g; // `{}` allows non-objects; let enforce_response_format handle it
+        if (!schema.is_object()) return g;
+        if (const Json* tp = schema.find("type")) {
+            if (tp->is_string()) {
+                if (tp->as_string() != "object") return g;
+            } else if (tp->is_array()) {
+                if (tp->arr.empty()) return g;
+                for (const auto& t : tp->arr)
+                    if (!t.is_string() || t.as_string() != "object") return g;
+            } else {
+                return g;
             }
+        } else if (!schema.find("properties") && !schema.find("required") && !schema.find("additionalProperties")) {
+            return g; // `{}` allows non-objects; let enforce_response_format handle it
         }
         g.compile_failed = false;
+        g.compile_calls = 0;
         g.root_node = g.compile_node(schema, 0);
         g.valid = !g.compile_failed && (g.root_node >= 0 && g.root_node < (int)g.nodes.size());
         return g;
     }
 
     bool compile_failed = false;
+    int compile_calls = 0;
 
 private:
+    static constexpr size_t kMaxCompiledNodes = 4096;
+    static constexpr int kMaxCompileCalls = 4096;
+    static constexpr size_t kMaxUnionAlts = 64;
+
     int make_primitive(Kind k) {
+        if (nodes.size() >= kMaxCompiledNodes) { compile_failed = true; return 0; }
         Node n;
         n.kind = k;
         nodes.push_back(std::move(n));
@@ -374,16 +386,19 @@ private:
         if (t == "integer") return make_primitive(Kind::Integer);
         if (t == "boolean") return make_primitive(Kind::Bool);
         if (t == "null") return make_primitive(Kind::Null);
-        return 0; // Any fallback
+        compile_failed = true;
+        return 0;
     }
 
     int compile_object(const Json& schema, int depth) {
+        if (nodes.size() >= kMaxCompiledNodes) { compile_failed = true; return 0; }
         Node n;
         n.kind = Kind::Object;
         std::unordered_set<std::string> req_set;
         if (const Json* req = schema.find("required"); req && req->is_array()) {
             for (const auto& r : req->arr) {
-                if (r.is_string()) req_set.insert(r.as_string());
+                if (!r.is_string()) { compile_failed = true; return 0; }
+                req_set.insert(r.as_string());
             }
         }
         int id = (int)nodes.size();
@@ -391,6 +406,8 @@ private:
 
         std::vector<PropDef> props;
         std::unordered_map<std::string, int> pmap;
+        std::unordered_set<std::string> forbidden;
+        size_t max_klen = 0;
         uint64_t rmask = 0;
         bool extra_req = false;
 
@@ -398,16 +415,22 @@ private:
             if (pj->obj.size() > 64) { compile_failed = true; return 0; }
             for (const auto& kv : pj->obj) {
                 int child = compile_node(kv.second, depth + 1);
+                if (compile_failed) return 0;
                 bool is_req = req_set.count(kv.first) > 0;
                 if (child < 0) {
-                    // Boolean false property schema: impossible if required; otherwise forbid it.
+                    // Boolean false property schema: impossible if required; otherwise forbid key explicitly.
                     if (is_req) { compile_failed = true; return 0; }
+                    std::string esc = jgram_detail::json_escape_str(kv.first);
+                    std::string ek = esc.substr(1, esc.size() - 2);
+                    if (ek.size() > max_klen) max_klen = ek.size();
+                    forbidden.insert(std::move(ek));
                     continue;
                 }
                 PropDef pd;
                 pd.raw_key = kv.first;
                 std::string esc = jgram_detail::json_escape_str(kv.first);
                 pd.escaped_key = esc.substr(1, esc.size() - 2);
+                if (pd.escaped_key.size() > max_klen) max_klen = pd.escaped_key.size();
                 pd.node_id = child;
                 pd.required = is_req;
                 int pidx = (int)props.size();
@@ -427,32 +450,32 @@ private:
                 addl_node = 0;
             } else if (ap->is_object()) {
                 addl_node = compile_node(*ap, depth + 1);
+                if (compile_failed) return 0;
                 if (addl_node < 0) {
                     addl_ok = false;
                     addl_node = 0;
                 } else {
                     addl_ok = true;
                 }
+            } else {
+                compile_failed = true;
+                return 0;
             }
         }
-        // If required references a key not in properties (or forbidden by false schema), fail closed.
+        // Fail closed when required references any key absent from properties (or forbidden).
         for (const auto& rk : req_set) {
             bool found = false;
             for (const auto& p : props) if (p.raw_key == rk) { found = true; break; }
             if (!found) {
-                if (const Json* pj = schema.find("properties"); pj && pj->is_object()) {
-                    if (const Json* prop_s = pj->find(rk); prop_s && prop_s->is_bool() && !prop_s->as_bool()) {
-                        compile_failed = true;
-                        return 0;
-                    }
-                }
-                addl_ok = true;
-                break;
+                compile_failed = true;
+                return 0;
             }
         }
 
         nodes[id].props = std::move(props);
         nodes[id].prop_index = std::move(pmap);
+        nodes[id].forbidden_props = std::move(forbidden);
+        nodes[id].max_key_len = max_klen;
         nodes[id].required_mask = rmask;
         nodes[id].has_extra_required = extra_req;
         nodes[id].additional_allowed = addl_ok;
@@ -461,10 +484,11 @@ private:
     }
 
     int compile_array(const Json& schema, int depth) {
+        if (nodes.size() >= kMaxCompiledNodes) { compile_failed = true; return 0; }
         int item_id = 0;
         if (const Json* it = schema.find("items")) {
             item_id = compile_node(*it, depth + 1);
-            if (item_id < 0) { compile_failed = true; return 0; }
+            if (compile_failed || item_id < 0) { compile_failed = true; return 0; }
         }
         Node n;
         n.kind = Kind::Array;
@@ -474,12 +498,34 @@ private:
     }
 
     int compile_node(const Json& schema, int depth) {
+        if (++compile_calls > kMaxCompileCalls || nodes.size() >= kMaxCompiledNodes) {
+            compile_failed = true;
+            return 0;
+        }
         if (depth >= 64) { compile_failed = true; return 0; }
         if (schema.is_bool()) return schema.as_bool() ? 0 : -1;
-        if (!schema.is_object()) return 0;
+        if (!schema.is_object()) { compile_failed = true; return 0; }
 
-        if (const Json* en = schema.find("enum"); en && en->is_array()) {
-            if (en->arr.empty()) { compile_failed = true; return 0; }
+        static const std::unordered_set<std::string> kAllowedKw = {
+            "type", "enum", "properties", "required", "additionalProperties", "items", "anyOf", "oneOf",
+            "$schema", "$id", "title", "description", "default", "examples", "$comment",
+            "deprecated", "readOnly", "writeOnly"
+        };
+        for (const auto& kv : schema.obj) {
+            if (kAllowedKw.find(kv.first) == kAllowedKw.end()) {
+                compile_failed = true;
+                return 0;
+            }
+        }
+
+        const bool has_sibling_constraints = schema.find("type") || schema.find("properties") ||
+            schema.find("required") || schema.find("additionalProperties") || schema.find("items");
+
+        if (const Json* en = schema.find("enum")) {
+            if (!en->is_array() || en->arr.empty() || has_sibling_constraints || schema.find("anyOf") || schema.find("oneOf")) {
+                compile_failed = true;
+                return 0;
+            }
             Node n;
             n.kind = Kind::Enum;
             for (const auto& opt : en->arr) {
@@ -488,7 +534,18 @@ private:
             nodes.push_back(std::move(n));
             return (int)nodes.size() - 1;
         }
-        if (const Json* ao = schema.find("anyOf"); ao && ao->is_array() && !ao->arr.empty()) {
+        if (const Json* oo = schema.find("oneOf")) {
+            // oneOf exclusivity (or empty/invalid oneOf) cannot be enforced by a plain NFA union.
+            (void)oo;
+            compile_failed = true;
+            return 0;
+        }
+        if (const Json* ao = schema.find("anyOf")) {
+            if (!ao->is_array() || ao->arr.empty() || has_sibling_constraints) {
+                compile_failed = true;
+                return 0;
+            }
+            if (ao->arr.size() > kMaxUnionAlts) { compile_failed = true; return 0; }
             Node n;
             n.kind = Kind::Union;
             int id = (int)nodes.size();
@@ -496,6 +553,7 @@ private:
             std::vector<int> alts;
             for (const auto& sub : ao->arr) {
                 int cid = compile_node(sub, depth + 1);
+                if (compile_failed) return 0;
                 if (cid >= 0) alts.push_back(cid);
             }
             if (alts.empty()) { compile_failed = true; return 0; }
@@ -503,29 +561,31 @@ private:
             nodes[id].alts = std::move(alts);
             return id;
         }
-        if (const Json* oo = schema.find("oneOf"); oo && oo->is_array() && !oo->arr.empty()) {
-            // oneOf exclusivity cannot be enforced by a plain NFA union; fall back cleanly.
-            compile_failed = true;
-            return 0;
-        }
         if (const Json* tp = schema.find("type")) {
             if (tp->is_string()) return compile_type_name(tp->as_string(), schema, depth);
-            if (tp->is_array() && !tp->arr.empty()) {
+            if (tp->is_array()) {
+                if (tp->arr.empty()) { compile_failed = true; return 0; }
+                std::unordered_set<std::string> seen_t;
+                std::vector<int> alts;
                 Node n;
                 n.kind = Kind::Union;
                 int id = (int)nodes.size();
                 nodes.push_back(std::move(n));
-                std::vector<int> alts;
                 for (const auto& t : tp->arr) {
-                    if (t.is_string()) alts.push_back(compile_type_name(t.as_string(), schema, depth));
+                    if (!t.is_string()) { compile_failed = true; return 0; }
+                    if (!seen_t.insert(t.as_string()).second) continue;
+                    alts.push_back(compile_type_name(t.as_string(), schema, depth));
+                    if (compile_failed) return 0;
                 }
-                if (alts.empty()) return 0;
+                if (alts.empty() || alts.size() > kMaxUnionAlts) { compile_failed = true; return 0; }
                 if (alts.size() == 1) return alts[0];
                 nodes[id].alts = std::move(alts);
                 return id;
             }
+            compile_failed = true;
+            return 0;
         }
-        if (schema.find("properties") || schema.find("required")) {
+        if (schema.find("properties") || schema.find("required") || schema.find("additionalProperties")) {
             return compile_object(schema, depth);
         }
         if (schema.find("items")) {
@@ -634,8 +694,15 @@ public:
         return true;
     }
 
+    struct LocalGraphScope {
+        const JsonSchemaGraph* prev;
+        explicit LocalGraphScope(const JsonSchemaGraph* g) : prev(s_cur_graph_) { s_cur_graph_ = g; }
+        ~LocalGraphScope() { s_cur_graph_ = prev; }
+    };
+
     // Advance frontier by one byte. Returns false if no state accepts b.
     bool feed_byte(uint8_t b) {
+        LocalGraphScope scope(graph);
         std::vector<State> next;
         next.reserve(frontier.size());
         for (const auto& s : frontier) {
@@ -651,6 +718,7 @@ public:
     // Test whether a byte sequence is accepted from the current frontier (non-mutating).
     bool accepts_bytes(const std::string& bytes) const {
         if (bytes.empty()) return false;
+        LocalGraphScope scope(graph);
         std::vector<State> cur = frontier;
         std::vector<State> next;
         for (unsigned char c : bytes) {
@@ -669,6 +737,7 @@ public:
     // Advance frontier by all bytes of token piece. Returns false if rejected.
     bool accept_bytes(const std::string& bytes) {
         if (bytes.empty()) return true;
+        LocalGraphScope scope(graph);
         std::vector<State> cur = frontier;
         std::vector<State> next;
         for (unsigned char c : bytes) {
@@ -687,6 +756,7 @@ public:
 
     // Collect the exact set of allowed next first bytes (fast filter for vocab buckets).
     jgram_detail::ByteMask256 allowed_first_bytes() const {
+        LocalGraphScope scope(graph);
         jgram_detail::ByteMask256 m;
         for (const auto& s : frontier) collect_first_bytes(s, m, 0);
         return m;
@@ -697,6 +767,7 @@ public:
     int compute_allowed_bitset(const JsonGrammarVocab& vocab, std::vector<uint32_t>& out) const {
         out.assign(vocab.bitset_words, 0);
         if (!graph || frontier.empty()) return 0;
+        LocalGraphScope scope(graph);
 
         int allowed_count = 0;
 
@@ -731,10 +802,24 @@ public:
             return allowed_count;
         }
 
-        // 2b. Fast exact path for pure ObjKeyBody (!additional_allowed) and pure Enum Literal:
-        // directly match remaining candidate literals against vocab pieces without State cloning!
+        // 2b. Fast exact path for pure ObjKeyBody (both !additional_allowed and unrestricted
+        // json_object node_id==0) and pure Enum Literal without State cloning!
         if (frontier.size() == 1 && !frontier[0].stack.empty()) {
             const Frame& top = frontier[0].stack.back();
+            if (top.phase == Phase::ObjKeyBody && top.lit_pos == 0 && top.hex_left == 0 &&
+                (top.node_id == 0 || (graph->nodes[top.node_id].additional_allowed &&
+                                      graph->nodes[top.node_id].forbidden_props.empty()))) {
+                std::memcpy(out.data(), vocab.free_str_safe_bits.data(),
+                            (size_t)vocab.bitset_words * sizeof(uint32_t));
+                for (int w = 0; w < vocab.bitset_words; ++w)
+                    allowed_count += __builtin_popcount(out[w]);
+                for (uint32_t id : vocab.str_special_tokens) {
+                    if (accepts_bytes(vocab.pieces[id])) {
+                        if (!vocab.bit_test(out, (int)id)) { vocab.bit_set(out, (int)id); ++allowed_count; }
+                    }
+                }
+                return allowed_count;
+            }
             if (top.phase == Phase::ObjKeyBody && top.node_id != 0 && !graph->nodes[top.node_id].additional_allowed) {
                 const auto& n = graph->nodes[top.node_id];
                 std::vector<std::string> targets;
@@ -899,7 +984,8 @@ public:
     }
 
 private:
-    static constexpr size_t kMaxFrontier = 64;
+    static constexpr size_t kMaxFrontier = 128;
+    static constexpr int kMaxDepth = 64;
     static constexpr uint8_t kMaxWsStreak = 32;
 
     static const char* fixed_lit(uint8_t kind) {
@@ -949,14 +1035,14 @@ private:
     }
 
     static void pop_and_step(const State& s, uint8_t b, std::vector<State>& out, int depth) {
-        if (s.stack.size() <= 1 || depth > 24) return;
+        if (s.stack.size() <= 1 || depth > kMaxDepth) return;
         State ns = s;
         ns.stack.pop_back();
         step_state_impl(ns, b, out, depth + 1);
     }
 
     void step_state(const State& s, uint8_t b, std::vector<State>& out, int depth) const {
-        if (out.size() >= kMaxFrontier || depth > 24 || s.stack.empty()) return;
+        if (out.size() >= kMaxFrontier || depth > kMaxDepth || s.stack.empty()) return;
         step_state_impl(s, b, out, depth);
     }
 
@@ -987,7 +1073,7 @@ inline JsonSchemaMatcherGraphScope::~JsonSchemaMatcherGraphScope() {
 }
 
 inline void JsonSchemaMatcher::step_state_impl(const State& s, uint8_t b, std::vector<State>& out, int depth) {
-    if (out.size() >= kMaxFrontier || depth > 24 || s.stack.empty()) return;
+    if (out.size() >= kMaxFrontier || depth > kMaxDepth || s.stack.empty()) return;
     const JsonSchemaGraph* g = s_cur_graph_;
     if (!g) return;
     const Frame& f = s.stack.back();
@@ -1220,13 +1306,19 @@ inline void JsonSchemaMatcher::step_state_impl(const State& s, uint8_t b, std::v
                 }
                 return;
             }
+            auto append_key_byte = [&](Frame& nf, uint8_t ch) {
+                if (nf.node_id == 0) return;
+                const size_t key_cap = std::max<size_t>(256u, g->nodes[nf.node_id].max_key_len);
+                if (nf.buf.size() < key_cap) nf.buf.push_back((char)ch);
+                else if (nf.buf.size() == key_cap) nf.buf.push_back('\x01'); // overflow sentinel: cannot match named/forbidden prop
+            };
             // additional_allowed == true or Any object: full RFC 8259 string-escape validation.
             if (f.hex_left > 0) {
                 if (jgram_detail::is_hex(b)) {
                     State ns = s;
                     auto& nf = ns.stack.back();
                     nf.hex_left--;
-                    nf.buf.push_back((char)b);
+                    append_key_byte(nf, b);
                     out.push_back(std::move(ns));
                 }
                 return;
@@ -1237,19 +1329,20 @@ inline void JsonSchemaMatcher::step_state_impl(const State& s, uint8_t b, std::v
                     State ns = s;
                     auto& nf = ns.stack.back();
                     nf.lit_pos = 0;
-                    nf.buf.push_back((char)b);
+                    append_key_byte(nf, b);
                     out.push_back(std::move(ns));
                 } else if (b == 'u') {
                     State ns = s;
                     auto& nf = ns.stack.back();
                     nf.lit_pos = 0;
                     nf.hex_left = 4;
-                    nf.buf.push_back((char)b);
+                    append_key_byte(nf, b);
                     out.push_back(std::move(ns));
                 }
                 return;
             }
             if (b == '"') {
+                if (!is_any && n.forbidden_props.count(f.buf) > 0) return;
                 State ns = s;
                 auto& nf = ns.stack.back();
                 nf.phase = Phase::ObjBeforeColon;
@@ -1263,13 +1356,13 @@ inline void JsonSchemaMatcher::step_state_impl(const State& s, uint8_t b, std::v
                 State ns = s;
                 auto& nf = ns.stack.back();
                 nf.lit_pos = 1;
-                nf.buf.push_back((char)b);
+                append_key_byte(nf, b);
                 out.push_back(std::move(ns));
                 return;
             }
             if (b < 0x20) return;
             State ns = s;
-            ns.stack.back().buf.push_back((char)b);
+            append_key_byte(ns.stack.back(), b);
             out.push_back(std::move(ns));
             return;
         }
@@ -1560,7 +1653,7 @@ inline void JsonSchemaMatcher::step_state_impl(const State& s, uint8_t b, std::v
 }
 
 inline void JsonSchemaMatcher::collect_first_bytes(const State& s, jgram_detail::ByteMask256& m, int depth) const {
-    if (depth > 24 || s.stack.empty() || !graph) return;
+    if (depth > kMaxDepth || s.stack.empty() || !graph) return;
     const Frame& f = s.stack.back();
     switch (f.phase) {
         case Phase::Done:
@@ -1618,6 +1711,11 @@ inline void JsonSchemaMatcher::collect_first_bytes(const State& s, jgram_detail:
                     else if (ek.size() > f.buf.size() && ek.compare(0, f.buf.size(), f.buf) == 0)
                         m.set((uint8_t)ek[f.buf.size()]);
                 }
+            } else if (f.hex_left > 0) {
+                m.set_range('0', '9'); m.set_range('a', 'f'); m.set_range('A', 'F');
+            } else if (f.lit_pos == 1) {
+                m.set('"'); m.set('\\'); m.set('/'); m.set('b'); m.set('f');
+                m.set('n'); m.set('r'); m.set('t'); m.set('u');
             } else {
                 m.set_range(0x20, 0xFF);
             }
@@ -1756,7 +1854,20 @@ struct JsonGrammarGuard {
     // Apply allowed-token mask to a host f32 logits row [vocab_size] in-place.
     // Returns true if mask was applied, false if unconstrained or defensive bailout.
     bool apply_mask(float* logits, int V, std::vector<uint32_t>& scratch_bits) const {
-        if (!is_masking() || !logits || V <= 0) return false;
+        if (!enabled() || !logits || V <= 0) return false;
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        if (mode == Mode::InThought) {
+            // Leave reasoning unconstrained except block premature EOS/turn-close before <channel|>.
+            bool masked = false;
+            for (uint32_t e : vocab->eos_ids) {
+                if ((int)e < V && logits[e] != neg_inf) {
+                    logits[e] = neg_inf;
+                    masked = true;
+                }
+            }
+            return masked;
+        }
+        if (!is_masking()) return false;
         const int n = std::min(V, vocab->vocab_size);
         JsonSchemaMatcherGraphScope scope(graph);
         int cnt = matcher.compute_allowed_bitset(*vocab, scratch_bits);
@@ -1767,8 +1878,7 @@ struct JsonGrammarGuard {
             }
         }
         if (cnt <= 0) return false; // defensive: never mask everything to -INF
-        // Confirm at least one allowed token has a finite logit (defensive guard).
-        const float neg_inf = -std::numeric_limits<float>::infinity();
+        // Confirm at least one allowed token within [0, n) has a finite logit (defensive guard).
         bool any_finite = false;
         for (int id = 0; id < n; ++id) {
             if (vocab->bit_test(scratch_bits, id) && std::isfinite(logits[id])) {
@@ -1780,6 +1890,7 @@ struct JsonGrammarGuard {
         for (int id = 0; id < n; ++id) {
             if (!vocab->bit_test(scratch_bits, id)) logits[id] = neg_inf;
         }
+        for (int id = n; id < V; ++id) logits[id] = neg_inf;
         return true;
     }
 
@@ -1788,7 +1899,7 @@ struct JsonGrammarGuard {
     bool accept(int32_t tok_id) {
         if (mode == Mode::Disabled || !vocab || !graph) return false;
         if (mode == Mode::WaitingStart) {
-            if (tok_id == vocab->channel_open_id) {
+            if (vocab->channel_open_id >= 0 && tok_id == vocab->channel_open_id) {
                 mode = Mode::InThought;
                 thought_tail.clear();
                 return false;
@@ -1798,22 +1909,26 @@ struct JsonGrammarGuard {
                 if (p.empty()) return false; // BUG-14: no-op on empty-piece tokens in WaitingStart
                 bool all_ws = true;
                 for (unsigned char c : p) if (!jgram_detail::is_ws(c)) { all_ws = false; break; }
+                if (all_ws) {
+                    // Stay in WaitingStart across leading whitespace without exhausting ws_streak.
+                    return false;
+                }
                 JsonSchemaMatcherGraphScope scope(graph);
                 if (!matcher.accept_bytes(p)) {
                     std::fprintf(stderr, "iris-serve WARN json_grammar desync in WaitingStart (tok=%d); disabling for request\n", tok_id);
                     mode = Mode::Disabled;
                     return false;
                 }
-                if (all_ws) {
-                    // Stay in WaitingStart across leading whitespace so <|channel> remains allowed.
-                    return false;
-                }
+                mode = Mode::Active;
+                return false;
             }
-            mode = Mode::Active;
+            for (uint32_t e : vocab->eos_ids) if ((int32_t)e == tok_id) return false;
+            std::fprintf(stderr, "iris-serve WARN json_grammar unexpected special token in WaitingStart (tok=%d); disabling for request\n", tok_id);
+            mode = Mode::Disabled;
             return false;
         }
         if (mode == Mode::InThought) {
-            if (tok_id == vocab->channel_close_id) {
+            if (vocab->channel_close_id >= 0 && tok_id == vocab->channel_close_id) {
                 mode = Mode::Active;
                 thought_tail.clear();
                 JsonSchemaMatcherGraphScope scope(graph);
@@ -1826,15 +1941,17 @@ struct JsonGrammarGuard {
                 size_t pos = thought_tail.find(kClose);
                 if (pos != std::string::npos) {
                     std::string after = thought_tail.substr(pos + kClose.size());
-                    mode = Mode::Active;
-                    thought_tail.clear();
                     JsonSchemaMatcherGraphScope scope(graph);
-                    matcher.reset(graph);
-                    if (!after.empty() && !matcher.accept_bytes(after)) {
-                        std::fprintf(stderr, "iris-serve WARN json_grammar desync after split <channel|>; disabling for request\n");
-                        mode = Mode::Disabled;
+                    JsonSchemaMatcher test_m;
+                    test_m.reset(graph);
+                    if (after.empty() || test_m.accept_bytes(after)) {
+                        mode = Mode::Active;
+                        thought_tail.clear();
+                        matcher = std::move(test_m);
+                        return true;
                     }
-                    return true;
+                    // Prose inside thought mentioned "<channel|>" followed by non-JSON; stay InThought.
+                    thought_tail.erase(0, pos + kClose.size());
                 }
                 if (thought_tail.size() > 32)
                     thought_tail.erase(0, thought_tail.size() - 32);
@@ -1851,6 +1968,9 @@ struct JsonGrammarGuard {
                 std::fprintf(stderr, "iris-serve WARN json_grammar accept failed (tok=%d); disabling for request\n", tok_id);
                 mode = Mode::Disabled;
             }
+        } else {
+            std::fprintf(stderr, "iris-serve WARN json_grammar unexpected special token in Active (tok=%d); disabling for request\n", tok_id);
+            mode = Mode::Disabled;
         }
         return false;
     }
