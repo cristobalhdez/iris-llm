@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -235,22 +236,31 @@ std::string Tokenizer::trim_copy(const std::string& s) {
 }
 
 std::string Tokenizer::strip_thinking(const std::string& text) {
-    const std::string open = "<|channel>thought\n";
+    // Mirrors chat_template.jinja strip_thinking: split on <channel|>, truncate each
+    // segment at the first <|channel>, concatenate, and trim.
+    const std::string open = "<|channel>";
     const std::string stop = "<channel|>";
-    size_t lead = 0;
-    while (lead < text.size() && std::isspace((unsigned char)text[lead])) ++lead;
-    if (text.size() - lead >= open.size() && text.compare(lead, open.size(), open) == 0) {
-        size_t close = text.find(stop, lead + open.size());
-        if (close == std::string::npos) return "";
-        return trim_copy(text.substr(close + stop.size()));
+    std::string out;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find(stop, pos);
+        size_t seg_len = (end == std::string::npos) ? (text.size() - pos) : (end - pos);
+        std::string_view seg(text.data() + pos, seg_len);
+        size_t cut = seg.find(open);
+        if (cut != std::string_view::npos) seg = seg.substr(0, cut);
+        out.append(seg.data(), seg.size());
+        if (end == std::string::npos) break;
+        pos = end + stop.size();
     }
-    return trim_copy(text);
+    return trim_copy(out);
 }
 
 namespace {
 std::string upper_ascii(const std::string& s) {
     std::string out = s;
-    for (char& c : out) c = (char)std::toupper((unsigned char)c);
+    for (char& c : out) {
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    }
     return out;
 }
 
@@ -268,10 +278,12 @@ std::vector<const std::pair<std::string, Json>*> sorted_object_entries(const Jso
 std::string json_number_text(const Json& v) {
     double d = v.as_double();
     if (!std::isfinite(d)) return "null";
-    if (std::floor(d) == d && std::fabs(d) <= 9.0e15)
+    if (std::floor(d) == d && std::fabs(d) <= 9007199254740992.0)
         return std::to_string((long long)d);
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.15g", d);
+    auto r = std::to_chars(buf, buf + sizeof(buf), d);
+    if (r.ec == std::errc()) return std::string(buf, (size_t)(r.ptr - buf));
+    std::snprintf(buf, sizeof(buf), "%.17g", d);
     return buf;
 }
 

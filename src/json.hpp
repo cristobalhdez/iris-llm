@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <charconv>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -156,10 +157,9 @@ private:
             if (p_ >= end_ || *p_ < '0' || *p_ > '9') fail("expected digit in exponent");
             while (p_ < end_ && *p_ >= '0' && *p_ <= '9') ++p_;
         }
-        std::string s(start, p_);
-        char* ep = nullptr;
-        double val = std::strtod(s.c_str(), &ep);
-        if (ep != s.c_str() + s.size() || !std::isfinite(val)) fail("number out of range");
+        double val = 0.0;
+        auto r = std::from_chars(start, p_, val);
+        if (r.ec != std::errc() || r.ptr != p_ || !std::isfinite(val)) fail("number out of range");
         Json j; j.type = Json::Type::Number; j.num = val; return j;
     }
     static void append_utf8(std::string& out, uint32_t cp) {
@@ -231,7 +231,42 @@ private:
                 }
             } else {
                 if (c < 0x20u) fail("unescaped control character in string");
-                out.push_back((char)c);
+                if (c < 0x80u) {
+                    out.push_back((char)c);
+                } else {
+                    size_t len = 0;
+                    uint32_t cp = 0;
+                    if (c >= 0xC2 && c <= 0xDF) {
+                        if (end_ - p_ < 1) fail("truncated UTF-8");
+                        unsigned char c1 = (unsigned char)p_[0];
+                        if ((c1 & 0xC0) != 0x80) fail("invalid UTF-8 continuation");
+                        len = 1;
+                    } else if (c >= 0xE0 && c <= 0xEF) {
+                        if (end_ - p_ < 2) fail("truncated UTF-8");
+                        unsigned char c1 = (unsigned char)p_[0];
+                        unsigned char c2 = (unsigned char)p_[1];
+                        if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80) fail("invalid UTF-8 continuation");
+                        cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(c1 & 0x3F) << 6) | (uint32_t)(c2 & 0x3F);
+                        if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) fail("invalid UTF-8 codepoint");
+                        len = 2;
+                    } else if (c >= 0xF0 && c <= 0xF4) {
+                        if (end_ - p_ < 3) fail("truncated UTF-8");
+                        unsigned char c1 = (unsigned char)p_[0];
+                        unsigned char c2 = (unsigned char)p_[1];
+                        unsigned char c3 = (unsigned char)p_[2];
+                        if ((c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80)
+                            fail("invalid UTF-8 continuation");
+                        cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(c1 & 0x3F) << 12) |
+                             ((uint32_t)(c2 & 0x3F) << 6) | (uint32_t)(c3 & 0x3F);
+                        if (cp < 0x10000 || cp > 0x10FFFF) fail("invalid UTF-8 codepoint");
+                        len = 3;
+                    } else {
+                        fail("invalid UTF-8 lead byte");
+                    }
+                    out.push_back((char)c);
+                    out.append(p_, len);
+                    p_ += len;
+                }
             }
         }
         return out;
@@ -304,8 +339,10 @@ inline std::string read_text_file(const std::string& path) {
     FileGuard fg{std::fopen(path.c_str(), "rb")};
     if (!fg.f) throw std::runtime_error("cannot open " + path);
     std::string s;
+    constexpr size_t kMaxFileBytes = 256ull << 20;
     if (std::fseek(fg.f, 0, SEEK_END) == 0) {
         long n = std::ftell(fg.f);
+        if (n > (long)kMaxFileBytes) throw std::runtime_error("file exceeds size cap: " + path);
         if (n > 0 && std::fseek(fg.f, 0, SEEK_SET) == 0) {
             s.resize((size_t)n);
             size_t got = std::fread(s.data(), 1, (size_t)n, fg.f);
@@ -321,7 +358,10 @@ inline std::string read_text_file(const std::string& path) {
     char buf[4096];
     for (;;) {
         size_t r = std::fread(buf, 1, sizeof(buf), fg.f);
-        if (r > 0) s.append(buf, r);
+        if (r > 0) {
+            if (r > kMaxFileBytes - s.size()) throw std::runtime_error("file exceeds size cap: " + path);
+            s.append(buf, r);
+        }
         if (r < sizeof(buf)) {
             if (std::ferror(fg.f)) throw std::runtime_error("cannot read " + path);
             break;

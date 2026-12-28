@@ -3,8 +3,10 @@
 #include <vector>
 #include <random>
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <unordered_set>
 
 namespace iris {
 
@@ -43,16 +45,20 @@ public:
         for (int i = 0; i < vocab; ++i) {
             if (std::isnan(buf[i])) buf[i] = -std::numeric_limits<float>::infinity();
         }
-        if (std::isfinite(p.repeat_penalty) && p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f) {
-            int n = (int)recent.size();
-            int start = std::max(0, n - p.repeat_last_n);
-            for (int i = start; i < n; ++i) {
+        if (std::isfinite(p.repeat_penalty) && p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f && p.repeat_last_n > 0) {
+            size_t n = recent.size();
+            size_t win = (size_t)p.repeat_last_n;
+            size_t start = win < n ? n - win : 0;
+            std::unordered_set<int32_t> seen;
+            seen.reserve((n - start) * 2u + 1u);
+            for (size_t i = start; i < n; ++i) {
                 int32_t t = recent[i];
-                if (t >= 0 && t < vocab) {
+                if (t >= 0 && t < vocab && seen.insert(t).second) {
                     float& v = buf[t];
                     if (std::isfinite(v)) {
                         if (v > 0) v /= p.repeat_penalty; else v *= p.repeat_penalty;
                         if (std::isnan(v)) v = -std::numeric_limits<float>::infinity();
+                        else if (!std::isfinite(v)) v = (v > 0.0f) ? FLT_MAX : -FLT_MAX;
                     }
                 }
             }
@@ -69,7 +75,7 @@ public:
             if (mx > 0.0f) {
                 int n_inf = 0;
                 while (n_inf < k && cand[n_inf].first == mx) ++n_inf;
-                if (p.temp <= 0.0f || n_inf <= 1) return cand[0].second;
+                if (!(p.temp > 0.0f) || !std::isfinite(p.temp) || n_inf <= 1) return cand[0].second;
                 int idx = std::min(n_inf - 1, (int)(uniform01() * (double)n_inf));
                 return cand[idx].second;
             }
@@ -103,7 +109,7 @@ public:
             if (keep2 < 1) keep2 = 1;
             keep = keep2;
         }
-        if (p.temp <= 0.0f || keep == 1) return cand[0].second;
+        if (!(p.temp > 0.0f) || !std::isfinite(p.temp) || keep == 1) return cand[0].second;
 
         double s2 = 0.0;
         for (int i = 0; i < keep; ++i) {
@@ -140,16 +146,20 @@ public:
         for (int i = 0; i < vocab; ++i) {
             if (std::isnan(buf[i])) buf[i] = -std::numeric_limits<float>::infinity();
         }
-        if (std::isfinite(p.repeat_penalty) && p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f) {
-            int n = (int)recent.size();
-            int start = std::max(0, n - p.repeat_last_n);
-            for (int i = start; i < n; ++i) {
+        if (std::isfinite(p.repeat_penalty) && p.repeat_penalty > 0.0f && p.repeat_penalty != 1.0f && p.repeat_last_n > 0) {
+            size_t n = recent.size();
+            size_t win = (size_t)p.repeat_last_n;
+            size_t start = win < n ? n - win : 0;
+            std::unordered_set<int32_t> seen;
+            seen.reserve((n - start) * 2u + 1u);
+            for (size_t i = start; i < n; ++i) {
                 int32_t t = recent[i];
-                if (t >= 0 && t < vocab) {
+                if (t >= 0 && t < vocab && seen.insert(t).second) {
                     float& v = buf[t];
                     if (std::isfinite(v)) {
                         if (v > 0) v /= p.repeat_penalty; else v *= p.repeat_penalty;
                         if (std::isnan(v)) v = -std::numeric_limits<float>::infinity();
+                        else if (!std::isfinite(v)) v = (v > 0.0f) ? FLT_MAX : -FLT_MAX;
                     }
                 }
             }
@@ -166,7 +176,7 @@ public:
             if (mx > 0.0f) {
                 int n_inf = 0;
                 while (n_inf < k && cand[n_inf].first == mx) ++n_inf;
-                if (p.temp <= 0.0f || n_inf <= 1) {
+                if (!(p.temp > 0.0f) || !std::isfinite(p.temp) || n_inf <= 1) {
                     d.ids.push_back(cand[0].second);
                     d.p.push_back(1.0f);
                 } else {
@@ -209,7 +219,7 @@ public:
             if (keep2 < 1) keep2 = 1;
             keep = keep2;
         }
-        if (p.temp <= 0.0f || keep == 1) {
+        if (!(p.temp > 0.0f) || !std::isfinite(p.temp) || keep == 1) {
             d.ids.push_back(cand[0].second);
             d.p.push_back(1.0f);
             return d;
