@@ -6,8 +6,13 @@
 //   --tokenizer path --decode-json in out      -> JSON array of id arrays -> JSON array of strings
 #include "itok.hpp"
 #include "json.hpp"
+#include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -39,7 +44,34 @@ static std::string json_escape(const std::string& in) {
     out += "\"";
     return out;
 }
-static std::string json_unescape_simple(const std::string& s) { return s; }
+static int32_t parse_id_strict(const std::string& tok) {
+    if (tok.empty()) throw std::runtime_error("empty token id");
+    for (unsigned char c : tok) {
+        if (c < '0' || c > '9')
+            throw std::runtime_error("invalid token id '" + tok + "'");
+    }
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(tok.c_str(), &end, 10);
+    if (errno != 0 || end != tok.c_str() + tok.size() || v < 0 || v > INT32_MAX)
+        throw std::runtime_error("token id out of range '" + tok + "'");
+    return (int32_t)v;
+}
+static void write_file_strict(const std::string& path, const std::string& data) {
+    struct FileGuard {
+        FILE* f = nullptr;
+        ~FileGuard() { if (f) std::fclose(f); }
+    } g{std::fopen(path.c_str(), "wb")};
+    if (!g.f) throw std::runtime_error("cannot open output file '" + path + "'");
+    if (!data.empty() && std::fwrite(data.data(), 1, data.size(), g.f) != data.size())
+        throw std::runtime_error("short write to output file '" + path + "'");
+    if (std::ferror(g.f))
+        throw std::runtime_error("write error on output file '" + path + "'");
+    FILE* f = g.f;
+    g.f = nullptr;
+    if (std::fclose(f) != 0)
+        throw std::runtime_error("close error on output file '" + path + "'");
+}
 static std::string json_serialize_local(const Json& v) {
     switch (v.type) {
         case Json::Type::Null: return "null";
@@ -101,47 +133,61 @@ int main(int argc, char** argv) {
                 while (i < arg1.size() && (arg1[i] == ',' || arg1[i] == ' ')) ++i;
                 if (i >= arg1.size()) break;
                 size_t j = i;
-                while (j < arg1.size() && arg1[j] >= '0' && arg1[j] <= '9') ++j;
-                ids.push_back((int32_t)std::atoi(arg1.substr(i, j - i).c_str()));
+                while (j < arg1.size() && arg1[j] != ',' && arg1[j] != ' ') ++j;
+                ids.push_back(parse_id_strict(arg1.substr(i, j - i)));
                 i = j;
             }
             auto s = tok.decode(ids);
-            std::fwrite(s.data(), 1, s.size(), stdout);
+            if (!s.empty() && std::fwrite(s.data(), 1, s.size(), stdout) != s.size())
+                throw std::runtime_error("failed to write decoded text to stdout");
             std::printf("\n");
         } else if (mode == "encode-json") {
             std::string text = read_text_file(arg1);
             Json j = parse_json(text);
+            if (!j.is_array()) throw std::runtime_error("encode-json input must be a JSON array of strings");
             std::string out = "[";
             for (size_t k = 0; k < j.arr.size(); ++k) {
+                if (!j.arr[k].is_string())
+                    throw std::runtime_error("encode-json element " + std::to_string(k) + " is not a string");
                 auto ids = tok.encode(j.arr[k].as_string());
                 if (k) out += ",";
                 out += ids_to_json(ids);
             }
             out += "]";
-            FILE* f = std::fopen(arg2.c_str(), "wb");
-            std::fwrite(out.data(), 1, out.size(), f);
-            std::fclose(f);
+            write_file_strict(arg2, out);
         } else if (mode == "decode-json") {
             std::string text = read_text_file(arg1);
             Json j = parse_json(text);
+            if (!j.is_array()) throw std::runtime_error("decode-json input must be a JSON array of id arrays");
             std::string out = "[";
             for (size_t k = 0; k < j.arr.size(); ++k) {
+                if (!j.arr[k].is_array())
+                    throw std::runtime_error("decode-json element " + std::to_string(k) + " is not an array");
                 std::vector<int32_t> ids;
-                for (auto& v : j.arr[k].arr) ids.push_back((int32_t)v.as_int());
+                for (size_t m = 0; m < j.arr[k].arr.size(); ++m) {
+                    const auto& v = j.arr[k].arr[m];
+                    if (!v.is_number())
+                        throw std::runtime_error("decode-json id is not a number");
+                    double d = v.as_double();
+                    if (!std::isfinite(d) || std::floor(d) != d || d < 0.0 || d > (double)INT32_MAX)
+                        throw std::runtime_error("decode-json id out of int32 range or non-integral");
+                    ids.push_back((int32_t)d);
+                }
                 auto s = tok.decode(ids);
                 if (k) out += ",";
                 out += json_escape(s);
             }
             out += "]";
-            FILE* f = std::fopen(arg2.c_str(), "wb");
-            std::fwrite(out.data(), 1, out.size(), f);
-            std::fclose(f);
+            write_file_strict(arg2, out);
         } else if (mode == "render-chat-json") {
             std::string text = read_text_file(arg1);
             Json j = parse_json(text);
+            if (!j.is_array()) throw std::runtime_error("render-chat-json input must be a JSON array of objects");
             std::string out = "[";
             for (size_t k = 0; k < j.arr.size(); ++k) {
                 const Json& item = j.arr[k];
+                if (!item.is_object())
+                    throw std::runtime_error("render-chat-json element " + std::to_string(k) + " is not an object");
                 std::vector<ChatMessage> msgs;
                 const Json* ml = item.find("messages");
                 if (ml && ml->is_array()) {
@@ -192,9 +238,7 @@ int main(int argc, char** argv) {
                 out += json_escape(tok.render_chat(msgs, think, true, tools, preserve));
             }
             out += "]";
-            FILE* f = std::fopen(arg2.c_str(), "wb");
-            std::fwrite(out.data(), 1, out.size(), f);
-            std::fclose(f);
+            write_file_strict(arg2, out);
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

@@ -13,6 +13,7 @@ static double now_ms() {
 }
 
 int main() {
+    try {
     VkCtx ctx;
     ctx.init(true);
     std::printf("BENCH device=\"%s\" feat_int_dot=%d feat_coopmat=%d subgroup=%u-%u subctl=%d ts_period_ns=%.3f\n",
@@ -35,10 +36,15 @@ int main() {
                     x.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
                 }
                 r = fn(ctx.phys, &n, ps.data());
-                for (uint32_t i = 0; i < n; ++i) {
-                    std::printf("COOPMAT  M=%u N=%u K=%u A=%d B=%d C=%d R=%d sat=%d scope=%d\n",
-                                ps[i].MSize, ps[i].NSize, ps[i].KSize, (int)ps[i].AType, (int)ps[i].BType,
-                                (int)ps[i].CType, (int)ps[i].ResultType, (int)ps[i].saturatingAccumulation, (int)ps[i].scope);
+                if (r == VK_SUCCESS && n <= ps.size()) {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        std::printf("COOPMAT  M=%u N=%u K=%u A=%d B=%d C=%d R=%d sat=%d scope=%d\n",
+                                    ps[i].MSize, ps[i].NSize, ps[i].KSize, (int)ps[i].AType, (int)ps[i].BType,
+                                    (int)ps[i].CType, (int)ps[i].ResultType, (int)ps[i].saturatingAccumulation, (int)ps[i].scope);
+                    }
+                } else {
+                    std::printf("COOPMAT props: second query failed result=%d count=%u cap=%zu\n",
+                                (int)r, n, ps.size());
                 }
             }
         }
@@ -143,18 +149,20 @@ int main() {
 
     // ---- cooperative-matrix int8 (16x16x16) compute peak ----
     if (ctx.feat_coopmat) {
-        auto p_coop = ctx.create_pipeline(sdir + "/bench_coop8.spv", 1);
-        const uint32_t grid = 1024;   // 1024 subgroups of 64 threads
-        const uint32_t iters = 4096u;
-        VkBuf out = ctx.create_buffer((uint64_t)grid * 2 * 4, false);
-        struct PCc { uint32_t iters; };
-        PCc pc{iters};
-        auto run = [&]() {
-            Cmd c(ctx);
-            c.dispatch(p_coop, {&out}, &pc, sizeof(pc), grid, 1, 1);
-            c.submit_wait();
-        };
+        Pipeline p_coop{};
+        VkBuf out{};
         try {
+            p_coop = ctx.create_pipeline(sdir + "/bench_coop8.spv", 1);
+            const uint32_t grid = 1024;   // 1024 subgroups of 64 threads
+            const uint32_t iters = 4096u;
+            out = ctx.create_buffer((uint64_t)grid * 2 * 4, false);
+            struct PCc { uint32_t iters; };
+            PCc pc{iters};
+            auto run = [&]() {
+                Cmd c(ctx);
+                c.dispatch(p_coop, {&out}, &pc, sizeof(pc), grid, 1, 1);
+                c.submit_wait();
+            };
             run();
             std::vector<double> gm;
             for (int r = 0; r < 5; ++r) {
@@ -171,18 +179,21 @@ int main() {
         } catch (const std::exception& e) {
             std::printf("COOP8 failed: %s\n", e.what());
         }
-        ctx.destroy_buffer(out);
+        if (out.buf != VK_NULL_HANDLE) ctx.destroy_buffer(out);
+        if (p_coop.pipe != VK_NULL_HANDLE) ctx.destroy_pipeline(p_coop);
     } else {
         std::printf("COOP8 skipped: cooperative matrix not enabled\n");
     }
 
     // ---- cooperative-matrix int8 wave32 (required subgroup size 32, full subgroups) ----
     if (ctx.feat_coopmat && ctx.feat_subgroup_size_control) {
+        Pipeline p32{};
+        VkBuf out{};
         try {
-            auto p32 = ctx.create_pipeline(sdir + "/bench_coop8_32.spv", 1, 32, true);
+            p32 = ctx.create_pipeline(sdir + "/bench_coop8_32.spv", 1, 32, true);
             const uint32_t grid = 2048;  // 2048 WGs of 32 threads = 2048 subgroups
             const uint32_t iters = 4096u;
-            VkBuf out = ctx.create_buffer((uint64_t)grid * 2 * 4, false);
+            out = ctx.create_buffer((uint64_t)grid * 2 * 4, false);
             struct PCc { uint32_t iters; };
             PCc pc{iters};
             auto run = [&]() {
@@ -204,9 +215,18 @@ int main() {
         } catch (const std::exception& e) {
             std::printf("COOP8_32 failed: %s\n", e.what());
         }
+        if (out.buf != VK_NULL_HANDLE) ctx.destroy_buffer(out);
+        if (p32.pipe != VK_NULL_HANDLE) ctx.destroy_pipeline(p32);
     }
 
     vkDeviceWaitIdle(ctx.dev);
+    ctx.destroy_pipeline(p_bw);
+    ctx.destroy_pipeline(p_dot);
+    ctx.destroy_pipeline(p_fma);
     ctx.shutdown();
     return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 1;
+    }
 }

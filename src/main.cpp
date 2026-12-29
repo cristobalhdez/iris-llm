@@ -3,9 +3,14 @@
 #include <sys/stat.h>
 #include "itok.hpp"
 #include "sampler.hpp"
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <chrono>
 #include <vector>
@@ -16,6 +21,61 @@
 using namespace iris;
 
 static bool env_on(const char* name) { const char* e = std::getenv(name); return e && e[0] != '\0' && e[0] != '0'; }
+static long long parse_ll_strict(const std::string& s, const char* what, long long lo, long long hi) {
+    if (s.empty() || std::isspace((unsigned char)s[0]))
+        throw std::runtime_error(std::string("invalid integer for ") + what + ": '" + s + "'");
+    errno = 0;
+    char* end = nullptr;
+    long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size() || v < lo || v > hi)
+        throw std::runtime_error(std::string("integer out of range for ") + what + ": '" + s + "'");
+    return v;
+}
+static uint64_t parse_ull_strict(const std::string& s, const char* what) {
+    if (s.empty() || std::isspace((unsigned char)s[0]) || s[0] == '-')
+        throw std::runtime_error(std::string("invalid unsigned integer for ") + what + ": '" + s + "'");
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    if (errno != 0 || end != s.c_str() + s.size())
+        throw std::runtime_error(std::string("unsigned integer out of range for ") + what + ": '" + s + "'");
+    return (uint64_t)v;
+}
+static double parse_double_strict(const std::string& s, const char* what) {
+    if (s.empty() || std::isspace((unsigned char)s[0]))
+        throw std::runtime_error(std::string("invalid number for ") + what + ": '" + s + "'");
+    errno = 0;
+    char* end = nullptr;
+    double v = std::strtod(s.c_str(), &end);
+    if (errno != 0 || end != s.c_str() + s.size() || !std::isfinite(v))
+        throw std::runtime_error(std::string("number out of range or non-finite for ") + what + ": '" + s + "'");
+    return v;
+}
+static int parse_env_int(const char* name, int defval, int lo = INT_MIN, int hi = INT_MAX) {
+    const char* e = std::getenv(name);
+    if (!e || e[0] == '\0') return defval;
+    return (int)parse_ll_strict(e, name, lo, hi);
+}
+static double parse_env_double(const char* name, double defval) {
+    const char* e = std::getenv(name);
+    if (!e || e[0] == '\0') return defval;
+    return parse_double_strict(e, name);
+}
+static void write_f32_strict(const std::string& p, const std::vector<float>& v) {
+    struct FileGuard {
+        FILE* f = nullptr;
+        ~FileGuard() { if (f) std::fclose(f); }
+    } g{std::fopen(p.c_str(), "wb")};
+    if (!g.f) throw std::runtime_error("cannot open output file '" + p + "'");
+    if (!v.empty() && std::fwrite(v.data(), sizeof(float), v.size(), g.f) != v.size())
+        throw std::runtime_error("short write to output file '" + p + "'");
+    if (std::ferror(g.f))
+        throw std::runtime_error("write error on output file '" + p + "'");
+    FILE* f = g.f;
+    g.f = nullptr;
+    if (std::fclose(f) != 0)
+        throw std::runtime_error("close error on output file '" + p + "'");
+}
 static std::vector<int> parse_int_list(const std::string& s) {
     std::vector<int> out;
     size_t i = 0;
@@ -23,8 +83,8 @@ static std::vector<int> parse_int_list(const std::string& s) {
         while (i < s.size() && (s[i] == ',' || s[i] == ' ')) ++i;
         if (i >= s.size()) break;
         size_t j = i;
-        while (j < s.size() && (s[j] == '-' || (s[j] >= '0' && s[j] <= '9'))) ++j;
-        out.push_back(std::atoi(s.substr(i, j - i).c_str()));
+        while (j < s.size() && s[j] != ',' && s[j] != ' ') ++j;
+        out.push_back((int)parse_ll_strict(s.substr(i, j - i), "--tokens", INT_MIN, INT_MAX));
         i = j;
     }
     return out;
@@ -38,8 +98,10 @@ static std::vector<int> parse_int_list(const std::string& s) {
 static int dflash_block_T(int block_size, int nmax_rows) {
     int want = nmax_rows + 1;
     if (const char* e = std::getenv("IRIS_DFLASH_BLOCK_T")) {
-        int bt = std::atoi(e);
-        if (bt > 0) want = bt;
+        if (e[0] != '\0') {
+            int bt = parse_env_int("IRIS_DFLASH_BLOCK_T", 0, 0, INT_MAX);
+            if (bt > 0) want = bt;
+        }
     }
     if (want < 1) want = 1;
     if (want > block_size) want = block_size;
@@ -65,8 +127,7 @@ static DflashAdaptState dflash_adapt_init(int nmax) {
     DflashAdaptState s;
     s.on = env_on("IRIS_DFLASH_ADAPTIVE_WIDTH");
     s.cur_nmax = nmax;
-    s.nmax_low = 2;
-    if (const char* e = std::getenv("IRIS_DFLASH_ADAPT_MIN")) s.nmax_low = std::atoi(e);
+    s.nmax_low = parse_env_int("IRIS_DFLASH_ADAPT_MIN", 2, INT_MIN, INT_MAX);
     if (s.nmax_low < 1) s.nmax_low = 1;
     if (s.nmax_low > nmax) s.nmax_low = nmax;
     if (s.on)
@@ -114,39 +175,44 @@ int main(int argc, char** argv) {
     bool print_prompt = false;
     bool quiet = false;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto next = [&](const char* what) -> std::string {
-            if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", what); std::exit(2); }
-            return argv[++i];
-        };
-        if (a == "--model") model_path = next("--model");
-        else if (a == "--shaders") shader_dir = next("--shaders");
-        else if (a == "--tokens") { tokens = parse_int_list(next("--tokens")); have_tokens = true; }
-        else if (a == "--pos0") pos0 = std::atoi(next("--pos0").c_str());
-        else if (a == "--gen") gen_n = std::atoi(next("--gen").c_str());
-        else if (a == "--logits-out") logits_out = next("--logits-out");
-        else if (a == "--dump-dir") dump_dir = next("--dump-dir");
-        else if (a == "--dump-layer") dump_layer = (int)std::stol(next("--dump-layer"));
-        else if (a == "--tokenizer") tokenizer_path = next("--tokenizer");
-        else if (a == "--chat-user") chat_user = next("--chat-user");
-        else if (a == "--prompt-file") prompt_file = next("--prompt-file");
-        else if (a == "--raw-prompt") raw_prompt = next("--raw-prompt");
-        else if (a == "--think") think = std::atoi(next("--think").c_str()) != 0;
-        else if (a == "--raw") raw_mode = std::atoi(next("--raw").c_str()) != 0;
-        else if (a == "--n-predict") n_predict = std::atoi(next("--n-predict").c_str());
-        else if (a == "--temp") sp.temp = (float)std::atof(next("--temp").c_str());
-        else if (a == "--top-k") sp.top_k = std::atoi(next("--top-k").c_str());
-        else if (a == "--top-p") sp.top_p = (float)std::atof(next("--top-p").c_str());
-        else if (a == "--min-p") sp.min_p = (float)std::atof(next("--min-p").c_str());
-        else if (a == "--repeat-penalty") sp.repeat_penalty = (float)std::atof(next("--repeat-penalty").c_str());
-        else if (a == "--seed") sp.seed = (uint64_t)std::strtoull(next("--seed").c_str(), nullptr, 10);
-        else if (a == "--ignore-eos") ignore_eos = std::atoi(next("--ignore-eos").c_str()) != 0;
-        else if (a == "--max-seq") max_seq = (uint32_t)std::atoi(next("--max-seq").c_str());
-        else if (a == "--print-prompt") print_prompt = std::atoi(next("--print-prompt").c_str()) != 0;
-        else if (a == "--quiet") quiet = true;
-        else if (a == "--prefix-reuse") prefix_reuse = true;
-        else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
+    try {
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            auto next = [&](const char* what) -> std::string {
+                if (i + 1 >= argc) throw std::runtime_error(std::string("missing value for ") + what);
+                return argv[++i];
+            };
+            if (a == "--model") model_path = next("--model");
+            else if (a == "--shaders") shader_dir = next("--shaders");
+            else if (a == "--tokens") { tokens = parse_int_list(next("--tokens")); have_tokens = true; }
+            else if (a == "--pos0") pos0 = (int)parse_ll_strict(next("--pos0"), "--pos0", 0, INT_MAX);
+            else if (a == "--gen") gen_n = (int)parse_ll_strict(next("--gen"), "--gen", 0, INT_MAX);
+            else if (a == "--logits-out") logits_out = next("--logits-out");
+            else if (a == "--dump-dir") dump_dir = next("--dump-dir");
+            else if (a == "--dump-layer") dump_layer = (int)parse_ll_strict(next("--dump-layer"), "--dump-layer", INT_MIN, INT_MAX);
+            else if (a == "--tokenizer") tokenizer_path = next("--tokenizer");
+            else if (a == "--chat-user") chat_user = next("--chat-user");
+            else if (a == "--prompt-file") prompt_file = next("--prompt-file");
+            else if (a == "--raw-prompt") raw_prompt = next("--raw-prompt");
+            else if (a == "--think") think = parse_ll_strict(next("--think"), "--think", INT_MIN, INT_MAX) != 0;
+            else if (a == "--raw") raw_mode = parse_ll_strict(next("--raw"), "--raw", INT_MIN, INT_MAX) != 0;
+            else if (a == "--n-predict") n_predict = (int)parse_ll_strict(next("--n-predict"), "--n-predict", 0, INT_MAX);
+            else if (a == "--temp") sp.temp = (float)parse_double_strict(next("--temp"), "--temp");
+            else if (a == "--top-k") sp.top_k = (int)parse_ll_strict(next("--top-k"), "--top-k", 0, INT_MAX);
+            else if (a == "--top-p") sp.top_p = (float)parse_double_strict(next("--top-p"), "--top-p");
+            else if (a == "--min-p") sp.min_p = (float)parse_double_strict(next("--min-p"), "--min-p");
+            else if (a == "--repeat-penalty") sp.repeat_penalty = (float)parse_double_strict(next("--repeat-penalty"), "--repeat-penalty");
+            else if (a == "--seed") sp.seed = parse_ull_strict(next("--seed"), "--seed");
+            else if (a == "--ignore-eos") ignore_eos = parse_ll_strict(next("--ignore-eos"), "--ignore-eos", INT_MIN, INT_MAX) != 0;
+            else if (a == "--max-seq") max_seq = (uint32_t)parse_ll_strict(next("--max-seq"), "--max-seq", 1, INT_MAX);
+            else if (a == "--print-prompt") print_prompt = parse_ll_strict(next("--print-prompt"), "--print-prompt", INT_MIN, INT_MAX) != 0;
+            else if (a == "--quiet") quiet = true;
+            else if (a == "--prefix-reuse") prefix_reuse = true;
+            else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 2;
     }
     if (model_path.empty()) { std::fprintf(stderr, "usage: iris-run --model <iris> ...\n"); return 2; }
     const bool batch_inject = env_on("IRIS_DFLASH_BATCH_INJECT");
@@ -175,13 +241,21 @@ int main(int argc, char** argv) {
             tok.load(tokenizer_path);
             std::string text;
             if (!chat_user.empty()) {
-                std::vector<ChatMessage> msgs = {{"user", chat_user}};
+                ChatMessage cm;
+                cm.role = "user";
+                cm.content = chat_user;
+                std::vector<ChatMessage> msgs;
+                msgs.push_back(std::move(cm));
                 text = tok.render_chat(msgs, think, true);
             } else if (!prompt_file.empty()) {
                 std::string file_text = read_text_file(prompt_file);
                 if (raw_mode) text = file_text;
                 else {
-                    std::vector<ChatMessage> msgs = {{"user", file_text}};
+                    ChatMessage cm;
+                    cm.role = "user";
+                    cm.content = file_text;
+                    std::vector<ChatMessage> msgs;
+                    msgs.push_back(std::move(cm));
                     text = tok.render_chat(msgs, think, true);
                 }
             } else {
@@ -263,11 +337,11 @@ int main(int argc, char** argv) {
             if (text_spec) {
                 if (!env_on("IRIS_DFLASH") || !model.draft) { std::fprintf(stderr, "IRIS_DFLASH_SPEC requires IRIS_DFLASH=1 and draft container\n"); return 2; }
                 if (env_on("IRIS_NO_DFLASH_BLOCK")) { std::fprintf(stderr, "IRIS_DFLASH_SPEC conflicts with IRIS_NO_DFLASH_BLOCK\n"); return 2; }
-                if (sp.temp > 0.0f || sp.repeat_penalty != 1.0f) { std::fprintf(stderr, "text-mode speculative decoding requires --temp 0 --repeat-penalty 1\n"); return 2; }
-                int nmax = 4;
-                if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) nmax = std::atoi(e);
+                if (!std::isfinite(sp.temp) || sp.temp > 0.0f || !std::isfinite(sp.repeat_penalty) || sp.repeat_penalty != 1.0f) { std::fprintf(stderr, "text-mode speculative decoding requires --temp 0 --repeat-penalty 1\n"); return 2; }
+                int nmax = parse_env_int("IRIS_DFLASH_SPEC_NMAX", 4, INT_MIN, INT_MAX);
+                int nmax_cap = std::min(model.draft->block_size - 1, std::max(0, (int)model.MAX_T - 1));
                 if (nmax < 0) nmax = 0;
-                if (nmax > model.draft->block_size - 1) nmax = model.draft->block_size - 1;
+                if (nmax > nmax_cap) nmax = nmax_cap;
                 const bool clamp_block = env_on("IRIS_DFLASH_CLAMP_BLOCK");
                 int block_T = model.draft->block_size;
                 int nmax_use = nmax;
@@ -277,9 +351,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "DFLASH_CLAMP_BLOCK=1 draft_block_T=%d nmax=%d\n", block_T, nmax_use);
                 }
                 DflashAdaptState adapt = dflash_adapt_init(nmax);
-                double pmin = 0.0;
-                if (const char* e = std::getenv("IRIS_DFLASH_PMIN")) pmin = std::atof(e);
-                int max_head = (nmax > 7 ? nmax : 7);
+                double pmin = parse_env_double("IRIS_DFLASH_PMIN", 0.0);
+                int max_head = clamp_block ? block_T : model.draft->block_size;
                 if ((uint64_t)P + (uint64_t)std::max(0, n_predict) + (uint64_t)max_head + 1ull > model.MAX_SEQ) {
                     std::fprintf(stderr, "spec generation exceeds max_seq=%u (need headroom %d)\n", model.MAX_SEQ, max_head + 1); return 2;
                 }
@@ -519,12 +592,16 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        if (!have_tokens) { std::fprintf(stderr, "no --tokens and no text prompt given\n"); return 2; }
+        const char* mfile_env = std::getenv("IRIS_D3_MULTI_FILE");
+        const bool multi_file_mode = mfile_env && mfile_env[0] != '\0';
         const char* prefix_gate_env = std::getenv("IRIS_PREFIX_GATE_DIR");
         const bool prefix_gate_mode = prefix_gate_env && prefix_gate_env[0] != '\0';
-        if (!prefix_gate_mode && (int)tokens.size() > (int)model.MAX_T) { std::fprintf(stderr, "T > MAX_T\n"); return 2; }
+        if (!multi_file_mode) {
+            if (!have_tokens) { std::fprintf(stderr, "no --tokens and no text prompt given\n"); return 2; }
+            if (!prefix_gate_mode && (int)tokens.size() > (int)model.MAX_T) { std::fprintf(stderr, "T > MAX_T\n"); return 2; }
+        }
 
-        if (const char* mfile = std::getenv("IRIS_D3_MULTI_FILE")) {
+        if (const char* mfile = mfile_env) {
             if (mfile[0]) {
                 {
                     auto envon_m = [](const char* n){ const char* e=std::getenv(n); return e && e[0] && e[0]!='0'; };
@@ -532,9 +609,18 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "MULTI harness requires decode-exact verify config (no REF/NO_VERIFY switches)\n");
                         return 2;
                     }
+                    if (!model.draft || !envon_m("IRIS_DFLASH")) {
+                        std::fprintf(stderr, "IRIS_D3_MULTI_FILE requires IRIS_DFLASH=1 and draft container\n");
+                        return 2;
+                    }
                 }
-                int mgen = 128;
-                if (const char* e = std::getenv("IRIS_D3_MULTI_GEN")) mgen = std::atoi(e);
+                int mgen = parse_env_int("IRIS_D3_MULTI_GEN", 128, 0, INT_MAX);
+                int nmax_m = parse_env_int("IRIS_DFLASH_SPEC_NMAX", 4, INT_MIN, INT_MAX);
+                int nmax_m_cap = std::min(model.draft->block_size - 1, std::max(0, (int)model.MAX_T - 1));
+                if (nmax_m < 0) nmax_m = 0;
+                if (nmax_m > nmax_m_cap) nmax_m = nmax_m_cap;
+                const bool clamp_block_m = env_on("IRIS_DFLASH_CLAMP_BLOCK");
+                int max_head_m = clamp_block_m ? dflash_block_T(model.draft->block_size, nmax_m) : model.draft->block_size;
                 auto argmax_row = [&](const float* row, int V) {
                     int best = 0; float bv = row[0];
                     for (int v = 1; v < V; ++v) if (row[v] > bv) { bv = row[v]; best = v; }
@@ -543,26 +629,45 @@ int main(int argc, char** argv) {
                 std::ifstream mf(mfile);
                 if (!mf) { std::fprintf(stderr, "cannot open multi file %s\n", mfile); return 2; }
                 std::string line;
+                int lineno = 0;
                 int total_match = 0, total_tok = 0, prompts = 0, all_ident = 1;
                 while (std::getline(mf, line)) {
+                    ++lineno;
                     std::vector<int> ptoks;
+                    bool bad_line = false;
                     {
                         size_t i = 0;
                         while (i < line.size()) {
-                            while (i < line.size() && (line[i] == ',' || line[i] == ' ')) ++i;
-                            if (i >= line.size()) break;
+                            while (i < line.size() && (line[i] == ',' || line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) ++i;
+                            if (i >= line.size() || (ptoks.empty() && line[i] == '#')) break;
                             size_t j = i;
-                            while (j < line.size() && line[j] != ',' && line[j] != ' ') ++j;
-                            ptoks.push_back(std::atoi(line.substr(i, j - i).c_str()));
+                            while (j < line.size() && line[j] != ',' && line[j] != ' ' && line[j] != '\t' && line[j] != '\r') ++j;
+                            try {
+                                ptoks.push_back((int)parse_ll_strict(line.substr(i, j - i), "MULTI_FILE", 0, model.cfg.vocab - 1));
+                            } catch (const std::exception& e) {
+                                std::fprintf(stderr, "MULTI skip line=%d: %s\n", lineno, e.what());
+                                bad_line = true;
+                                break;
+                            }
                             i = j;
                         }
                     }
-                    if (ptoks.empty()) continue;
+                    if (bad_line || ptoks.empty()) continue;
+                    if (ptoks.size() > (size_t)model.MAX_T) {
+                        std::fprintf(stderr, "MULTI skip line=%d: prompt length %zu > MAX_T=%u\n", lineno, ptoks.size(), model.MAX_T);
+                        continue;
+                    }
+                    if ((uint64_t)ptoks.size() + (uint64_t)mgen + (uint64_t)max_head_m + 1ull > model.MAX_SEQ) {
+                        std::fprintf(stderr, "MULTI skip line=%d: prompt(%zu)+gen(%d)+head(%d) > MAX_SEQ=%u\n",
+                                     lineno, ptoks.size(), mgen, max_head_m + 1, model.MAX_SEQ);
+                        continue;
+                    }
                     auto run_gen = [&](bool spec_on) -> std::vector<int> {
+                        std::vector<int> out;
+                        if (mgen <= 0) return out;
                         model.reset_kv_state();
                         Cmd cmd(ctx);
                         model.forward(ptoks.data(), (int)ptoks.size(), 0, cmd);
-                        std::vector<int> out;
                         if (!spec_on) {
                             auto lg = model.lm_head_rows(cmd, (int)ptoks.size() - 1, 1);
                             int pos = (int)ptoks.size();
@@ -580,13 +685,10 @@ int main(int argc, char** argv) {
                             int id_last = argmax_row(pl.data(), model.cfg.vocab);
                             int cur_pos = (int)ptoks.size();
                             out.push_back(id_last);
-                            int nmax = 4;
-                            if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) nmax = std::atoi(e);
-                            if (nmax < 0) nmax = 0;
-                            if (nmax > model.draft->block_size - 1) nmax = model.draft->block_size - 1;
+                            int nmax = nmax_m;
                             // opt-in fast cycle: GPU argmax + nmax-clamped draft lm_head
                             auto envon_fc = [](const char* n){ const char* e=std::getenv(n); return e && e[0] && e[0]!='0'; };
-                            const bool clamp_block = envon_fc("IRIS_DFLASH_CLAMP_BLOCK");
+                            const bool clamp_block = clamp_block_m;
                             int block_T = model.draft->block_size;
                             int nmax_use = nmax;
                             if (clamp_block) {
@@ -683,8 +785,7 @@ int main(int argc, char** argv) {
                 ::mkdir(base.c_str(), 0755);
                 auto mkdirp = [](const std::string& p) { ::mkdir(p.c_str(), 0755); };
                 auto write_f32 = [&](const std::string& p, const std::vector<float>& v) {
-                    FILE* f = std::fopen(p.c_str(), "wb");
-                    if (f) { std::fwrite(v.data(), 4, v.size(), f); std::fclose(f); }
+                    write_f32_strict(p, v);
                 };
                 for (int T : {2, 5, 8, 17, 33, 64, 65, 128}) {
                     model.reset_kv_state();
@@ -733,10 +834,7 @@ int main(int argc, char** argv) {
             ::mkdir(base.c_str(), 0755);
             auto mkdirp = [](const std::string& p) { ::mkdir(p.c_str(), 0755); };
             auto write_f32 = [&](const std::string& p, const std::vector<float>& v) {
-                FILE* f = std::fopen(p.c_str(), "wb");
-                if (!f) { std::fprintf(stderr, "PREFIX_GATE cannot write %s\n", p.c_str()); return; }
-                std::fwrite(v.data(), 4, v.size(), f);
-                std::fclose(f);
+                write_f32_strict(p, v);
             };
             auto dump_kv = [&](Cmd& cmd, const std::string& d, int positions) {
                 mkdirp(d);
@@ -882,6 +980,10 @@ int main(int argc, char** argv) {
         }
 
         if (!logits_out.empty() || !dump_dir.empty()) {
+            if (tokens.empty()) {
+                std::fprintf(stderr, "empty --tokens is not valid with --logits-out/--dump-dir\n");
+                return 2;
+            }
             auto t0 = std::chrono::steady_clock::now();
             Cmd cmd(ctx);
             int fwd_pos = pos0;
@@ -905,10 +1007,23 @@ int main(int argc, char** argv) {
             double secs = std::chrono::duration<double>(t1 - t0).count();
             std::fprintf(stderr, "forward(%.2f tok) took %.2fs\n", (double)fwd_T, secs);
             if (!logits_out.empty()) {
-                auto logits = fwd_T > 0 ? model.lm_head_rows(cmd, 0, logit_rows) : model.lm_head_rows(cmd, 0, (int)tokens.size());
+                if (logit_rows <= 0) {
+                    std::fprintf(stderr, "--logits-out with --prefix-reuse exact hit has no newly computed rows\n");
+                    return 2;
+                }
+                auto logits = model.lm_head_rows(cmd, 0, logit_rows);
                 std::ofstream fo(logits_out, std::ios::binary);
+                if (!fo.is_open()) {
+                    std::fprintf(stderr, "cannot open --logits-out %s\n", logits_out.c_str());
+                    return 1;
+                }
                 fo.write((const char*)logits.data(), (std::streamsize)(logits.size() * sizeof(float)));
+                fo.flush();
                 fo.close();
+                if (!fo) {
+                    std::fprintf(stderr, "failed writing --logits-out %s\n", logits_out.c_str());
+                    return 1;
+                }
                 const float* last = logits.data() + (size_t)(logit_rows - 1) * model.cfg.vocab;
                 std::vector<std::pair<float, int>> top;
                 top.reserve(model.cfg.vocab);
@@ -922,6 +1037,14 @@ int main(int argc, char** argv) {
         }
 
         if (gen_n > 0) {
+            if (tokens.empty()) {
+                std::fprintf(stderr, "empty --tokens is not valid with --gen\n");
+                return 2;
+            }
+            if ((uint64_t)pos0 + (uint64_t)tokens.size() + (uint64_t)gen_n > model.MAX_SEQ) {
+                std::fprintf(stderr, "generation exceeds max_seq=%u\n", model.MAX_SEQ);
+                return 2;
+            }
             auto env_on = [](const char* name) {
                 const char* e = std::getenv(name);
                 return e && e[0] != '\0' && e[0] != '0';
@@ -998,10 +1121,10 @@ int main(int argc, char** argv) {
             } else {
                 // greedy DFlash speculative loop
                 int P = (int)tokens.size();
-                int nmax = 4;
-                if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) nmax = std::atoi(e);
+                int nmax = parse_env_int("IRIS_DFLASH_SPEC_NMAX", 4, INT_MIN, INT_MAX);
+                int nmax_cap = std::min(model.draft->block_size - 1, std::max(0, (int)model.MAX_T - 1));
                 if (nmax < 0) nmax = 0;
-                if (nmax > model.draft->block_size - 1) nmax = model.draft->block_size - 1;
+                if (nmax > nmax_cap) nmax = nmax_cap;
                 const bool clamp_block = env_on("IRIS_DFLASH_CLAMP_BLOCK");
                 int block_T = model.draft->block_size;
                 int nmax_use = nmax;
@@ -1011,9 +1134,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "DFLASH_CLAMP_BLOCK=1 draft_block_T=%d nmax=%d\n", block_T, nmax_use);
                 }
                 DflashAdaptState adapt = dflash_adapt_init(nmax);
-                double pmin = 0.0;
-                if (const char* e = std::getenv("IRIS_DFLASH_PMIN")) pmin = std::atof(e);
-                int max_head = (nmax > 7 ? nmax : 7);
+                double pmin = parse_env_double("IRIS_DFLASH_PMIN", 0.0);
+                int max_head = clamp_block ? block_T : model.draft->block_size;
                 if ((uint64_t)pos0 + (uint64_t)P + (uint64_t)gen_n + (uint64_t)max_head + 1ull > model.MAX_SEQ) {
                     std::fprintf(stderr, "spec generation exceeds max_seq=%u (need headroom %d)\n", model.MAX_SEQ, max_head + 1);
                     return 2;
@@ -1043,7 +1165,7 @@ int main(int argc, char** argv) {
                         while (idx < part.size()) {
                             size_t q = part.find(',', idx);
                             std::string tok = part.substr(idx, q == std::string::npos ? std::string::npos : q - idx);
-                            if (!tok.empty()) ids.push_back(std::atoi(tok.c_str()));
+                            if (!tok.empty()) ids.push_back((int)parse_ll_strict(tok, "IRIS_SPEC_FORCE_ROUNDS", 0, model.cfg.vocab - 1));
                             if (q == std::string::npos) break;
                             idx = q + 1;
                         }
@@ -1195,11 +1317,11 @@ int main(int argc, char** argv) {
                     id_last = bonus;
                     if (stop_cycle || (int)out.size() >= gen_n) break;
                 }
-                auto t_end = std::chrono::steady_clock::now();
                 cmd.submit_wait();
-                auto t1 = t_end;
+                auto t1 = std::chrono::steady_clock::now();
                 double secs = std::chrono::duration<double>(t1 - t0).count();
-                std::printf("generated %d tokens in %.2fs (%.1f tok/s):", gen_n, secs, gen_n / std::max(1e-9, secs));
+                int actual = (int)(all.size() - tokens.size());
+                std::printf("generated %d tokens in %.2fs (%.1f tok/s):", actual, secs, actual / std::max(1e-9, secs));
                 for (size_t i = tokens.size(); i < all.size(); ++i) std::printf(" %d", all[i]);
                 std::printf("\n");
                 double tau = cycles ? (1.0 + (double)accepted_total / (double)cycles) : 0.0;
@@ -1229,7 +1351,8 @@ int main(int argc, char** argv) {
             }
             auto t1 = std::chrono::steady_clock::now();
             double secs = std::chrono::duration<double>(t1 - t0).count();
-            std::printf("generated %d tokens in %.2fs (%.1f tok/s):", gen_n, secs, gen_n / std::max(1e-9, secs));
+            int actual = (int)(all.size() - tokens.size());
+            std::printf("generated %d tokens in %.2fs (%.1f tok/s):", actual, secs, actual / std::max(1e-9, secs));
             for (size_t i = tokens.size(); i < all.size(); ++i) std::printf(" %d", all[i]);
             std::printf("\n");
         }
