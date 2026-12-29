@@ -97,6 +97,8 @@ public:
     bool fa2_online_v3 = false; // IRIS_FA2_ONLINE_V3: Br=32 (2 query M16 tiles/WG, 2x KV DRAM reuse)
     bool fa2_online_v4 = false; // IRIS_FA2_ONLINE_V4: fused 4-barrier softmax + K/V register prefetch (bit-identical to V3)
     bool fa2_online_v5 = false; // IRIS_FA2_ONLINE_V5: Br=64 (16 tokens/WG, WG=512, 2x KV reuse) online FA2 (bit-identical to V3/V4)
+    float fa2_block_prune_thresh = 0.0f; // IRIS_FA2_BLOCK_PRUNE=<thresh>: opt-in H7 full-attn exact-QK V/PV block prune (default OFF)
+    bool fa2_v5_prune_ok = false;
     bool fuse_norm_add = false;
     bool fuse_preattn_quant = false; // IRIS_FUSE_PREATTN_QUANT: fused pre-attn rmsnorm+Q4 quantize + write_yn skip
     bool fuse_interlayer = false; // IRIS_FUSE_INTERLAYER: ple_post_norm+scale+next-layer pre-attn norm/Q4 quantize fused
@@ -117,6 +119,7 @@ public:
     uint32_t q4_bk32_swizzle = 0u; // IRIS_Q4_BK32_SWIZZLE / IRIS_Q4_SWIZZLE: L2 M-grouped group_n (0=off, 1=>6, >=2=n)
     bool q4_swizzle_auto = false;  // IRIS_Q4_SWIZZLE=auto: size group_n per IN to fit <=1.5 MiB in 2 MiB L2
     bool prefill_kv_share_elide = false; // IRIS_PREFILL_KV_SHARE_ELIDE=1: exact causal-cone elision in shared-KV layers
+    bool prefill_dflash_approx_tap36 = false; // IRIS_PREFILL_DFLASH_APPROX_TAP36=1: H6 target-lossless DFlash proxy tap>first_shared (default OFF)
     bool fast_draft_norm = false; // IRIS_DFLASH_FAST_DRAFT_NORM: in-place Q/K/V norm (also on under IRIS_FUSE_NORM_ADD)
     bool fast_barriers = false; // IRIS_FAST_BARRIERS: eliminate redundant sibling-dispatch barriers under dump_dir.empty()
     int prefill_flush_stride = 1; // IRIS_PREFILL_FLUSH_STRIDE (default 1 = flush every layer)
@@ -158,7 +161,7 @@ public:
     Pipeline p_fa2_d256_online_v2, p_fa2_d512_online_v2;
     Pipeline p_fa2_d256_online_v3, p_fa2_d512_online_v3;
     Pipeline p_fa2_d256_online_v4, p_fa2_d512_online_v4;
-    Pipeline p_fa2_d256_online_v5, p_fa2_d512_online_v5;
+    Pipeline p_fa2_d256_online_v5, p_fa2_d512_online_v5, p_fa2_d512_online_v5_prune;
     Pipeline p_gelu_mul, p_gelu_mul_ple, p_gelu_mul_quant_q8, p_gelu_mul_quant_q4, p_add_rmsnorm_quant_q8, p_add_rmsnorm_quant_q4, p_add_scale_rmsnorm_quant_q4, p_add, p_scale, p_ple_combine, p_softcap;
     Pipeline p_rmsnorm_add;
     Pipeline p_rmsnorm_quant_q4;

@@ -1,13 +1,13 @@
 #version 450
-// Capture one target-layer input residual plane into [T, n_taps, H] feature buffer.
+// Capture one target-layer input residual plane into [T, n_taps, H] feature buffer at row_off.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer Src { float s[]; };
 layout(std430, binding = 1) writeonly buffer Dst { float d[]; };
-layout(push_constant) uniform PC { uint N; uint H; uint tap; uint ntaps; } pc;
+layout(push_constant) uniform PC { uint N; uint H; uint tap; uint ntaps; uint row_off; } pc;
 void main() {
     uint idx = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex;
     if (idx >= pc.N) return;
     uint t = idx / pc.H;
     uint h = idx - t * pc.H;
-    d[(t * pc.ntaps + pc.tap) * pc.H + h] = s[idx];
+    d[((pc.row_off + t) * pc.ntaps + pc.tap) * pc.H + h] = s[idx];
 }
