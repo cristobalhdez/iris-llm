@@ -35,7 +35,7 @@ struct PC_Gather { uint32_t T, IN, K, Kpad; };
 struct PC_Side { uint32_t T, IN, OUT, K, Kpad, debug; };
 struct PC_GeluQ4 { uint32_t T, IN, write_yf; };
 struct PC_Scale { uint32_t n; float s; };
-struct PC_Combine { uint32_t n; float s; };
+struct PC_Combine { uint32_t n; float s; uint32_t out_stride; uint32_t tok_stride; uint32_t tok_off; };
 struct PC_Softcap { uint32_t n; float cap; };
 struct PC_DflashCapture { uint32_t N, H, tap, ntaps; };
 struct PC_DraftAttn { uint32_t T, NH, NKV, seq_ctx, pos0, swa; float scale; };
@@ -2788,6 +2788,40 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     top.norm = W(P + "norm.weight");
     if (!top.embed || !top.ple_embed || !top.ple_model_proj || !top.ple_proj_norm || !top.norm)
         throw std::runtime_error("missing required top-level model weight tensor");
+    if (env_on("IRIS_PLE_PROJ_Q8") && top.ple_model_proj->ir_dtype == (uint32_t)DType::F32 &&
+        cfg.hidden > 0 && (cfg.hidden % Q8_BLOCK) == 0 && cfg.n_layers > 0 && cfg.ple_dim > 0) {
+        const Entry* pe = entry_of(P + "per_layer_model_projection.weight");
+        const uint64_t ple_rows = checked_mul_u64((uint64_t)cfg.n_layers, (uint64_t)cfg.ple_dim, "ple_q8 rows");
+        const uint64_t expect_f32 = checked_mul_u64(ple_rows, checked_mul_u64((uint64_t)cfg.hidden, 4ull, "ple_q8 f32 row"), "ple_q8 f32 bytes");
+        if (pe && pe->dims.size() >= 2 && pe->dims[0] == ple_rows && pe->dims[1] == (uint64_t)cfg.hidden &&
+            top.ple_model_proj->bytes >= expect_f32 && top.ple_model_proj->mapped) {
+            const uint64_t nb_row = (uint64_t)cfg.hidden / Q8_BLOCK;
+            const uint64_t nblocks = checked_mul_u64(ple_rows, nb_row, "ple_q8 blocks");
+            const uint64_t q8_bytes = checked_mul_u64(nblocks, 36ull, "ple_q8 bytes");
+            std::vector<uint32_t> q8_words((size_t)(nblocks * 9ull));
+            std::vector<BlockQ8_0> qrow;
+            const float* src = (const float*)top.ple_model_proj->mapped;
+            for (uint64_t r = 0; r < ple_rows; ++r) {
+                qrow.clear();
+                quantize_q8_0_row(src + r * (uint64_t)cfg.hidden, (size_t)cfg.hidden, qrow);
+                uint32_t* dst = q8_words.data() + r * nb_row * 9ull;
+                for (uint64_t b = 0; b < nb_row; ++b) {
+                    dst[b * 9ull + 0] = (uint32_t)qrow[b].d;
+                    std::memcpy(dst + b * 9ull + 1, qrow[b].qs, 32);
+                }
+            }
+            VkBuf bq8 = ctx->create_buffer(q8_bytes, true);
+            BufGuard bq8g{ctx, &bq8, true};
+            ctx->upload(bq8, q8_words.data(), q8_bytes);
+            bq8.ir_dtype = (uint32_t)DType::Q8_0;
+            const uint64_t old_bytes = top.ple_model_proj->bytes;
+            ctx->destroy_buffer(*top.ple_model_proj);
+            *top.ple_model_proj = bq8;
+            bq8g.active = false;
+            std::fprintf(stderr, "  IRIS_PLE_PROJ_Q8=1 active: top.ple_model_proj quantized F32 %.1f MiB -> Q8_0 %.1f MiB\n",
+                         old_bytes / (1024.0 * 1024.0), q8_bytes / (1024.0 * 1024.0));
+        }
+    }
     layers.resize(cfg.n_layers);
     for (int i = 0; i < cfg.n_layers; ++i) {
         std::string L = P + "layers." + std::to_string(i) + ".";
@@ -4164,73 +4198,6 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     const bool fa2_online_now = fa2_online && !fa2_prefill_off;
     const bool fa2_v3_now = fa2_online_v3 && !fa2_prefill_off;
     const bool fast_sync = fast_barriers && dump_dir.empty() && !verify_small && !batch_rows;
-    {
-        float escale = std::sqrt((float)cfg.hidden);
-        if (top.embed->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
-            PC_EmbedQ4 pcq{(uint32_t)T, H, escale, (uint32_t)(top.embed->q4_meta_off / 4),
-                           (uint32_t)(top.embed->q4_meta_stride / 4), top.embed->q4_tiled ? 1u : 0u};
-            cmd.dispatch(p_embed_q4, {top.embed, top.embed, &b_ids, &b_x}, &pcq, sizeof(pcq), T, 1, 1, !fast_sync);
-            if (top.embed->q4_tiled) ++q4_ct_embed_t; else ++q4_ct_embed_r;
-        } else if (top.embed->ir_dtype == (uint32_t)DType::Q8_0) {
-            if ((H % Q8_BLOCK) != 0u)
-                throw std::runtime_error("Q8 embed table requires hidden % 32 == 0");
-            PC_Embed pc{(uint32_t)T, H, escale};
-            cmd.dispatch(p_embed, {top.embed, &b_ids, &b_x}, &pc, sizeof(pc), T, 1, 1, !fast_sync);
-        } else {
-            throw std::runtime_error("embed table must be Q8_0 or Q4_AFFINE_G128");
-        }
-        if (top.ple_embed->ir_dtype != (uint32_t)DType::Q8_0)
-            throw std::runtime_error("PLE embed gather currently requires Q8 weights");
-        if ((VPLE % Q8_BLOCK) != 0u)
-            throw std::runtime_error("PLE embed table requires n_layers * ple_dim % 32 == 0");
-        PC_Embed pcp{(uint32_t)T, VPLE, std::sqrt((float)cfg.ple_dim)};
-        // PLE token gather only reads b_ids and writes b_ple_token; under fast_sync the
-        // token-embed dispatch above runs without an intermediate barrier and this
-        // sync=true dispatch publishes both b_x and b_ple_token before mm_f32 reads b_x.
-        cmd.dispatch(p_embed, {top.ple_embed, &b_ids, &b_ple_token}, &pcp, sizeof(pcp), T, 1, 1);
-        // PLE context projection: [10752, 2560], scaled by hidden^-0.5 before RMSNorm.
-        // Precedence: IRIS_PLE_PROJ_Q4 (Q4 weight, opt-in) > IRIS_PLE_WMMA (f16-input WMMA,
-        // fp32 acc; opt-in, default OFF) > legacy matmul_f32_tiled (fail-closed).
-        if (top.ple_model_proj->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
-            if (!env_on("IRIS_PLE_PROJ_Q4"))
-                throw std::runtime_error("per_layer_model_projection is Q4_AFFINE_G128; set IRIS_PLE_PROJ_Q4=1 (opt-in) or use an F32-PLE model");
-            mm_q8(*top.ple_model_proj, b_x, (uint32_t)T, H, VPLE, b_ple_proj, 1.0f / std::sqrt((float)cfg.hidden));
-        } else if (top.ple_model_proj->ir_dtype != (uint32_t)DType::F32) {
-            throw std::runtime_error("per_layer_model_projection must be F32 or Q4_AFFINE_G128");
-        } else if (ple_wmma_ok && wmma_ok && !env_on("IRIS_NO_WMMA") && T >= 16 &&
-                   (H % 16u) == 0u && (VPLE % 16u) == 0u) {
-            PC_Matmul pcpw{(uint32_t)T, H, VPLE, 1.0f / std::sqrt((float)cfg.hidden)};
-            // Persistent-grid dispatch (12 WGs = 12 CUs on 780M), capped by tile count.
-            uint32_t ntiles = (((uint32_t)VPLE + 127u) / 128u) * (((uint32_t)T + 255u) / 256u);
-            uint32_t wgs = ntiles < 12u ? ntiles : 12u;
-            cmd.dispatch(p_matmul_f32_wmma_f16, {top.ple_model_proj, &b_x, &b_ple_proj}, &pcpw, sizeof(pcpw),
-                         wgs, 1, 1);
-        } else {
-            mm_f32(*top.ple_model_proj, b_x, (uint32_t)T, H, VPLE, b_ple_proj, 1.0f / std::sqrt((float)cfg.hidden));
-        }
-        rms(b_ple_proj, b_ple_tmp, (uint32_t)(T * NL), cfg.ple_dim, *top.ple_proj_norm, true);
-        PC_Combine pcc{(uint32_t)(T * VPLE), 0.7071067811865476f};
-        uint32_t groups = (T * VPLE + 255) / 256;
-        cmd.dispatch(p_ple_combine, {&b_ple_tmp, &b_ple_token, &b_ple}, &pcc, sizeof(pcc), groups, 1, 1);
-    }
-    dump(b_x, (size_t)T * H, "inp_scaled");
-    dump(b_ple, (size_t)T * VPLE, "ple_combined");
-
-    // ---- layers ----
-    // Runtime MAX_T > 512 multiplies each layer's GPU work; scale the opt-in
-    // IRIS_PREFILL_FLUSH_STRIDE so one command buffer keeps a bounded layer-token
-    // budget (same as T=512 * stride) and cannot trip the ~2s amdgpu job timeout.
-    // Default MAX_T=512 behavior is unchanged.
-    int eff_flush_stride = prefill_flush_stride;
-    if (T > 512 && eff_flush_stride > 1) {
-        int64_t cap = ((int64_t)eff_flush_stride * 512) / (int64_t)T;
-        if (cap < 1) cap = 1;
-        if (cap < eff_flush_stride) eff_flush_stride = (int)cap;
-    }
-    if (eff_flush_stride != prefill_flush_stride)
-        std::fprintf(stderr, "IRIS_PREFILL_FLUSH_STRIDE=%d scaled to %d for T=%d (amdgpu submission cap)\n",
-                     prefill_flush_stride, eff_flush_stride, T);
-    bool preattn_quant_ready = false;
     const bool can_elide = prefill_kv_share_elide && !verify_decode_attn && !batch_rows &&
                            dump_dir.empty() && prefill_tail_rows >= 0 && prefill_tail_rows < T &&
                            cfg.first_shared > 0 && cfg.first_shared < cfg.n_layers;
@@ -4265,6 +4232,107 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     const int target_at_first_shared = can_elide
         ? (dflash_enabled ? std::max(prefill_tail_rows, draft_keep) : prefill_tail_rows)
         : T;
+    int ple_main_layers = (int)NL;
+    if (can_elide) {
+        if (!dflash_enabled || max_dflash_tap <= cfg.first_shared || target_at_first_shared == 0) {
+            ple_main_layers = cfg.first_shared;
+        } else if (max_dflash_tap < (int)NL) {
+            ple_main_layers = max_dflash_tap;
+        }
+    }
+    const bool ple_elide_now = can_elide && (ple_main_layers < (int)NL);
+    const uint32_t VPLE_main = (uint32_t)ple_main_layers * (uint32_t)cfg.ple_dim;
+    uint32_t cur_ple_stride = ple_elide_now ? VPLE_main : VPLE;
+    {
+        float escale = std::sqrt((float)cfg.hidden);
+        if (top.embed->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
+            PC_EmbedQ4 pcq{(uint32_t)T, H, escale, (uint32_t)(top.embed->q4_meta_off / 4),
+                           (uint32_t)(top.embed->q4_meta_stride / 4), top.embed->q4_tiled ? 1u : 0u};
+            cmd.dispatch(p_embed_q4, {top.embed, top.embed, &b_ids, &b_x}, &pcq, sizeof(pcq), T, 1, 1, !fast_sync);
+            if (top.embed->q4_tiled) ++q4_ct_embed_t; else ++q4_ct_embed_r;
+        } else if (top.embed->ir_dtype == (uint32_t)DType::Q8_0) {
+            if ((H % Q8_BLOCK) != 0u)
+                throw std::runtime_error("Q8 embed table requires hidden % 32 == 0");
+            PC_Embed pc{(uint32_t)T, H, escale};
+            cmd.dispatch(p_embed, {top.embed, &b_ids, &b_x}, &pc, sizeof(pc), T, 1, 1, !fast_sync);
+        } else {
+            throw std::runtime_error("embed table must be Q8_0 or Q4_AFFINE_G128");
+        }
+        if (top.ple_embed->ir_dtype != (uint32_t)DType::Q8_0)
+            throw std::runtime_error("PLE embed gather currently requires Q8 weights");
+        if ((VPLE % Q8_BLOCK) != 0u)
+            throw std::runtime_error("PLE embed table requires n_layers * ple_dim % 32 == 0");
+        PC_Embed pcp{(uint32_t)T, VPLE, std::sqrt((float)cfg.ple_dim)};
+        // PLE token gather only reads b_ids and writes b_ple_token; under fast_sync the
+        // token-embed dispatch above runs without an intermediate barrier and this
+        // sync=true dispatch publishes both b_x and b_ple_token before PLE proj reads b_x.
+        cmd.dispatch(p_embed, {top.ple_embed, &b_ids, &b_ple_token}, &pcp, sizeof(pcp), T, 1, 1);
+        const float ple_scale = 1.0f / std::sqrt((float)cfg.hidden);
+        auto run_ple_proj = [&](VkBuf& X_in, uint32_t tin, uint32_t out_dim, VkBuf& Y_out) {
+            // Precedence: Q4 (IRIS_PLE_PROJ_Q4) > Q8 (IRIS_PLE_PROJ_Q8) > F32 WMMA (IRIS_PLE_WMMA) > F32 tiled.
+            if (top.ple_model_proj->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
+                if (!env_on("IRIS_PLE_PROJ_Q4"))
+                    throw std::runtime_error("per_layer_model_projection is Q4_AFFINE_G128; set IRIS_PLE_PROJ_Q4=1 (opt-in) or use an F32-PLE model");
+                mm_q8(*top.ple_model_proj, X_in, tin, H, out_dim, Y_out, ple_scale);
+            } else if (top.ple_model_proj->ir_dtype == (uint32_t)DType::Q8_0) {
+                mm_q8(*top.ple_model_proj, X_in, tin, H, out_dim, Y_out, ple_scale);
+            } else if (top.ple_model_proj->ir_dtype != (uint32_t)DType::F32) {
+                throw std::runtime_error("per_layer_model_projection must be F32, Q8_0, or Q4_AFFINE_G128");
+            } else if (ple_wmma_ok && wmma_ok && !env_on("IRIS_NO_WMMA") && tin >= 16u &&
+                       (H % 16u) == 0u && (out_dim % 16u) == 0u) {
+                PC_Matmul pcpw{tin, H, out_dim, ple_scale};
+                // Persistent-grid dispatch (12 WGs = 12 CUs on 780M), capped by tile count.
+                uint32_t ntiles = ((out_dim + 127u) / 128u) * ((tin + 255u) / 256u);
+                uint32_t wgs = ntiles < 12u ? ntiles : 12u;
+                cmd.dispatch(p_matmul_f32_wmma_f16, {top.ple_model_proj, &X_in, &Y_out}, &pcpw, sizeof(pcpw),
+                             wgs, 1, 1);
+            } else {
+                mm_f32(*top.ple_model_proj, X_in, tin, H, out_dim, Y_out, ple_scale);
+            }
+        };
+        // Stage 0: all T rows for layers [0, ple_main_layers).
+        run_ple_proj(b_x, (uint32_t)T, cur_ple_stride, b_ple_proj);
+        rms(b_ple_proj, b_ple_tmp, (uint32_t)T * (uint32_t)ple_main_layers, cfg.ple_dim, *top.ple_proj_norm, true);
+        {
+            uint32_t n_main = (uint32_t)T * cur_ple_stride;
+            PC_Combine pcc{n_main, 0.7071067811865476f, cur_ple_stride, VPLE, 0u};
+            cmd.dispatch(p_ple_combine, {&b_ple_tmp, &b_ple_token, &b_ple}, &pcc, sizeof(pcc),
+                         (n_main + 255u) / 256u, 1, 1);
+        }
+        // Stage 1 (only under H1 PLE elision when prefill_tail_rows > 0): precompute full
+        // [prefill_tail_rows, VPLE] PLE for the surviving tail rows into b_ple_proj (unused
+        // inside the layer loop) and swap into b_ple when compacting at layer ple_main_layers.
+        if (ple_elide_now && prefill_tail_rows > 0) {
+            const uint32_t t_tail = (uint32_t)prefill_tail_rows;
+            const uint32_t tail_row0 = (uint32_t)(T - prefill_tail_rows);
+            cmd.copy_buf(b_x, b_tmp, (uint64_t)tail_row0 * (uint64_t)H * 4ull, 0,
+                         (uint64_t)t_tail * (uint64_t)H * 4ull);
+            run_ple_proj(b_tmp, t_tail, VPLE, b_ple_proj);
+            rms(b_ple_proj, b_ple_tmp, t_tail * NL, cfg.ple_dim, *top.ple_proj_norm, true);
+            uint32_t n_tail = t_tail * VPLE;
+            PC_Combine pct{n_tail, 0.7071067811865476f, VPLE, VPLE, tail_row0 * VPLE};
+            cmd.dispatch(p_ple_combine, {&b_ple_tmp, &b_ple_token, &b_ple_proj}, &pct, sizeof(pct),
+                         (n_tail + 255u) / 256u, 1, 1);
+        }
+    }
+    dump(b_x, (size_t)T * H, "inp_scaled");
+    dump(b_ple, (size_t)T * VPLE, "ple_combined");
+
+    // ---- layers ----
+    // Runtime MAX_T > 512 multiplies each layer's GPU work; scale the opt-in
+    // IRIS_PREFILL_FLUSH_STRIDE so one command buffer keeps a bounded layer-token
+    // budget (same as T=512 * stride) and cannot trip the ~2s amdgpu job timeout.
+    // Default MAX_T=512 behavior is unchanged.
+    int eff_flush_stride = prefill_flush_stride;
+    if (T > 512 && eff_flush_stride > 1) {
+        int64_t cap = ((int64_t)eff_flush_stride * 512) / (int64_t)T;
+        if (cap < 1) cap = 1;
+        if (cap < eff_flush_stride) eff_flush_stride = (int)cap;
+    }
+    if (eff_flush_stride != prefill_flush_stride)
+        std::fprintf(stderr, "IRIS_PREFILL_FLUSH_STRIDE=%d scaled to %d for T=%d (amdgpu submission cap)\n",
+                     prefill_flush_stride, eff_flush_stride, T);
+    bool preattn_quant_ready = false;
     auto compact_active_rows = [&](int new_T, bool also_compact_dflash) {
         if (new_T >= cur_T) return;
         if (new_T <= 0) {
@@ -4278,8 +4346,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         const uint64_t x_src = (uint64_t)shift * (uint64_t)H * 4ull;
         cmd.copy_buf(b_x, b_tmp, x_src, 0, x_bytes);
         cmd.copy_buf(b_tmp, b_x, 0, 0, x_bytes);
-        const uint64_t ple_bytes = (uint64_t)new_T * (uint64_t)VPLE * 4ull;
-        const uint64_t ple_src = (uint64_t)shift * (uint64_t)VPLE * 4ull;
+        const uint64_t ple_bytes = (uint64_t)new_T * (uint64_t)cur_ple_stride * 4ull;
+        const uint64_t ple_src = (uint64_t)shift * (uint64_t)cur_ple_stride * 4ull;
         cmd.copy_buf(b_ple, b_ple_tmp, ple_src, 0, ple_bytes);
         cmd.copy_buf(b_ple_tmp, b_ple, 0, 0, ple_bytes);
         if (also_compact_dflash && dflash_enabled && b_dflash_feats.buf != VK_NULL_HANDLE &&
@@ -4310,6 +4378,10 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             if (!dflash_enabled || max_dflash_tap <= cfg.first_shared) {
                 compact_active_rows(prefill_tail_rows, false);
                 if (elided_all) break;
+                if (ple_elide_now && ple_main_layers == cfg.first_shared) {
+                    cmd.copy_buf(b_ple_proj, b_ple, 0, 0, (uint64_t)cur_T * (uint64_t)VPLE * 4ull);
+                    cur_ple_stride = VPLE;
+                }
             } else if (target_at_first_shared < cur_T) {
                 compact_active_rows(target_at_first_shared, true);
                 if (elided_all) break;
@@ -4318,6 +4390,10 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             if (prefill_tail_rows < cur_T) {
                 compact_active_rows(prefill_tail_rows, false);
                 if (elided_all) break;
+            }
+            if (ple_elide_now && ple_main_layers == max_dflash_tap && !elided_all) {
+                cmd.copy_buf(b_ple_proj, b_ple, 0, 0, (uint64_t)cur_T * (uint64_t)VPLE * 4ull);
+                cur_ple_stride = VPLE;
             }
         }
         LayerW& w = layers[i];
@@ -4717,7 +4793,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         // PLE per layer
         mm_q8(*w.ple_gate, b_x, (uint32_t)cur_T, H, cfg.ple_dim, b_ple_gate, 1.0f, ple_prequant);
         {
-            PC_GeluPle pc{(uint32_t)(cur_T * cfg.ple_dim), (uint32_t)cfg.ple_dim, VPLE, (uint32_t)(i * cfg.ple_dim)};
+            PC_GeluPle pc{(uint32_t)(cur_T * cfg.ple_dim), (uint32_t)cfg.ple_dim, cur_ple_stride, (uint32_t)(i * cfg.ple_dim)};
             uint32_t groups = (cur_T * cfg.ple_dim + 255) / 256;
             cmd.dispatch(p_gelu_mul_ple, {&b_ple_gate, &b_ple, &b_ple_gate2, &b_gelu_table}, &pc, sizeof(pc), groups, 1, 1);
         }
