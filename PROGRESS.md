@@ -2,6 +2,17 @@
 
 > **CURRENT STATUS (Rev14.13, latest)**: D3a greedy DFlash speculative loop complete and critic-signed-off: decode-exact verify attention + scalar verify routing makes T-batch verify vs T1 sequential bit-exact (pregate maxdiff0/KV0 both Q4/Q8 T2/5/8); single-process 5×128 greedy equivalence 100% identity; forced rollback target/draft KV bitwise exact; pmin reference + determinism3 PASS. D3b perf landing1: draft q8 WMMA + bit-exact batched f32 kernel; D3a gates ALL PASS; chat gen24 spec 23.3 vs baseline19.4 t/s; 5x128 median faster (5.43 vs5.78s) but low-tau story/json slower; OOB T129/MAX_T512 PASS; Q8 WMMA16 draft kernel landed (draft ~16ms/cycle; pregate/gates/OOB PASS; chat 25.1 vs19.2 t/s; story still verify-bound); 3-run table/text-mode/next verify optimizations pending. Earlier Rev14: D0/D0b/D0c WMMA variants, D1 converter/loader/taps/encoder/inject, D2 draft block oracle; Phase Q offline frontier logs/phaseq/REPORT.md (outlier-channel/G32/FWHT roadmap). See docs/PERF_PLAN.md Rev14.12 for latest; text below is historical.
 
+## Prefill Breakthrough Beyond 917 t/s (`main` @ `e8634d6`, 2026-12-29)
+- **Clean-window 4k benchmark (`heap_budget=19.30 GiB`, zero auto-clamp, 100% `EXACT_MATCH`, see [docs/PREFILL_BEYOND_917_ROADMAP.md](./docs/PREFILL_BEYOND_917_ROADMAP.md)):**
+  - **`nemotron-q4.iris` 4k (`MAX_T=4608`):** `914.80 t/s` (`4,477.7 ms`) → **`1,541.60 t/s` (`2,657.0 ms`, `+68.5%`, `1.76×` `llama.cpp` `875.9 t/s`!)** via **`H1` (`IRIS_PREFILL_KV_SHARE_ELIDE=1`)** + `H5-LPT` (heavy-first FA2 V4 workgroup order, `bitdiff=0`).
+  - **`nemotron-q4mix-s2.iris` + DFlash 4k (production model):** current `:8081` baseline (`MAX_T=512`) `666.16 t/s` (`6,148.7 ms`) → prefill stack (`MAX_T=2048`) `829.15 t/s` (`1.24×`) → **stack + `H1`: `1,260.09 t/s` (`3,250.7 ms`, `1.89×` faster, `EXACT_MATCH`, `SPEC_STATS tau=5.000`, `12/12` accepted drafts)**.
+  - Chunked exactness (`T=489`, `MAX_T=512` vs `MAX_T=256` with `H1`): **`EXACT_MATCH`** (`849.1 → 1,234.7 t/s`).
+  - Independent reviews: `H1` + `H2` + `H5-LPT` `VERDICT: PASS` (OpenCode `deepseek-v4.1-flash` high); `H3` & `H4` `VERDICT: PASS` (Command Code `deepseek/deepseek-v4.1-flash` high).
+- **Negative real-silicon experiments measured & kept OFF / reverted (documented in [docs/PREFILL_BEYOND_917_ROADMAP.md](./docs/PREFILL_BEYOND_917_ROADMAP.md)):**
+  - `H2` (`IRIS_Q4_SWIZZLE=auto|4`): **−4.1% to −7.7%** on 780M (M-grouped swizzling evicts shared `A` rows from the 2 MB L2 across 6 WGPs; stays default OFF).
+  - `H3` (`matmul_q4_wmma_gate_up_gelu_quant_q4`, `BM=64×BN=128`): saved `68.6 ms` on `quantize_q4_act` but doubled group barriers (`8` vs `4`) & halved `B` reuse → **−17.5%** (`1,541.6 → 1,271.4 t/s`); reverted.
+  - `H4` (`matmul_q8_wmma_bk64`, `BK=64` `15 KB` LDS): doubled barriers & lost 8-thread coalesced Q8 block reads vs `BK=128` → **−4.2%** (`1,260.1 → 1,207.5 t/s`); reverted.
+
 ## Bug Audits & Hardening Waves 1–4 (`main` @ `8e56870`, 2026-12-28)
 - **Live on `<PROD_LLM_SERVICE>` (`:8081`):** running **`8e56870`** (Waves 1–4 ALL live; `load_ms=37122.3`, `heap_used_ours=11.34 GiB / 18.56 GiB`, `kv_slots=4`, `IRIS_SERVE_JSON_GRAMMAR=1 build_ms=11.2`, **`0` `SERVE_ERROR`, `0` `WARN`**).
   - Live 6-workload benchmark (2026-12-28 11:34 CST, `6/6` PASS, `evict=0`, `spec_tau=3.532`, `accept_rate=63.7%`):

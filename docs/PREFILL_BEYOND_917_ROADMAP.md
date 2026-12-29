@@ -81,6 +81,36 @@ Model topology: 42 layers (`H = 2560`, `FF = 10240`, `ple_dim = 256`, `n_heads =
 
 | Priority | Item | Projected 4k CLI | Projected `:8081` Prod | Quality | Status |
 |---:|---|---:|---:|---|---|
-| **1** | **H1:** `IRIS_PREFILL_KV_SHARE_ELIDE=1` | `918 → ~1,500+ t/s` | `+14–35%` | **`bitdiff = 0`** | Implemented (`VERDICT: PASS`) |
-| **2** | **H2 + H5-LPT:** `IRIS_Q4_SWIZZLE=auto\|N` (`bk64`/`bk32`/`gate_up_gelu`) + FA2 V4 LPT order | `~1,500 → ~1,650 t/s` | `~4.5×` w/ H4 stack | **`bitdiff = 0`** | Implemented (`VERDICT: PASS`) |
-| **3** | **H3:** `matmul_q4_wmma_gate_up_gelu_quant_q4.comp` (`BM=64 × BN=128`) | `~1,650 → ~1,770+ t/s` | `+6–8%` extra | **`bitdiff = 0`** | Next |
+| **1** | **H1:** `IRIS_PREFILL_KV_SHARE_ELIDE=1` | `918 → ~1,500+ t/s` | `+14–35%` | **`bitdiff = 0`** | **LANDED (`1,541.6 t/s` Q4 / `1,260.1 t/s` prod)** |
+| **2** | **H2 + H5-LPT:** `IRIS_Q4_SWIZZLE=auto\|N` + FA2 V4 LPT order | `~1,500 → ~1,650 t/s` | `~4.5×` w/ H4 stack | **`bitdiff = 0`** | **H5-LPT landed; H2 measured −4..7% on 780M (leave OFF)** |
+| **3** | **H3:** `matmul_q4_wmma_gate_up_gelu_quant_q4` (`BM=64 × BN=128`) | `~1,650 → ~1,770+ t/s` | `+6–8%` extra | **`bitdiff = 0`** | **Tested & reverted (−17.5% on 780M, see §4)** |
+| **4** | **H4-kernel:** `matmul_q8_wmma_bk64` (`15 KB` LDS, `BK=64`) | — | `+15–25%` Q8 | **`bitdiff = 0`** | **Tested & reverted (−4.2% on 780M, see §4)** |
+
+---
+
+## 4. Clean-Window Real-Silicon Results (`2026-12-29`, `heap_budget=19.30 GiB`, zero clamp)
+
+All runs verified `EXACT_MATCH` on 16-token greedy output (`prompt_n=4096`) and `SPEC_STATS tau=5.000 (12/12)` on `nemotron-q4mix-s2.iris + DFlash`:
+
+| Model / Arm | `MAX_T` | Prefill 4k (avg) | Latency 4k | vs Baseline | vs `llama.cpp` (`875.9`) | Verdict |
+|---|---:|---:|---:|---:|---:|---|
+| `nemotron-q4.iris` baseline (`SHIP`) | `4608` | `914.80 t/s` | `4,477.7 ms` | `1.000×` | `1.044×` | Baseline |
+| `q4 + H2` (`IRIS_Q4_SWIZZLE=auto` / `4`) | `4608` | `877.26` / `844.03 t/s` | `4,669` / `4,853 ms` | `0.959×` / `0.923×` | `1.002×` | **Reject (leave OFF)** |
+| **`q4 + H1` (`IRIS_PREFILL_KV_SHARE_ELIDE=1`)** | **`4608`** | **`1,541.60 t/s`** | **`2,657.0 ms`** | **`1.685×` (+68.5%)** | **`1.760×`** | **KEEP (massive win)** |
+| `q4 + H1 + H3` (`gate_up_gelu_quant_q4`) | `4608` | `1,271.41 t/s` | `3,221.6 ms` | `1.390×` (−17.5% vs H1) | `1.452×` | **Reverted** |
+| `q4mix-s2 + DFlash` prod `:8081` baseline | `512` | `666.16 t/s` | `6,148.7 ms` | `1.000×` | `0.761×` | Current `:8081` |
+| `q4mix-s2 + DFlash` + prefill stack (`MAX_T=2048`) | `2048` | `829.15 t/s` | `4,940.0 ms` | `1.245×` | `0.947×` | **KEEP** |
+| **`q4mix-s2 + DFlash` + stack + H1** | **`2048`** | **`1,260.09 t/s`** | **`3,250.7 ms`** | **`1.892×` (+89.2%)** | **`1.439×`** | **KEEP (massive win)** |
+| `q4mix-s2 + DFlash` + stack + H1 + H4 (`q8_bk64`) | `2048` | `1,207.51 t/s` | `3,392.1 ms` | `1.813×` (−4.2% vs H1) | `1.379×` | **Reverted** |
+| `q4mix-s2 + DFlash` + stack + H1 + H3 | `2048` | `1,058.40 t/s` | `3,870.0 ms` | `1.589×` (−16.0% vs H1) | `1.208×` | **Reverted** |
+
+### Why H2, H3, and H4 Lost on `gfx1103` (Verified by `IRIS_PROFILE=1`)
+1. **H2 (`IRIS_Q4_SWIZZLE`):** On a 6-WGP GPU (`24` concurrent WGs), natural N-inner order keeps the shared `128`-row `A` slice (`320 KB`–`1.28 MB`) resident in the 2 MB L2 across all WGPs while streaming `B` once; M-grouped swizzling scatters concurrent WGs across different `gm` rows and evicts `A` from L2 (**−4.1% to −7.7%**).
+2. **H3 (`BM=64 × BN=128` sequential `gate → up + quant_q4`):** Command Code reviewed `VERDICT: PASS` and `quantize_q4_act` dropped `88.5 → 19.9 ms` (−68.6 ms), **but** the fused GEMM took `1,611.9 ms` vs `1,017.4 ms` for `gate_up_gelu` (+594.5 ms) because serializing `gate → up` doubled WG barriers per group (`8` vs `4`), halving `BM` (`64` vs `128`) doubled `B` loads, and `64` float accumulators + `32` `ci` VGPRs reduced occupancy. Meanwhile `gate_up_gelu` (`42.39 ms` for `214.7 GMAC`) and `bk64` are **already running at `65.1%–65.7%` of measured `COOP8_32` peak (`7,788 GMAC/s`)**.
+3. **H4 (`matmul_q8_wmma_bk64`, `BK=64`):** Command Code reviewed `VERDICT: PASS`, **but** `matmul_q8_wmma_bk64` took `670.8 ms` vs `526.0 ms` for `matmul_q8_wmma` (+144.8 ms) because `BK=64` doubled barrier count vs `BK=128`, added 18 prefetch VGPRs on top of `accf[2][2][8]+ci[4]`, and lost `matmul_q8_wmma`'s coalesced 8-thread (`32 B`) block loads (`_l8 = tid & 7`).
+
+### Next High-ROI Targets After `1,541.6 t/s` (`q4`) / `1,260.1 t/s` (`q4mix-s2`)
+1. **Production `:8081` prefill stack activation (`iris.conf`):** Enabling `IRIS_FA2_ONLINE_V4=1`, `IRIS_Q4_PREFILL_TILED=1`, `IRIS_USE_Q4_WMMA_BK64=1`, `IRIS_MAX_T=2048`, `IRIS_FUSE_GATE_UP_GELU=1`, `IRIS_PLE_WMMA=1`, `IRIS_PREFILL_KV_SHARE_ELIDE=1` unlocks **`1.89×` faster 4k prefill** immediately (0 quality loss, `tau=5.000`).
+2. **`top.ple_model_proj` (`105.8 ms` in `q4_h1`, `100.0 ms` in `mix_h1`):** Test `IRIS_PLE_PROJ_Q4=1` + eliding dead output slices (`layers 24..41` / `36..41`) under H1 (`~−75 to −90 ms`).
+3. **H5-full (`FA2 Online V5`, `336 ms` in `q4_h1`, `406 ms` in `mix_h1`):** `Bc=32` + `Split-D=2` to halve softmax/barrier iterations (`~−120 to −180 ms`, lossless).
+4. **Group B out-of-the-box (`H6` asymmetric prefill FFN sparsity in layers `24..35` for DFlash, `H7` full-attention block upper-bound pruning in layers `5, 11, 17, 23`, `H8` fuzzy sliding-window prefix reuse).**
