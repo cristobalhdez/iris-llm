@@ -280,7 +280,8 @@ int main(int argc, char** argv) {
             int pos = 0, lastT = 0;
             for (; pos < P; pos += (int)model.MAX_T) {
                 int T = std::min<int>((int)model.MAX_T, P - pos);
-                model.forward(ids.data() + pos, T, pos, cmd);
+                int tail_rows = (pos + T < P) ? 0 : 1;
+                model.forward(ids.data() + pos, T, pos, cmd, true, false, true, 0, nullptr, nullptr, tail_rows, P);
                 lastT = T;
             }
             // IRIS_GREEDY_GPU_ARGMAX=1 (default OFF): zero-logit-readback greedy

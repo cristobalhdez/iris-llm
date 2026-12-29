@@ -113,7 +113,9 @@ public:
     bool sparse_up_stats_on = false; // IRIS_SPARSE_UP_STATS=1: enable GPU atomicAdd skip stats (default OFF — avoids hot-path contention)
     float sparse_up_eps = 0.0f;     // IRIS_SPARSE_UP_EPS: approx |gelu(gate)| <= eps threshold (0 = exact bit-exact mode)
     bool rmsnorm_add_quant_q4_ok = false;
-    uint32_t q4_bk32_swizzle = 0u; // IRIS_Q4_BK32_SWIZZLE: L2 M-grouped group_n (0=off, 1=>6, >=2=n)
+    uint32_t q4_bk32_swizzle = 0u; // IRIS_Q4_BK32_SWIZZLE / IRIS_Q4_SWIZZLE: L2 M-grouped group_n (0=off, 1=>6, >=2=n)
+    bool q4_swizzle_auto = false;  // IRIS_Q4_SWIZZLE=auto: size group_n per IN to fit <=1.5 MiB in 2 MiB L2
+    bool prefill_kv_share_elide = false; // IRIS_PREFILL_KV_SHARE_ELIDE=1: exact causal-cone elision in shared-KV layers
     bool fast_draft_norm = false; // IRIS_DFLASH_FAST_DRAFT_NORM: in-place Q/K/V norm (also on under IRIS_FUSE_NORM_ADD)
     bool fast_barriers = false; // IRIS_FAST_BARRIERS: eliminate redundant sibling-dispatch barriers under dump_dir.empty()
     int prefill_flush_stride = 1; // IRIS_PREFILL_FLUSH_STRIDE (default 1 = flush every layer)
@@ -202,7 +204,10 @@ public:
     // false the caller must commit only the accepted prefix via prefix_commit()
     // (speculative verify calls compute a rejected suffix that must not enter
     // kv_token_history).
-    void forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inject_draft = true, bool verify_decode_attn = false, bool commit_prefix = true, int kv_slot = 0, const int* row_pos = nullptr, const int* row_slot = nullptr);
+    // When prefill_tail_rows >= 0 and IRIS_PREFILL_KV_SHARE_ELIDE=1, shared-KV
+    // layers (first_shared..n_layers-1) only evaluate the trailing rows needed for
+    // final logits (0 on non-final chunks, 1 on final chunk) and DFlash taps.
+    void forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inject_draft = true, bool verify_decode_attn = false, bool commit_prefix = true, int kv_slot = 0, const int* row_pos = nullptr, const int* row_slot = nullptr, int prefill_tail_rows = -1, int total_prompt_len = -1);
     void q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale);
     void draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0 = 0, int kv_slot = 0);
     void q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant);

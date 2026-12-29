@@ -2263,6 +2263,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     fuse_qkv_norm_rope = env_on("IRIS_FUSE_QKV_NORM_ROPE");
     fuse_postff_ple = env_on("IRIS_FUSE_POSTFF_PLE");
     q4_bk32_swizzle = 0u;
+    q4_swizzle_auto = false;
+    prefill_kv_share_elide = env_on("IRIS_PREFILL_KV_SHARE_ELIDE");
     fuse_gate_up_gelu = env_on("IRIS_FUSE_GATE_UP_GELU");
     if (const char* e = std::getenv("IRIS_Q4_BK32_SWIZZLE")) {
         if (e[0] != '\0') {
@@ -2274,8 +2276,27 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             }
         }
     }
-    if (q4_bk32_swizzle > 0u)
-        std::fprintf(stderr, "  IRIS_Q4_BK32_SWIZZLE active (group_n=%u, matmul_q4_wmma_bk32 only)\n", q4_bk32_swizzle);
+    if (const char* e = std::getenv("IRIS_Q4_SWIZZLE")) {
+        if (e[0] != '\0') {
+            std::string sv(e);
+            if (sv == "auto" || sv == "1") {
+                q4_swizzle_auto = true;
+            } else {
+                char* end = nullptr;
+                long v = std::strtol(e, &end, 10);
+                if (end != e && *end == '\0') {
+                    if (v >= 2) { q4_bk32_swizzle = (uint32_t)std::min(v, 4096L); q4_swizzle_auto = false; }
+                    else if (v == 0) { q4_bk32_swizzle = 0u; q4_swizzle_auto = false; }
+                }
+            }
+        }
+    }
+    if (q4_swizzle_auto)
+        std::fprintf(stderr, "  IRIS_Q4_SWIZZLE=auto active (adaptive L2 <=1.5 MiB group_n for bk64/bk32/gate_up_gelu)\n");
+    else if (q4_bk32_swizzle > 0u)
+        std::fprintf(stderr, "  IRIS_Q4_BK32_SWIZZLE active (group_n=%u, bk64/bk32/gate_up_gelu)\n", q4_bk32_swizzle);
+    if (prefill_kv_share_elide)
+        std::fprintf(stderr, "  IRIS_PREFILL_KV_SHARE_ELIDE=1 active (exact causal-cone tail compaction in shared-KV layers)\n");
     fast_draft_norm = env_on("IRIS_DFLASH_FAST_DRAFT_NORM") || fuse_norm_add;
     fast_barriers = env_on("IRIS_FAST_BARRIERS");
     // IRIS_SPARSE_UP_GATE=1: gate-predicated sparse-UP decode GEMV (default OFF).
@@ -3788,7 +3809,7 @@ void Model::allocate_activations() {
     }
 }
 
-void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inject_draft, bool verify_decode_attn, bool commit_prefix, int kv_slot, const int* row_pos, const int* row_slot) {
+void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inject_draft, bool verify_decode_attn, bool commit_prefix, int kv_slot, const int* row_pos, const int* row_slot, int prefill_tail_rows, int total_prompt_len) {
     if (has_q4 && !q4_ok) throw std::runtime_error("Q4 weights loaded but Q4 kernels are not ready (self-test failed)");
     if (T <= 0 || T > (int)MAX_T) throw std::runtime_error("T out of range");
     if ((row_pos == nullptr) != (row_slot == nullptr))
@@ -3844,6 +3865,22 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     const uint32_t H = cfg.hidden;
     const uint32_t NL = cfg.n_layers;
     const uint32_t VPLE = NL * cfg.ple_dim;
+    int cur_T = T;
+    int cur_pos0 = pos0;
+    int cur_row_base = 0;
+    bool elided_all = false;
+    auto q4_swizzle_group = [&](uint32_t in_dim, uint32_t bn_cols) -> uint32_t {
+        if (q4_swizzle_auto) {
+            uint64_t ng = in_dim / 128u;
+            uint64_t tile_bytes = (uint64_t)bn_cols * ng * 68ull;
+            if (tile_bytes == 0ull) return 0u;
+            uint64_t gn = (1536ull * 1024ull) / tile_bytes;
+            if (gn < 2ull) gn = 2ull;
+            if (gn > 16ull) gn = 16ull;
+            return (uint32_t)gn;
+        }
+        return q4_bk32_swizzle;
+    };
 
     auto quant = [&](VkBuf& X, uint32_t tin, uint32_t in) {
         if ((in % Q8_BLOCK) != 0u) throw std::runtime_error("Q8 quantize requires IN % 32 == 0");
@@ -3949,14 +3986,16 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                     return;
                 }
                 if (tin > 64u && q4_wmma_bk64_ok) {
-                    cmd.dispatch(p_matmul_q4_wmma_bk64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
+                    PC_Q4 pcb = pc;
+                    pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
+                    cmd.dispatch(p_matmul_q4_wmma_bk64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
                     ++q4_ct_bm128_bk64_t;
                     apply_side(W, X, tin, in, out, Y);
                     return;
                 }
                 if (tin > 64u && q4_wmma_bk32_ok) {
                     PC_Q4 pcb = pc;
-                    pcb.tiled = (q4_bk32_swizzle << 8u) | (pc.tiled & 1u);
+                    pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
                     cmd.dispatch(p_matmul_q4_wmma_bk32, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
                     ++q4_ct_bm128_bk32_t;
                     apply_side(W, X, tin, in, out, Y);
@@ -3980,10 +4019,12 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 if (tin >= 17u && tin <= 64u && q4_wmma64_ok) {
                     cmd.dispatch(p_matmul_q4_wmma64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 63u) / 64u, 1, sync); ++q4_ct_bm64_r;
                 } else if (tin > 64u && q4_wmma_bk64_ok) {
-                    cmd.dispatch(p_matmul_q4_wmma_bk64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk64_r;
+                    PC_Q4 pcb = pc;
+                    pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
+                    cmd.dispatch(p_matmul_q4_wmma_bk64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk64_r;
                 } else if (tin > 64u && q4_wmma_bk32_ok) {
                     PC_Q4 pcb = pc;
-                    pcb.tiled = (q4_bk32_swizzle << 8u) | (pc.tiled & 1u);
+                    pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
                     cmd.dispatch(p_matmul_q4_wmma_bk32, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk32_r;
                 } else {
                     cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_r;
@@ -4091,8 +4132,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             cmd.dispatch(p_rope_rows, {&X}, &pc, sizeof(pc), groups, 1, 1, sync);
             return;
         }
-        PC_Rope pc{(uint32_t)T, nh, d, rope_angles, base, (uint32_t)pos0};
-        uint32_t threads = (uint32_t)T * nh * rope_angles;
+        PC_Rope pc{(uint32_t)cur_T, nh, d, rope_angles, base, (uint32_t)cur_pos0};
+        uint32_t threads = (uint32_t)cur_T * nh * rope_angles;
         uint32_t groups = (threads + 63) / 64;
         cmd.dispatch(p_rope, {&X}, &pc, sizeof(pc), groups, 1, 1, sync);
     };
@@ -4190,16 +4231,93 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         std::fprintf(stderr, "IRIS_PREFILL_FLUSH_STRIDE=%d scaled to %d for T=%d (amdgpu submission cap)\n",
                      prefill_flush_stride, eff_flush_stride, T);
     bool preattn_quant_ready = false;
+    const bool can_elide = prefill_kv_share_elide && !verify_decode_attn && !batch_rows &&
+                           dump_dir.empty() && prefill_tail_rows >= 0 && prefill_tail_rows < T &&
+                           cfg.first_shared > 0 && cfg.first_shared < cfg.n_layers;
+    static const std::vector<int> def_taps = {6, 12, 18, 24, 36};
+    const std::vector<int>& tl_ref = draft ? draft->target_layers : def_taps;
+    int max_dflash_tap = -1;
+    if (dflash_enabled) {
+        for (int t_l : tl_ref) if (t_l > max_dflash_tap) max_dflash_tap = t_l;
+    }
+    int draft_keep = T;
+    int draft_shift = 0;
+    if (can_elide && dflash_enabled) {
+        // SWA pruning in layers [first_shared, max_dflash_tap) is only sound when
+        // prefix_reuse_enabled is false: with prefix reuse, a later shorter request
+        // can reuse target KV at an earlier prefix whose draft_kv window would extend
+        // before [P_old - swa, P_old) and read unpopulated draft KV.
+        const bool all_draft_swa = draft && draft->sliding_window > 0 &&
+                                   std::all_of(draft->swa_pattern.begin(), draft->swa_pattern.end(),
+                                               [](bool b) { return b; });
+        const bool allow_swa_prune = !prefix_reuse_enabled &&
+                                     all_draft_swa && b_draft_fcin.buf != VK_NULL_HANDLE &&
+                                     total_prompt_len >= pos0 + T;
+        if (allow_swa_prune) {
+            int win_start = std::max(0, total_prompt_len - draft->sliding_window);
+            int keep_from = std::max(pos0, win_start);
+            int k = (pos0 + T) - keep_from;
+            if (k < 0) k = 0;
+            if (k > T) k = T;
+            draft_keep = k;
+        }
+    }
+    const int target_at_first_shared = can_elide
+        ? (dflash_enabled ? std::max(prefill_tail_rows, draft_keep) : prefill_tail_rows)
+        : T;
+    auto compact_active_rows = [&](int new_T, bool also_compact_dflash) {
+        if (new_T >= cur_T) return;
+        if (new_T <= 0) {
+            cur_T = 0;
+            elided_all = true;
+            preattn_quant_ready = false;
+            return;
+        }
+        const int shift = cur_T - new_T;
+        const uint64_t x_bytes = (uint64_t)new_T * (uint64_t)H * 4ull;
+        const uint64_t x_src = (uint64_t)shift * (uint64_t)H * 4ull;
+        cmd.copy_buf(b_x, b_tmp, x_src, 0, x_bytes);
+        cmd.copy_buf(b_tmp, b_x, 0, 0, x_bytes);
+        const uint64_t ple_bytes = (uint64_t)new_T * (uint64_t)VPLE * 4ull;
+        const uint64_t ple_src = (uint64_t)shift * (uint64_t)VPLE * 4ull;
+        cmd.copy_buf(b_ple, b_ple_tmp, ple_src, 0, ple_bytes);
+        cmd.copy_buf(b_ple_tmp, b_ple, 0, 0, ple_bytes);
+        if (also_compact_dflash && dflash_enabled && b_dflash_feats.buf != VK_NULL_HANDLE &&
+            b_draft_fcin.buf != VK_NULL_HANDLE) {
+            const uint64_t row_bytes = (uint64_t)tl_ref.size() * (uint64_t)H * 4ull;
+            const uint64_t f_bytes = (uint64_t)new_T * row_bytes;
+            const uint64_t f_src = (uint64_t)shift * row_bytes;
+            cmd.copy_buf(b_dflash_feats, b_draft_fcin, f_src, 0, f_bytes);
+            cmd.copy_buf(b_draft_fcin, b_dflash_feats, 0, 0, f_bytes);
+            draft_shift += shift;
+        }
+        cur_pos0 += shift;
+        cur_row_base += shift;
+        cur_T = new_T;
+        preattn_quant_ready = false;
+    };
     for (int i = 0; i < cfg.n_layers; ++i) {
-        if (dflash_enabled) {
-            static const std::vector<int> def_taps = {6, 12, 18, 24, 36};
-            const std::vector<int>& tl = draft ? draft->target_layers : def_taps;
-            for (size_t k = 0; k < tl.size(); ++k) {
-                if (tl[k] == i) {
-                    PC_DflashCapture pc{(uint32_t)(T * H), H, (uint32_t)k, (uint32_t)tl.size()};
+        if (dflash_enabled && !(can_elide && draft_keep == 0)) {
+            for (size_t k = 0; k < tl_ref.size(); ++k) {
+                if (tl_ref[k] == i) {
+                    PC_DflashCapture pc{(uint32_t)(cur_T * H), H, (uint32_t)k, (uint32_t)tl_ref.size()};
                     cmd.dispatch(p_dflash_capture, {&b_x, &b_dflash_feats}, &pc, sizeof(pc),
-                                 (uint32_t)((T * H + 255) / 256), 1, 1);
+                                 (uint32_t)((cur_T * H + 255) / 256), 1, 1);
                 }
+            }
+        }
+        if (can_elide && i == cfg.first_shared) {
+            if (!dflash_enabled || max_dflash_tap <= cfg.first_shared) {
+                compact_active_rows(prefill_tail_rows, false);
+                if (elided_all) break;
+            } else if (target_at_first_shared < cur_T) {
+                compact_active_rows(target_at_first_shared, true);
+                if (elided_all) break;
+            }
+        } else if (can_elide && dflash_enabled && max_dflash_tap > cfg.first_shared && i == max_dflash_tap) {
+            if (prefill_tail_rows < cur_T) {
+                compact_active_rows(prefill_tail_rows, false);
+                if (elided_all) break;
             }
         }
         LayerW& w = layers[i];
@@ -4228,26 +4346,26 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 uint32_t write_y = (!no_q4_side &&
                     ((w.q_proj && w.q_proj->out8) ||
                      (kv_active && ((w.k_proj && w.k_proj->out8) || (w.v_proj && w.v_proj->out8))))) ? 1u : 0u;
-                PC_RmsQuantQ4 pq{(uint32_t)T, H, cfg.rms_eps, write_y};
+                PC_RmsQuantQ4 pq{(uint32_t)cur_T, H, cfg.rms_eps, write_y};
                 cmd.dispatch(p_rmsnorm_quant_q4, {&b_x, w.attn_norm, &b_xq4_data, &b_xq4_meta, &b_tmp},
-                             &pq, sizeof(pq), (uint32_t)T, 1, 1);
+                             &pq, sizeof(pq), (uint32_t)cur_T, 1, 1);
             } else {
-                rms(b_x, b_tmp, (uint32_t)T, H, *w.attn_norm, true);
-                if (i == dump_layer) dump(b_tmp, (size_t)T * H, "attn_norm_" + std::to_string(i));
-                if (need8) quant(b_tmp, (uint32_t)T, H);
-                if (need4) quant4(b_tmp, (uint32_t)T, H);
+                rms(b_x, b_tmp, (uint32_t)cur_T, H, *w.attn_norm, true);
+                if (i == dump_layer) dump(b_tmp, (size_t)cur_T * H, "attn_norm_" + std::to_string(i));
+                if (need8) quant(b_tmp, (uint32_t)cur_T, H);
+                if (need4) quant4(b_tmp, (uint32_t)cur_T, H);
             }
         }
         // Q/K/V projections overlap: all read the same quantized input, write distinct buffers.
         const bool kv_active = (cfg.kv_src[i] < 0);
-        mm_q8(*w.q_proj, b_tmp, (uint32_t)T, H, cfg.n_heads * D, b_q, 1.0f, true, false);
+        mm_q8(*w.q_proj, b_tmp, (uint32_t)cur_T, H, cfg.n_heads * D, b_q, 1.0f, true, false);
         if (kv_active) {
-            mm_q8(*w.k_proj, b_tmp, (uint32_t)T, H, cfg.n_kv * D, b_k, 1.0f, true, false);
-            mm_q8(*w.v_proj, b_tmp, (uint32_t)T, H, cfg.n_kv * D, b_v, 1.0f, true, true);
+            mm_q8(*w.k_proj, b_tmp, (uint32_t)cur_T, H, cfg.n_kv * D, b_k, 1.0f, true, false);
+            mm_q8(*w.v_proj, b_tmp, (uint32_t)cur_T, H, cfg.n_kv * D, b_v, 1.0f, true, true);
         } else {
             cmd.barrier();
         }
-        if (i == dump_layer) dump(b_q, (size_t)T * cfg.n_heads * D, "qcur_" + std::to_string(i));
+        if (i == dump_layer) dump(b_q, (size_t)cur_T * cfg.n_heads * D, "qcur_" + std::to_string(i));
         const uint32_t ro_angles = full
             ? std::min<uint32_t>(D / 2u, (uint32_t)(cfg.partial_rotary * D / 2.0f))
             : D / 2u;
@@ -4261,13 +4379,13 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             auto qkv_nr = [&](VkBuf& X, VkBuf& Wb, uint32_t nh, uint32_t has_w, uint32_t rope_angles,
                               uint32_t write_x, uint32_t write_kv16, VkBuf& KV, uint32_t dst_word_off,
                               bool sync) {
-                PC_QkvNormRope pc{(uint32_t)T, nh, D, cfg.rms_eps, has_w, rope_angles, ro_base,
-                                  (uint32_t)pos0, write_x, write_kv16, dst_word_off};
+                PC_QkvNormRope pc{(uint32_t)cur_T, nh, D, cfg.rms_eps, has_w, rope_angles, ro_base,
+                                  (uint32_t)cur_pos0, write_x, write_kv16, dst_word_off};
                 cmd.dispatch(p_qkv_norm_rope_kv16, {&X, &Wb, &KV}, &pc, sizeof(pc),
-                             (uint32_t)T * nh, 1, 1, sync);
+                             (uint32_t)cur_T * nh, 1, 1, sync);
             };
             if (kv_active) {
-                const uint32_t dst_off = (uint32_t)(((uint64_t)kv_row_off_slot + (uint64_t)pos0) * (uint64_t)cfg.n_kv * (uint64_t)(D >> 1u));
+                const uint32_t dst_off = (uint32_t)(((uint64_t)kv_row_off_slot + (uint64_t)cur_pos0) * (uint64_t)cfg.n_kv * (uint64_t)(D >> 1u));
                 qkv_nr(b_q, *w.q_norm, (uint32_t)cfg.n_heads, 1u, ro_angles, 1u, 0u, b_q, 0u, !fast_sync);
                 qkv_nr(b_k, *w.k_norm, (uint32_t)cfg.n_kv, 1u, ro_angles, 0u, 1u, kv_k[i], dst_off, !fast_sync);
                 qkv_nr(b_v, *w.k_norm, (uint32_t)cfg.n_kv, 0u, 0u, 0u, 1u, kv_v[i], dst_off, true);
@@ -4275,55 +4393,49 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 qkv_nr(b_q, *w.q_norm, (uint32_t)cfg.n_heads, 1u, ro_angles, 1u, 0u, b_q, 0u, true);
             }
         } else if (fast_sync && kv_active && (fuse_norm_add || fast_draft_norm)) {
-            // Sibling barrier elimination (IRIS_FAST_BARRIERS=1, dump_dir empty):
-            //   rms(q)/rms(k)/rms(v) are in-place on three disjoint buffers -> one
-            //   barrier after rms(v); rope(q)/rope(k) touch disjoint buffers -> one
-            //   barrier after rope(k); store_kv_f16(k)/store_kv_f16(v) write disjoint
-            //   kv_k[i]/kv_v[i] -> one barrier after the v store. The final barrier also
-            //   publishes roped b_q and b_v-normed KV for the attention dispatch below.
-            rms(b_q, b_q, (uint32_t)(T * cfg.n_heads), D, *w.q_norm, true, false);
-            rms(b_k, b_k, (uint32_t)(T * cfg.n_kv), D, *w.k_norm, true, false);
-            rms(b_v, b_v, (uint32_t)(T * cfg.n_kv), D, *w.k_norm, false, true);
+            rms(b_q, b_q, (uint32_t)(cur_T * cfg.n_heads), D, *w.q_norm, true, false);
+            rms(b_k, b_k, (uint32_t)(cur_T * cfg.n_kv), D, *w.k_norm, true, false);
+            rms(b_v, b_v, (uint32_t)(cur_T * cfg.n_kv), D, *w.k_norm, false, true);
             rope(b_q, cfg.n_heads, D, full ? (uint32_t)(cfg.partial_rotary * D / 2.0f) : D / 2, full ? cfg.rope_theta_full : cfg.rope_theta_sliding, false);
             rope(b_k, cfg.n_kv, D, full ? (uint32_t)(cfg.partial_rotary * D / 2.0f) : D / 2, full ? cfg.rope_theta_full : cfg.rope_theta_sliding, true);
-            uint32_t kv_elems = (uint32_t)T * cfg.n_kv * D;
-            const uint32_t kv_dst_off = (uint32_t)(((uint64_t)kv_row_off_slot + (uint64_t)pos0) * (uint64_t)cfg.n_kv * (uint64_t)D);
+            uint32_t kv_elems = (uint32_t)cur_T * cfg.n_kv * D;
+            const uint32_t kv_dst_off = (uint32_t)(((uint64_t)kv_row_off_slot + (uint64_t)cur_pos0) * (uint64_t)cfg.n_kv * (uint64_t)D);
             store_kv_f16(b_k, kv_k[i], kv_elems, kv_dst_off, false);
             store_kv_f16(b_v, kv_v[i], kv_elems, kv_dst_off, true);
         } else {
             if (fuse_norm_add || fast_draft_norm) {
-                rms(b_q, b_q, (uint32_t)(T * cfg.n_heads), D, *w.q_norm, true);
+                rms(b_q, b_q, (uint32_t)(cur_T * cfg.n_heads), D, *w.q_norm, true);
             } else {
-                rms(b_q, b_tmp2, (uint32_t)(T * cfg.n_heads), D, *w.q_norm, true);
-                cmd.copy_buf(b_tmp2, b_q, 0, 0, (uint64_t)T * cfg.n_heads * D * 4);
+                rms(b_q, b_tmp2, (uint32_t)(cur_T * cfg.n_heads), D, *w.q_norm, true);
+                cmd.copy_buf(b_tmp2, b_q, 0, 0, (uint64_t)cur_T * cfg.n_heads * D * 4);
             }
-            if (i == dump_layer) dump(b_q, (size_t)T * cfg.n_heads * D, "qcur_normed_" + std::to_string(i));
+            if (i == dump_layer) dump(b_q, (size_t)cur_T * cfg.n_heads * D, "qcur_normed_" + std::to_string(i));
             rope(b_q, cfg.n_heads, D, full ? (uint32_t)(cfg.partial_rotary * D / 2.0f) : D / 2, full ? cfg.rope_theta_full : cfg.rope_theta_sliding);
-            if (i == dump_layer) dump(b_q, (size_t)T * cfg.n_heads * D, "qcur_pos_" + std::to_string(i));
+            if (i == dump_layer) dump(b_q, (size_t)cur_T * cfg.n_heads * D, "qcur_pos_" + std::to_string(i));
 
             if (kv_active) {
-                if (i == dump_layer) dump(b_k, (size_t)T * cfg.n_kv * D, "kcur_" + std::to_string(i));
+                if (i == dump_layer) dump(b_k, (size_t)cur_T * cfg.n_kv * D, "kcur_" + std::to_string(i));
                 if (fuse_norm_add || fast_draft_norm) {
-                    rms(b_k, b_k, (uint32_t)(T * cfg.n_kv), D, *w.k_norm, true);
+                    rms(b_k, b_k, (uint32_t)(cur_T * cfg.n_kv), D, *w.k_norm, true);
                 } else {
-                    rms(b_k, b_tmp2, (uint32_t)(T * cfg.n_kv), D, *w.k_norm, true);
-                    cmd.copy_buf(b_tmp2, b_k, 0, 0, (uint64_t)T * cfg.n_kv * D * 4);
+                    rms(b_k, b_tmp2, (uint32_t)(cur_T * cfg.n_kv), D, *w.k_norm, true);
+                    cmd.copy_buf(b_tmp2, b_k, 0, 0, (uint64_t)cur_T * cfg.n_kv * D * 4);
                 }
-                if (i == dump_layer) dump(b_k, (size_t)T * cfg.n_kv * D, "kcur_normed_" + std::to_string(i));
+                if (i == dump_layer) dump(b_k, (size_t)cur_T * cfg.n_kv * D, "kcur_normed_" + std::to_string(i));
                 rope(b_k, cfg.n_kv, D, full ? (uint32_t)(cfg.partial_rotary * D / 2.0f) : D / 2, full ? cfg.rope_theta_full : cfg.rope_theta_sliding);
-                if (i == dump_layer) dump(b_k, (size_t)T * cfg.n_kv * D, "kcur_pos_" + std::to_string(i));
+                if (i == dump_layer) dump(b_k, (size_t)cur_T * cfg.n_kv * D, "kcur_pos_" + std::to_string(i));
                 // V (v_norm has no weight)
-                if (i == dump_layer) dump(b_v, (size_t)T * cfg.n_kv * D, "vcur_" + std::to_string(i));
+                if (i == dump_layer) dump(b_v, (size_t)cur_T * cfg.n_kv * D, "vcur_" + std::to_string(i));
                 if (fuse_norm_add || fast_draft_norm) {
-                    rms(b_v, b_v, (uint32_t)(T * cfg.n_kv), D, *w.k_norm, false);
-                    if (i == dump_layer) dump(b_v, (size_t)T * cfg.n_kv * D, "vcur_normed_" + std::to_string(i));
+                    rms(b_v, b_v, (uint32_t)(cur_T * cfg.n_kv), D, *w.k_norm, false);
+                    if (i == dump_layer) dump(b_v, (size_t)cur_T * cfg.n_kv * D, "vcur_normed_" + std::to_string(i));
                 } else {
-                    rms(b_v, b_tmp2, (uint32_t)(T * cfg.n_kv), D, *w.k_norm, false);
-                    if (i == dump_layer) dump(b_tmp2, (size_t)T * cfg.n_kv * D, "vcur_normed_" + std::to_string(i));
-                    cmd.copy_buf(b_tmp2, b_v, 0, 0, (uint64_t)T * cfg.n_kv * D * 4);
+                    rms(b_v, b_tmp2, (uint32_t)(cur_T * cfg.n_kv), D, *w.k_norm, false);
+                    if (i == dump_layer) dump(b_tmp2, (size_t)cur_T * cfg.n_kv * D, "vcur_normed_" + std::to_string(i));
+                    cmd.copy_buf(b_tmp2, b_v, 0, 0, (uint64_t)cur_T * cfg.n_kv * D * 4);
                 }
-                uint32_t kv_elems = (uint32_t)T * cfg.n_kv * D;
-                const uint32_t kv_dst_off2 = (uint32_t)(((uint64_t)kv_row_off_slot + (uint64_t)pos0) * (uint64_t)cfg.n_kv * (uint64_t)D);
+                uint32_t kv_elems = (uint32_t)cur_T * cfg.n_kv * D;
+                const uint32_t kv_dst_off2 = (uint32_t)(((uint64_t)kv_row_off_slot + (uint64_t)cur_pos0) * (uint64_t)cfg.n_kv * (uint64_t)D);
                 store_kv_f16(b_k, kv_k[i], kv_elems, kv_dst_off2);
                 store_kv_f16(b_v, kv_v[i], kv_elems, kv_dst_off2);
             }
@@ -4335,11 +4447,11 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                               (D == 256u || D == 512u) && (full == (D == 512u)) &&
                               p_dec_attn_combine.pipe != VK_NULL_HANDLE &&
                               ((D == 512u) ? (p_dec_attn_d512.pipe != VK_NULL_HANDLE) : (p_dec_attn_d256.pipe != VK_NULL_HANDLE)));
-        const bool dec_fast = (T == 1 && dec_cap);
+        const bool dec_fast = (cur_T == 1 && dec_cap);
         bool no_vda_env = false;
         if (const char* ev = std::getenv("IRIS_NO_VERIFY_DECODE_ATTN")) if (ev[0] != '\0' && ev[0] != '0') no_vda_env = true;
         const bool want_vda = verify_decode_attn && !no_vda_env && !ref_attn && !ref_dec_attn;
-        if (want_vda && T >= 2 && !dec_cap)
+        if (want_vda && cur_T >= 2 && !dec_cap)
             throw std::runtime_error("verify decode-exact attention requested but decode-attn capability unavailable");
         if (batch_rows) {
             // Micro-batch decode: per-slot KV arena offset via push constants and one
@@ -4347,7 +4459,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             if (!dec_cap) throw std::runtime_error("micro-batch decode requires decode-attention capability");
             const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
             Pipeline& pda = full ? p_dec_attn_d512 : p_dec_attn_d256;
-            for (int ri = 0; ri < T; ++ri) {
+            for (int ri = 0; ri < cur_T; ++ri) {
                 uint32_t pos_i = (uint32_t)row_pos[ri];
                 uint32_t kv_row_off_i = (uint32_t)row_slot[ri] * MAX_SEQ;
                 uint32_t kvlo = 0u;
@@ -4366,23 +4478,23 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         } else if (dec_fast) {
             const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
             uint32_t kvlo = 0u;
-            if (slid != 0u && (uint32_t)(pos0 + 1) > slid) kvlo = (uint32_t)(pos0 + 1) - slid;
-            uint32_t kend = std::min<uint32_t>((uint32_t)(pos0 + T), seq);
+            if (slid != 0u && (uint32_t)(cur_pos0 + 1) > slid) kvlo = (uint32_t)(cur_pos0 + 1) - slid;
+            uint32_t kend = std::min<uint32_t>((uint32_t)(cur_pos0 + cur_T), seq);
             uint32_t klen = (kend > kvlo) ? (kend - kvlo) : 0u;
             uint32_t splits = std::min<uint32_t>(64u, std::max<uint32_t>(1u, (klen + 31u) / 32u));
             if (klen > 0u && splits > klen) splits = klen;
-            PC_DecAttn pd{(uint32_t)pos0, seq, slid, splits, (uint32_t)cfg.n_kv, (uint32_t)cfg.n_heads, 1.0f, 0u, kv_row_off_slot};
+            PC_DecAttn pd{(uint32_t)cur_pos0, seq, slid, splits, (uint32_t)cfg.n_kv, (uint32_t)cfg.n_heads, 1.0f, 0u, kv_row_off_slot};
             Pipeline& pda = full ? p_dec_attn_d512 : p_dec_attn_d256;
             cmd.dispatch(pda, {&b_q, &kv_k[src], &kv_v[src], &b_dec_o, &b_dec_ml}, &pd, sizeof(pd),
                          splits * (uint32_t)cfg.n_kv, 1, 1);
             PC_DecCombine pc{splits, (uint32_t)cfg.n_heads, D, 0u};
             cmd.dispatch(p_dec_attn_combine, {&b_dec_o, &b_dec_ml, &b_attn}, &pc, sizeof(pc),
                          (uint32_t)cfg.n_heads, 1, 1);
-        } else if (want_vda && T >= 2 && dec_cap) {
+        } else if (want_vda && cur_T >= 2 && dec_cap) {
             const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
             Pipeline& pda = full ? p_dec_attn_d512 : p_dec_attn_d256;
-            for (uint32_t t = 0u; t < (uint32_t)T; ++t) {
-                uint32_t pos_t = (uint32_t)pos0 + t;
+            for (uint32_t t = 0u; t < (uint32_t)cur_T; ++t) {
+                uint32_t pos_t = (uint32_t)cur_pos0 + t;
                 uint32_t kvlo = 0u;
                 if (slid != 0u && pos_t + 1u > slid) kvlo = pos_t + 1u - slid;
                 uint32_t kend = std::min<uint32_t>(pos_t + 1u, seq);
@@ -4396,12 +4508,12 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 cmd.dispatch(p_dec_attn_combine, {&b_dec_o, &b_dec_ml, &b_attn}, &pc, sizeof(pc),
                              (uint32_t)cfg.n_heads, 1, 1);
             }
-        } else if (T > 1 && !ref_attn && !ref_dec_attn) {
+        } else if (cur_T > 1 && !ref_attn && !ref_dec_attn) {
             if (cfg.n_heads != 8 || cfg.n_kv != 2 || D != (full ? 512u : 256u))
                 throw std::runtime_error("FA2 kernels require n_heads==8, n_kv==2, D==(full?512:256)");
-            uint32_t ntiles = ((uint32_t)T + 3u) / 4u;
+            uint32_t ntiles = ((uint32_t)cur_T + 3u) / 4u;
             if (fa2_online_now) {
-                PC_FA2Online pf{(uint32_t)T, seq, (uint32_t)pos0, full ? 0u : (uint32_t)cfg.sliding_window,
+                PC_FA2Online pf{(uint32_t)cur_T, seq, (uint32_t)cur_pos0, full ? 0u : (uint32_t)cfg.sliding_window,
                                 ntiles, 1.0f, kv_row_off_slot};
                 const bool fa2_v4_now = fa2_online_v4 && !fa2_prefill_off;
                 Pipeline& pfa = fa2_v4_now ? (full ? p_fa2_d512_online_v4 : p_fa2_d256_online_v4)
@@ -4412,7 +4524,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 cmd.dispatch(pfa, {&b_q, &kv_k[src], &kv_v[src], &b_attn}, &pf, sizeof(pf),
                              ngroups * (uint32_t)cfg.n_kv, 1, 1);
             } else {
-                PC_FA2 pf{(uint32_t)T, seq, (uint32_t)pos0, full ? 0u : (uint32_t)cfg.sliding_window,
+                PC_FA2 pf{(uint32_t)cur_T, seq, (uint32_t)cur_pos0, full ? 0u : (uint32_t)cfg.sliding_window,
                           ntiles, MAX_SEQ, 1.0f, kv_row_off_slot};
                 Pipeline& pfa = full ? p_fa2_d512 : p_fa2_d256;
                 cmd.dispatch(pfa, {&b_q, &kv_k[src], &kv_v[src], &b_attn, &b_fa2_scores}, &pf, sizeof(pf),
@@ -4420,15 +4532,15 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             }
         } else {
             const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
-            PC_AttnScores pc{(uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv, D, seq, (uint32_t)pos0, slid, 1.0f, kv_row_off_slot};
-            cmd.dispatch(p_attn_scores, {&b_q, &kv_k[src], &b_scores}, &pc, sizeof(pc), (uint32_t)(T * cfg.n_heads), 1, 1);
-            PC_Softmax psm{(uint32_t)(T * cfg.n_heads), seq, (uint32_t)cfg.n_heads, (uint32_t)pos0, slid};
-            cmd.dispatch(p_softmax, {&b_scores}, &psm, sizeof(psm), (uint32_t)(T * cfg.n_heads), 1, 1);
-            PC_AttnValue pav{(uint32_t)T, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv, D, seq, (uint32_t)pos0, slid, kv_row_off_slot};
-            cmd.dispatch(p_attn_value, {&b_scores, &kv_v[src], &b_attn}, &pav, sizeof(pav), (uint32_t)(T * cfg.n_heads), 1, 1);
+            PC_AttnScores pc{(uint32_t)cur_T, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv, D, seq, (uint32_t)cur_pos0, slid, 1.0f, kv_row_off_slot};
+            cmd.dispatch(p_attn_scores, {&b_q, &kv_k[src], &b_scores}, &pc, sizeof(pc), (uint32_t)(cur_T * cfg.n_heads), 1, 1);
+            PC_Softmax psm{(uint32_t)(cur_T * cfg.n_heads), seq, (uint32_t)cfg.n_heads, (uint32_t)cur_pos0, slid};
+            cmd.dispatch(p_softmax, {&b_scores}, &psm, sizeof(psm), (uint32_t)(cur_T * cfg.n_heads), 1, 1);
+            PC_AttnValue pav{(uint32_t)cur_T, (uint32_t)cfg.n_heads, (uint32_t)cfg.n_kv, D, seq, (uint32_t)cur_pos0, slid, kv_row_off_slot};
+            cmd.dispatch(p_attn_value, {&b_scores, &kv_v[src], &b_attn}, &pav, sizeof(pav), (uint32_t)(cur_T * cfg.n_heads), 1, 1);
         }
-        // o_proj: [T, n_heads*D] -> [T, hidden]
-        mm_q8(*w.o_proj, b_attn, (uint32_t)T, cfg.n_heads * D, H, b_tmp);
+        // o_proj: [cur_T, n_heads*D] -> [cur_T, hidden]
+        mm_q8(*w.o_proj, b_attn, (uint32_t)cur_T, cfg.n_heads * D, H, b_tmp);
         const bool gate_need8 = (w.gate->ir_dtype == (uint32_t)DType::Q8_0) ||
                                 (w.up->ir_dtype == (uint32_t)DType::Q8_0);
         // IRIS_FWHT_Q3: both gate/up Q3_AFFINE_G128 (load-time invariant guarantees the
@@ -4452,36 +4564,32 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                     write_yn = (!no_q4_side &&
                                 ((w.gate && w.gate->out8) || (w.up && w.up->out8))) ? 1u : 0u;
                 }
-                PC_AddRmsQ4 pc4{(uint32_t)T, H, cfg.rms_eps, write_yn};
+                PC_AddRmsQ4 pc4{(uint32_t)cur_T, H, cfg.rms_eps, write_yn};
                 cmd.dispatch(p_add_rmsnorm_quant_q4,
                              {&b_tmp, &b_x, w.post_attn_norm, w.pre_ff_norm, &b_xq4_data, &b_xq4_meta, &b_tmp2},
-                             &pc4, sizeof(pc4), (uint32_t)T, 1, 1);
+                             &pc4, sizeof(pc4), (uint32_t)cur_T, 1, 1);
             } else {
-                PC_AddRms pc{(uint32_t)T, H, cfg.rms_eps};
+                PC_AddRms pc{(uint32_t)cur_T, H, cfg.rms_eps};
                 cmd.dispatch(p_add_rmsnorm_quant_q8,
                              {&b_tmp, &b_x, w.post_attn_norm, w.pre_ff_norm, &b_xq},
-                             &pc, sizeof(pc), (uint32_t)T, 1, 1);
+                             &pc, sizeof(pc), (uint32_t)cur_T, 1, 1);
             }
         } else {
-            rms(b_tmp, b_tmp2, (uint32_t)T, H, *w.post_attn_norm, true);
-            add_inplace(b_x, b_tmp2, (uint32_t)T * H);
-            dump(b_x, (size_t)T * H, "attn_out_" + std::to_string(i));
+            rms(b_tmp, b_tmp2, (uint32_t)cur_T, H, *w.post_attn_norm, true);
+            add_inplace(b_x, b_tmp2, (uint32_t)cur_T * H);
+            dump(b_x, (size_t)cur_T * H, "attn_out_" + std::to_string(i));
 
             // MLP
-            rms(b_x, b_tmp, (uint32_t)T, H, *w.pre_ff_norm, true);
-            if (i == dump_layer) dump(b_tmp, (size_t)T * H, "ffn_norm_" + std::to_string(i));
-            if (gate_need8) quant(b_tmp, (uint32_t)T, H);
+            rms(b_x, b_tmp, (uint32_t)cur_T, H, *w.pre_ff_norm, true);
+            if (i == dump_layer) dump(b_tmp, (size_t)cur_T * H, "ffn_norm_" + std::to_string(i));
+            if (gate_need8) quant(b_tmp, (uint32_t)cur_T, H);
             if (gate_need4) {
-                if (mlp_q3) quant4f(b_tmp, (uint32_t)T, H);
-                else quant4(b_tmp, (uint32_t)T, H);
+                if (mlp_q3) quant4f(b_tmp, (uint32_t)cur_T, H);
+                else quant4(b_tmp, (uint32_t)cur_T, H);
             }
         }
         VkBuf& gate_act_x = (fuse_attn_mlp && gate_need4) ? b_tmp2 : b_tmp;
         const uint32_t inter = (uint32_t)cfg.intermediate;
-        // IRIS_FUSE_GATE_UP_GELU=1: fused prefill dual-B Q4 WMMA gate+up + GELU multiply -> f32 b_mlp.
-        // Guard: opt-in + selftest ok, prefill-sized T (>=16, never verify_small), both gate/up
-        // Q4_AFFINE_G128 (same tiled/meta layout, no out8 side planes), IN%128==0 && OUT%64==0,
-        // no dumps. Otherwise decode / verify_small / b_gate+b_up fallback is 100% unchanged.
         const bool fuse_gu_dtype = w.gate && w.up &&
             w.gate->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
             w.up->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
@@ -4489,30 +4597,20 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             w.gate->q4_tiled == w.up->q4_tiled &&
             !w.gate->out8 && !w.up->out8;
         const bool fuse_gu_now = fuse_gate_up_gelu && q4_gate_up_gelu_ok && fuse_gu_dtype &&
-            T >= 16 && !verify_small && dump_dir.empty() && (H % 128u) == 0u &&
+            cur_T >= 16 && !verify_small && dump_dir.empty() && (H % 128u) == 0u &&
             (inter % 64u) == 0u &&
             (w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 ||
              w.down->ir_dtype == (uint32_t)DType::Q8_0);
         if (fuse_gu_now) {
-            PC_GateUpGelu pg{(uint32_t)T, H, inter, 1.0f,
+            PC_GateUpGelu pg{(uint32_t)cur_T, H, inter, 1.0f,
                              (uint32_t)(w.gate->q4_meta_off / 4),
                              (uint32_t)(w.up->q4_meta_off / 4),
                              (uint32_t)(w.gate->q4_meta_stride / 4),
-                             (w.gate->q4_tiled ? 1u : 0u) | (q4_bk32_swizzle << 8u)};
+                             (w.gate->q4_tiled ? 1u : 0u) | (q4_swizzle_group(H, 64u) << 8u)};
             cmd.dispatch(p_matmul_q4_wmma_gate_up_gelu,
                          {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_mlp, &b_gelu_table},
-                         &pg, sizeof(pg), (inter + 31u) / 32u, ((uint32_t)T + 127u) / 128u, 1, true);
+                         &pg, sizeof(pg), (inter + 31u) / 32u, ((uint32_t)cur_T + 127u) / 128u, 1, true);
         } else {
-        // IRIS_MLP_GATE_UP_FUSED=1: fused T=1 decode gate + sparse-UP GEMV
-        // (matmul_q4_gate_up_sparse). Strictly opt-in, default OFF. Requires both
-        // w.gate and w.up Q4_AFFINE_G128 (same meta stride + tiled layout, no Q4 side
-        // planes), T==1, IN%128==0, no tensor dumps. The single dispatch computes the
-        // gate GEMV (verbatim matmul_q4.comp loop) and evaluates the wave-uniform
-        // sparse-up predicate from its own bit-identical gate value, so exact mode
-        // (eps=0) is bit-exact vs the unfused pair AND the per-layer gate->up
-        // barrier is deleted. Takes precedence over the separate IRIS_SPARSE_UP_GATE
-        // dispatch pair; otherwise decode / verify_small / b_gate+b_up fallback is
-        // 100% unchanged.
         const bool gu_fused_dtype = w.gate && w.up &&
             w.gate->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
             w.up->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
@@ -4520,11 +4618,11 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             w.gate->q4_tiled == w.up->q4_tiled &&
             !w.gate->out8 && !w.up->out8 && (H % 128u) == 0u && H <= 10240u;
         const bool gu_fused_now = gate_up_fused && gu_fused_dtype &&
-            (uint32_t)T == 1u && dump_dir.empty() &&
+            (uint32_t)cur_T == 1u && dump_dir.empty() &&
             p_matmul_q4_gate_up_sparse.pipe != VK_NULL_HANDLE &&
             b_sparse_up_stats.buf != VK_NULL_HANDLE;
         if (gu_fused_now) {
-            PC_Q4GateUpSparse pcgu{(uint32_t)T, H, inter, 1.0f,
+            PC_Q4GateUpSparse pcgu{(uint32_t)cur_T, H, inter, 1.0f,
                                    (uint32_t)(w.gate->q4_meta_off / 4),
                                    (uint32_t)(w.up->q4_meta_off / 4),
                                    (uint32_t)(w.gate->q4_meta_stride / 4),
@@ -4533,26 +4631,22 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                                    sparse_up_stats_on ? 1u : 0u};
             cmd.dispatch(p_matmul_q4_gate_up_sparse,
                          {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_up, &b_gate, &b_sparse_up_stats},
-                         &pcgu, sizeof(pcgu), (inter + 7u) / 8u, (uint32_t)T, 1);
+                         &pcgu, sizeof(pcgu), (inter + 7u) / 8u, (uint32_t)cur_T, 1);
             ++q4_ct_gate_up_sparse;
         } else {
-            mm_q8(*w.gate, gate_act_x, (uint32_t)T, H, inter, b_gate, 1.0f, true, false, true);
-            if (i == dump_layer) dump(b_gate, (size_t)T * inter, "ffn_gate_" + std::to_string(i));
-            // Barrier guard: IRIS_SPARSE_UP_GATE's w.up matvec READS b_gate, but the
-            // w.gate dispatch above runs with sync=false (its deferred barrier at the
-            // end of the following dispatch does not order it) — insert an explicit
-            // barrier so the gate activations are visible to matmul_q4_sparse_up.
-            if (sparse_up_gate && (uint32_t)T == 1u && dump_dir.empty() &&
+            mm_q8(*w.gate, gate_act_x, (uint32_t)cur_T, H, inter, b_gate, 1.0f, true, false, true);
+            if (i == dump_layer) dump(b_gate, (size_t)cur_T * inter, "ffn_gate_" + std::to_string(i));
+            if (sparse_up_gate && (uint32_t)cur_T == 1u && dump_dir.empty() &&
                 w.up->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
                 p_matmul_q4_sparse_up.pipe != VK_NULL_HANDLE)
                 cmd.barrier();
-            mm_q8(*w.up, gate_act_x, (uint32_t)T, H, inter, b_up, 1.0f, true, true, true, true);
-            if (i == dump_layer) dump(b_up, (size_t)T * inter, "ffn_up_" + std::to_string(i));
+            mm_q8(*w.up, gate_act_x, (uint32_t)cur_T, H, inter, b_up, 1.0f, true, true, true, true);
+            if (i == dump_layer) dump(b_up, (size_t)cur_T * inter, "ffn_up_" + std::to_string(i));
         }
         }
         {
             const bool can_fuse = (dump_dir.empty() || i != dump_layer);
-            const bool sd_now = sparse_down_gate && (uint32_t)T == 1u && dump_dir.empty() &&
+            const bool sd_now = sparse_down_gate && (uint32_t)cur_T == 1u && dump_dir.empty() &&
                 !fuse_gu_now && w.down_T && w.down &&
                 w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
                 !w.down->out8 && (H % 128u) == 0u && (inter % 128u) == 0u &&
@@ -4573,73 +4667,69 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                              &psd, sizeof(psd), H / 128u, 1, 1);
                 ++q4_ct_sparse_down;
             } else if (fuse_gu_now && can_fuse && w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
-                // b_mlp already holds the f32 GELU(gate)*up product; quantize for w.down.
-                PC_QuantQ4 pq{(uint32_t)T, inter};
-                uint32_t groups = (uint32_t)T * (inter / Q4_GROUP);
+                PC_QuantQ4 pq{(uint32_t)cur_T, inter};
+                uint32_t groups = (uint32_t)cur_T * (inter / Q4_GROUP);
                 cmd.dispatch(p_quant_q4_act, {&b_mlp, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
-                mm_q8(*w.down, b_mlp, (uint32_t)T, inter, H, b_tmp, 1.0f, true);
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true);
             } else if (fuse_gu_now && can_fuse && w.down->ir_dtype == (uint32_t)DType::Q8_0) {
-                PC_QuantQ8 pq{(uint32_t)T, inter};
-                uint32_t blocks = (uint32_t)T * (inter / Q8_BLOCK);
+                PC_QuantQ8 pq{(uint32_t)cur_T, inter};
+                uint32_t blocks = (uint32_t)cur_T * (inter / Q8_BLOCK);
                 cmd.dispatch(p_quant_q8, {&b_mlp, &b_xq}, &pq, sizeof(pq), (blocks + 3u) / 4u, 1, 1);
-                mm_q8(*w.down, b_mlp, (uint32_t)T, inter, H, b_tmp, 1.0f, true);
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true);
             } else if (can_fuse && w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
-                PC_GeluQ4 pgq{(uint32_t)T, inter, (w.down && w.down->out8 && !no_q4_side) ? 1u : 0u};
+                PC_GeluQ4 pgq{(uint32_t)cur_T, inter, (w.down && w.down->out8 && !no_q4_side) ? 1u : 0u};
                 cmd.dispatch(p_gelu_mul_quant_q4, {&b_gate, &b_up, &b_gelu_table, &b_xq4_data, &b_xq4_meta, &b_mlp},
-                             &pgq, sizeof(pgq), (uint32_t)T * (inter / Q4_GROUP), 1, 1);
-                mm_q8(*w.down, b_mlp, (uint32_t)T, inter, H, b_tmp, 1.0f, true);
+                             &pgq, sizeof(pgq), (uint32_t)cur_T * (inter / Q4_GROUP), 1, 1);
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true);
             } else if (can_fuse && w.down->ir_dtype == (uint32_t)DType::Q8_0) {
-                PC_QuantQ8 pq{(uint32_t)T, inter};
-                uint32_t blocks = (uint32_t)T * (inter / Q8_BLOCK);
+                PC_QuantQ8 pq{(uint32_t)cur_T, inter};
+                uint32_t blocks = (uint32_t)cur_T * (inter / Q8_BLOCK);
                 cmd.dispatch(p_gelu_mul_quant_q8, {&b_gate, &b_up, &b_gelu_table, &b_xq},
                              &pq, sizeof(pq), (blocks + 3u) / 4u, 1, 1);
-                mm_q8(*w.down, b_mlp, (uint32_t)T, inter, H, b_tmp, 1.0f, true);
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true);
             } else {
-                gelu_mul(b_gate, b_up, b_mlp, (uint32_t)T * inter);
-                if (i == dump_layer) dump(b_mlp, (size_t)T * inter, "ffn_mlp_" + std::to_string(i));
-                mm_q8(*w.down, b_mlp, (uint32_t)T, inter, H, b_tmp);
+                gelu_mul(b_gate, b_up, b_mlp, (uint32_t)cur_T * inter);
+                if (i == dump_layer) dump(b_mlp, (size_t)cur_T * inter, "ffn_mlp_" + std::to_string(i));
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp);
             }
         }
-        if (i == dump_layer) dump(b_tmp, (size_t)T * H, "ffn_out_" + std::to_string(i));
+        if (i == dump_layer) dump(b_tmp, (size_t)cur_T * H, "ffn_out_" + std::to_string(i));
         bool ple_prequant = false;
         if (fuse_norm_layer) {
             const bool ple_q4 = (w.ple_gate && w.ple_gate->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128);
             if (fuse_postff_ple && rmsnorm_add_quant_q4_ok && ple_q4 &&
                 H <= 4096u && (H % 128u) == 0u && !verify_small) {
-                // Fused post_ff rmsnorm_add + Q4 activation quantize for ple_gate.
-                // b_x is updated in-place identically to rmsnorm_add_inplace, so side-plane
-                // consumers (apply_side) still read the exact post-add activation.
-                PC_RmsAddQuantQ4 pfq{(uint32_t)T, H, cfg.rms_eps};
+                PC_RmsAddQuantQ4 pfq{(uint32_t)cur_T, H, cfg.rms_eps};
                 cmd.dispatch(p_rmsnorm_add_quant_q4, {&b_tmp, &b_x, w.post_ff_norm, &b_xq4_data, &b_xq4_meta},
-                             &pfq, sizeof(pfq), (uint32_t)T, 1, 1);
+                             &pfq, sizeof(pfq), (uint32_t)cur_T, 1, 1);
                 ple_prequant = true;
             } else {
-                PC_RmsNormAdd pr{(uint32_t)T, H, cfg.rms_eps, 1u, 1.0f};
-                cmd.dispatch(p_rmsnorm_add, {&b_tmp, &b_x, w.post_ff_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
+                PC_RmsNormAdd pr{(uint32_t)cur_T, H, cfg.rms_eps, 1u, 1.0f};
+                cmd.dispatch(p_rmsnorm_add, {&b_tmp, &b_x, w.post_ff_norm}, &pr, sizeof(pr), (uint32_t)cur_T, 1, 1);
             }
         } else {
-            rms(b_tmp, b_tmp2, (uint32_t)T, H, *w.post_ff_norm, true);
-            if (i == dump_layer) dump(b_tmp2, (size_t)T * H, "ffn_post_norm_" + std::to_string(i));
-            add_inplace(b_x, b_tmp2, (uint32_t)T * H);
+            rms(b_tmp, b_tmp2, (uint32_t)cur_T, H, *w.post_ff_norm, true);
+            if (i == dump_layer) dump(b_tmp2, (size_t)cur_T * H, "ffn_post_norm_" + std::to_string(i));
+            add_inplace(b_x, b_tmp2, (uint32_t)cur_T * H);
         }
-        if (i == dump_layer) dump(b_x, (size_t)T * H, "pe_in_" + std::to_string(i));
+        if (i == dump_layer) dump(b_x, (size_t)cur_T * H, "pe_in_" + std::to_string(i));
 
         // PLE per layer
-        mm_q8(*w.ple_gate, b_x, (uint32_t)T, H, cfg.ple_dim, b_ple_gate, 1.0f, ple_prequant);
+        mm_q8(*w.ple_gate, b_x, (uint32_t)cur_T, H, cfg.ple_dim, b_ple_gate, 1.0f, ple_prequant);
         {
-            PC_GeluPle pc{(uint32_t)(T * cfg.ple_dim), (uint32_t)cfg.ple_dim, VPLE, (uint32_t)(i * cfg.ple_dim)};
-            uint32_t groups = (T * cfg.ple_dim + 255) / 256;
+            PC_GeluPle pc{(uint32_t)(cur_T * cfg.ple_dim), (uint32_t)cfg.ple_dim, VPLE, (uint32_t)(i * cfg.ple_dim)};
+            uint32_t groups = (cur_T * cfg.ple_dim + 255) / 256;
             cmd.dispatch(p_gelu_mul_ple, {&b_ple_gate, &b_ple, &b_ple_gate2, &b_gelu_table}, &pc, sizeof(pc), groups, 1, 1);
         }
-        mm_q8(*w.ple_proj, b_ple_gate2, (uint32_t)T, cfg.ple_dim, H, b_tmp);
+        mm_q8(*w.ple_proj, b_ple_gate2, (uint32_t)cur_T, cfg.ple_dim, H, b_tmp);
 
-        // Inter-layer fusion (IRIS_FUSE_INTERLAYER=1): fold layer i ple_post_norm + residual add +
-        // layer_scalar post_scale + layer i+1 attn_norm + Q4 activation quantize into one dispatch.
-        // b_x is written back with the final scaled l_out_i (for residual, DFlash taps and dumps);
-        // b_xq4_data/b_xq4_meta (+ b_tmp when write_yn!=0) are ready for layer i+1 Q/K/V.
         const bool fuse_interlayer_now = fuse_interlayer && !verify_small;
+        const bool will_compact_next = can_elide && (
+            (i + 1 == cfg.first_shared &&
+             ((!dflash_enabled || max_dflash_tap <= cfg.first_shared) ? (prefill_tail_rows < cur_T) : (target_at_first_shared < cur_T))) ||
+            (dflash_enabled && max_dflash_tap > cfg.first_shared && i + 1 == max_dflash_tap && prefill_tail_rows < cur_T));
         bool interlayer_fused = false;
-        if (fuse_interlayer_now && i + 1 < cfg.n_layers && H <= 4096u && (H % 128u) == 0u &&
+        if (fuse_interlayer_now && !will_compact_next && i + 1 < cfg.n_layers && H <= 4096u && (H % 128u) == 0u &&
             (dump_dir.empty() || (i != dump_layer && i + 1 != dump_layer))) {
             LayerW& nw = layers[i + 1];
             const bool nkv_active = (cfg.kv_src[i + 1] < 0);
@@ -4649,63 +4739,52 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 uint32_t write_yn = (!no_q4_side &&
                     ((nw.q_proj && nw.q_proj->out8) ||
                      (nkv_active && ((nw.k_proj && nw.k_proj->out8) || (nw.v_proj && nw.v_proj->out8))))) ? 1u : 0u;
-                PC_AddScaleRmsQ4 pc_asr{(uint32_t)T, H, cfg.rms_eps, write_yn, w.layer_scalar};
+                PC_AddScaleRmsQ4 pc_asr{(uint32_t)cur_T, H, cfg.rms_eps, write_yn, w.layer_scalar};
                 cmd.dispatch(p_add_scale_rmsnorm_quant_q4,
                              {&b_tmp, &b_x, w.ple_post_norm, nw.attn_norm, &b_xq4_data, &b_xq4_meta, &b_tmp},
-                             &pc_asr, sizeof(pc_asr), (uint32_t)T, 1, 1);
+                             &pc_asr, sizeof(pc_asr), (uint32_t)cur_T, 1, 1);
                 interlayer_fused = true;
                 preattn_quant_ready = true;
             }
         }
         if (!interlayer_fused) {
             if (fuse_norm_layer) {
-                // When IRIS_FUSE_INTERLAYER=1 the layer_scalar multiply is folded into
-                // rmsnorm_add_inplace (post_scale), skipping the separate scale_inplace dispatch.
                 const float post_scale = fuse_interlayer_now ? w.layer_scalar : 1.0f;
-                PC_RmsNormAdd pr{(uint32_t)T, H, cfg.rms_eps, 1u, post_scale};
-                cmd.dispatch(p_rmsnorm_add, {&b_tmp, &b_x, w.ple_post_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
+                PC_RmsNormAdd pr{(uint32_t)cur_T, H, cfg.rms_eps, 1u, post_scale};
+                cmd.dispatch(p_rmsnorm_add, {&b_tmp, &b_x, w.ple_post_norm}, &pr, sizeof(pr), (uint32_t)cur_T, 1, 1);
             } else {
-                rms(b_tmp, b_tmp2, (uint32_t)T, H, *w.ple_post_norm, true);
-                if (i == dump_layer) dump(b_tmp2, (size_t)T * H, "per_layer_embd_out_" + std::to_string(i));
-                add_inplace(b_x, b_tmp2, (uint32_t)T * H);
+                rms(b_tmp, b_tmp2, (uint32_t)cur_T, H, *w.ple_post_norm, true);
+                if (i == dump_layer) dump(b_tmp2, (size_t)cur_T * H, "per_layer_embd_out_" + std::to_string(i));
+                add_inplace(b_x, b_tmp2, (uint32_t)cur_T * H);
             }
-            // layer scalar (folded into rmsnorm_add when fuse_norm_layer && fuse_interlayer)
             const bool scale_done = fuse_norm_layer && fuse_interlayer_now;
             if (!scale_done && w.layer_scalar != 1.0f) {
-                PC_Scale psc{(uint32_t)T * H, w.layer_scalar};
-                uint32_t groups = (T * H + 255) / 256;
+                PC_Scale psc{(uint32_t)cur_T * H, w.layer_scalar};
+                uint32_t groups = (cur_T * H + 255) / 256;
                 cmd.dispatch(p_scale, {&b_x}, &psc, sizeof(psc), groups, 1, 1);
             }
         }
-        dump(b_x, (size_t)T * H, "l_out_" + std::to_string(i));
-        // Keep each GPU submission short during prefill to avoid amdgpu job timeouts.
-        // IRIS_PREFILL_FLUSH_STRIDE=N flushes only every N layers (plus the last layer);
-        // default 1 preserves the legacy per-layer flush. No extra barrier is needed for
-        // correctness when skipping a flush: every dispatch() defaults to sync=true and
-        // ends with a compute/transfer memory barrier in the same command buffer, so the
-        // barrier separating layer i's last write (b_x / b_tmp*) from layer i+1's first
-        // read is already recorded before this point.
-        if (T > 1 && dump_dir.empty()) {
+        dump(b_x, (size_t)cur_T * H, "l_out_" + std::to_string(i));
+        if (cur_T > 1 && dump_dir.empty()) {
             const int stride = eff_flush_stride;
-            // A DFlash verify step runs T=2..16 over all 42 layers. Historically the
-            // per-layer cmd.flush() drained the GPU 42 times per verify (~1,638 drains
-            // per 128 tokens). When single-submit verify is enabled (IRIS_VERIFY_NO_LAYER_FLUSH=1
-            // or stride>=42, and auto under IRIS_DFLASH_FAST_CYCLE=1), skip every
-            // per-layer flush for T<=16 so the whole verify pass + lm_head + argmax
-            // submits in one command buffer (same as T=1 decode). Inter-layer hazards
-            // are covered by the per-dispatch sync=true pipeline barriers.
-            const bool single_submit = (T <= 16) && (verify_no_layer_flush || stride >= 42);
+            const bool single_submit = (cur_T <= 16) && (verify_no_layer_flush || stride >= 42);
             if (!single_submit && (stride <= 1 || ((i + 1) % stride == 0) || (i + 1 == cfg.n_layers))) cmd.flush();
         }
+    }
+    if (elided_all && T > 1 && dump_dir.empty()) {
+        const bool single_submit = (T <= 16) && (verify_no_layer_flush || eff_flush_stride >= 42);
+        if (!single_submit) cmd.flush();
     }
 
     if (dflash_enabled) {
         if (!dump_dir.empty()) {
-            static const std::vector<int> def_taps2 = {6, 12, 18, 24, 36};
-            const std::vector<int>& tl2 = draft ? draft->target_layers : def_taps2;
-            dump(b_dflash_feats, (size_t)T * tl2.size() * H, "dflash_feats");
+            dump(b_dflash_feats, (size_t)T * tl_ref.size() * H, "dflash_feats");
         }
-        if (draft && auto_inject_draft) draft_inject_features(cmd, T, pos0, 0, kv_slot);
+        if (draft && auto_inject_draft && draft_keep > 0) {
+            int orig_start = T - draft_keep;
+            int feat_row0 = orig_start - draft_shift;
+            draft_inject_features(cmd, draft_keep, pos0 + orig_start, feat_row0, kv_slot);
+        }
         if (draft) {
             bool no_block = false;
             if (const char* e = std::getenv("IRIS_NO_DFLASH_BLOCK")) if (e[0] != '\0' && e[0] != '0') no_block = true;
@@ -4729,8 +4808,16 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     }
 
     // final norm
-    rms(b_x, b_y, (uint32_t)T, H, *top.norm, true);
-    dump(b_y, (size_t)T * H, "result_norm");
+    if (!elided_all) {
+        if (cur_row_base == 0) {
+            rms(b_x, b_y, (uint32_t)cur_T, H, *top.norm, true);
+        } else {
+            rms(b_x, b_tmp, (uint32_t)cur_T, H, *top.norm, true);
+            cmd.copy_buf(b_tmp, b_y, 0, (uint64_t)cur_row_base * (uint64_t)H * 4ull,
+                         (uint64_t)cur_T * (uint64_t)H * 4ull);
+        }
+        dump(b_y, (size_t)T * H, "result_norm");
+    }
     if (prefix_reuse_enabled && commit_prefix && !batch_rows) {
         if (prefix_pool_slots > 1) {
             // Multi-slot pool: commit into the KV slot this forward wrote to.

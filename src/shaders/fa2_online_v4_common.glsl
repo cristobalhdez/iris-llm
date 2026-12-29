@@ -72,8 +72,10 @@ void main() {
     uint wbase = wave * WS;
     uint x = gl_WorkGroupID.x;
     uint ngroups = (pc.ntiles + 1u) >> 1u; // 2 query tiles per group
-    uint kh = x / ngroups;
-    uint qg = x % ngroups;
+    // Heavy-first LPT causal scheduling with interleaved KV heads (grid.x = ngroups * 2, n_kv == 2):
+    // launches the deepest causal tails first so all WGPs drain together on 1-block tiles (bit-exact).
+    uint kh = x & 1u;
+    uint qg = (ngroups - 1u) - (x >> 1u);
     uint t0 = (2u * qg + qm) * 4u; // this wave's query tile base token
 
     if (tid < 32u) {

@@ -2506,7 +2506,8 @@ private:
         int lastT = 0;
         for (int pos = 0; pos < P;) {
             int T = std::min<int>((int)model->MAX_T, P - pos);
-            model->forward(j->ids.data() + pos, T, pos, cmd, false, false, false, slot, nullptr, nullptr);
+            int tail_rows = (pos + T < P) ? 0 : 1;
+            model->forward(j->ids.data() + pos, T, pos, cmd, false, false, false, slot, nullptr, nullptr, tail_rows, P);
             lastT = T;
             pos += T;
         }
@@ -2834,7 +2835,8 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
     try {
         for (int pos = compute_from; pos < P;) {
             int T = std::min<int>((int)model.MAX_T, P - pos);
-            model.forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot);
+            int tail_rows = (pos + T < P) ? 0 : 1;
+            model.forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot, nullptr, nullptr, tail_rows, P);
             last_start = pos;
             lastT = T;
             pos += T;
