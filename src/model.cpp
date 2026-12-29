@@ -1819,13 +1819,15 @@ static bool selftest_fa2_online_v2(VkCtx& ctx, Pipeline& p256_v1, Pipeline& p512
 
 static bool selftest_fa2_online_pair(VkCtx& ctx, Pipeline& p256_a, Pipeline& p512_a,
                                      Pipeline& p256_b, Pipeline& p512_b,
-                                     const char* tag, bool a_is_br32) {
+                                     const char* tag, bool a_is_br32,
+                                     uint32_t b_tiles_per_wg = 2u) {
     // a_is_br32: workgroup layout of the a-side kernel. V2-style kernels (one M16
     // tile per WG) use ntiles per KV head; V3/V4-style Br=32 kernels (2 tiles/WG)
-    // use (ntiles + 1) / 2.
+    // use (ntiles + 1) / 2. b_tiles_per_wg sets the b-side grouping (2 for V3/V4, 4 for V5).
     auto run_case = [&](int D, uint32_t T, uint32_t pos0, uint32_t sliding, uint32_t seq) -> bool {
         const uint32_t ntiles = (T + 3u) / 4u;
-        const uint32_t ngroups = (ntiles + 1u) / 2u;
+        const uint32_t ngroups_a = a_is_br32 ? ((ntiles + 1u) / 2u) : ntiles;
+        const uint32_t ngroups_b = (ntiles + b_tiles_per_wg - 1u) / b_tiles_per_wg;
         const float scale = (D == 512) ? 0.044194173824159216f : 0.0625f;
         std::vector<float> Q((size_t)T * 8u * (size_t)D);
         for (uint32_t t = 0u; t < T; ++t)
@@ -1861,9 +1863,9 @@ static bool selftest_fa2_online_pair(VkCtx& ctx, Pipeline& p256_a, Pipeline& p51
             PC_FA2Online pf{T, seq, pos0, sliding, ntiles, scale, 0u};
             Pipeline& p1 = (D == 512) ? p512_a : p256_a;
             Pipeline& p2 = (D == 512) ? p512_b : p256_b;
-            const uint32_t a_groups = (a_is_br32 ? ngroups : ntiles) * 2u;
+            const uint32_t a_groups = ngroups_a * 2u;
             cmd.dispatch(p1, {&bq, &bk, &bv, &bo1}, &pf, sizeof(pf), a_groups, 1, 1);
-            cmd.dispatch(p2, {&bq, &bk, &bv, &bo2}, &pf, sizeof(pf), ngroups * 2u, 1, 1);
+            cmd.dispatch(p2, {&bq, &bk, &bv, &bo2}, &pf, sizeof(pf), ngroups_b * 2u, 1, 1);
             cmd.submit_wait();
         }
         std::vector<float> g1(Q.size()), g2(Q.size());
@@ -2230,6 +2232,7 @@ Model::~Model() {
                             &p_fa2_d256_online_v2, &p_fa2_d512_online_v2,
                             &p_fa2_d256_online_v3, &p_fa2_d512_online_v3,
                             &p_fa2_d256_online_v4, &p_fa2_d512_online_v4,
+                            &p_fa2_d256_online_v5, &p_fa2_d512_online_v5,
                             &p_gelu_mul, &p_gelu_mul_ple, &p_gelu_mul_quant_q8, &p_gelu_mul_quant_q4,
                             &p_add_rmsnorm_quant_q8, &p_add_rmsnorm_quant_q4,
                             &p_add_scale_rmsnorm_quant_q4, &p_add, &p_scale, &p_ple_combine,
@@ -2257,6 +2260,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     fa2_online_v2 = env_on("IRIS_FA2_ONLINE_V2");
     fa2_online_v3 = env_on("IRIS_FA2_ONLINE_V3");
     fa2_online_v4 = env_on("IRIS_FA2_ONLINE_V4");
+    fa2_online_v5 = env_on("IRIS_FA2_ONLINE_V5");
     fuse_norm_add = env_on("IRIS_FUSE_NORM_ADD");
     fuse_preattn_quant = env_on("IRIS_FUSE_PREATTN_QUANT");
     fuse_interlayer = env_on("IRIS_FUSE_INTERLAYER");
@@ -2385,7 +2389,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         const bool iris_fast = env_on("IRIS_FAST") && !env_on("IRIS_NO_FAST");
         if (iris_fast) {
             // Explicit IRIS_FA2_ONLINE_V4=1 wins over the preset's V3 default.
-            if (!explicit_env("IRIS_FA2_ONLINE_V3") && !fa2_online_v4) fa2_online_v3 = true;
+            if (!explicit_env("IRIS_FA2_ONLINE_V3") && !fa2_online_v4 && !fa2_online_v5) fa2_online_v3 = true;
             if (!explicit_env("IRIS_FUSE_NORM_ADD")) fuse_norm_add = true;
             if (!explicit_env("IRIS_FAST_BARRIERS")) fast_barriers = true;
             if (!explicit_env("IRIS_FUSE_PREATTN_QUANT")) fuse_preattn_quant = true;
@@ -2922,18 +2926,22 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_combine unavailable (%s)\n", e.what()); p_dec_attn_combine = Pipeline{}; }
     p_fa2_d256 = loadp("fa2_d256", 5, 32, true);
     p_fa2_d512 = loadp("fa2_d512", 5, 32, true);
-    if ((fa2_online || fa2_online_v2 || fa2_online_v3 || fa2_online_v4) && !ref_attn && !ref_dec_attn) {
+    if ((fa2_online || fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5) && !ref_attn && !ref_dec_attn) {
         p_fa2_d256_online = loadp("fa2_d256_online", 4, 32, true);
         p_fa2_d512_online = loadp("fa2_d512_online", 4, 32, true);
-        if (fa2_online_v2 || fa2_online_v3 || fa2_online_v4) {
+        if (fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5) {
             p_fa2_d256_online_v2 = loadp("fa2_d256_online_v2", 4, 32, true);
             p_fa2_d512_online_v2 = loadp("fa2_d512_online_v2", 4, 32, true);
-            if (fa2_online_v3 || fa2_online_v4) {
+            if (fa2_online_v3 || fa2_online_v4 || fa2_online_v5) {
                 p_fa2_d256_online_v3 = loadp("fa2_d256_online_v3", 4, 32, true);
                 p_fa2_d512_online_v3 = loadp("fa2_d512_online_v3", 4, 32, true);
                 if (fa2_online_v4) {
                     p_fa2_d256_online_v4 = loadp("fa2_d256_online_v4", 4, 32, true);
                     p_fa2_d512_online_v4 = loadp("fa2_d512_online_v4", 4, 32, true);
+                }
+                if (fa2_online_v5) {
+                    p_fa2_d256_online_v5 = loadp("fa2_d256_online_v5", 4, 32, true);
+                    p_fa2_d512_online_v5 = loadp("fa2_d512_online_v5", 4, 32, true);
                 }
             }
             bool ok_fa2v2 = selftest_fa2_online_v2(*ctx, p_fa2_d256_online, p_fa2_d512_online,
@@ -2957,9 +2965,19 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                              ok_fa2v4 ? "PASS" : "FAIL");
                 if (!ok_fa2v4) throw std::runtime_error("fa2_online_v4 selftest failed");
             }
+            if (fa2_online_v5) {
+                bool ok_fa2v5 = selftest_fa2_online_pair(*ctx, p_fa2_d256_online_v3, p_fa2_d512_online_v3,
+                                                         p_fa2_d256_online_v5, p_fa2_d512_online_v5,
+                                                         "v5", true, 4u);
+                std::fprintf(stderr, "  fa2_online_v5 selftest %s (bit-exact vs IRIS_FA2_ONLINE_V3=1)\n",
+                             ok_fa2v5 ? "PASS" : "FAIL");
+                if (!ok_fa2v5) throw std::runtime_error("fa2_online_v5 selftest failed");
+            }
             // Exclude selftest dispatches from IRIS_PROFILE kernel timings.
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
-            if (fa2_online_v4) {
+            if (fa2_online_v5) {
+                std::fprintf(stderr, "  IRIS_FA2_ONLINE_V5=1 active (Br=64 / 16 tokens/WG, WG=512, 2x KV reuse online FA2)\n");
+            } else if (fa2_online_v4) {
                 std::fprintf(stderr, "  IRIS_FA2_ONLINE_V4=1 active (fused 4-barrier softmax + K/V register-prefetch online FA2, Br=32)\n");
             } else if (fa2_online_v3) {
                 std::fprintf(stderr, "  IRIS_FA2_ONLINE_V3=1 active (Br=32: 2 query tiles/WG, 2x KV DRAM reuse online FA2)\n");
@@ -4591,12 +4609,16 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             if (fa2_online_now) {
                 PC_FA2Online pf{(uint32_t)cur_T, seq, (uint32_t)cur_pos0, full ? 0u : (uint32_t)cfg.sliding_window,
                                 ntiles, 1.0f, kv_row_off_slot};
-                const bool fa2_v4_now = fa2_online_v4 && !fa2_prefill_off;
-                Pipeline& pfa = fa2_v4_now ? (full ? p_fa2_d512_online_v4 : p_fa2_d256_online_v4)
+                const bool fa2_v5_now = fa2_online_v5 && !fa2_prefill_off;
+                const bool fa2_v4_now = !fa2_v5_now && fa2_online_v4 && !fa2_prefill_off;
+                Pipeline& pfa = fa2_v5_now ? (full ? p_fa2_d512_online_v5 : p_fa2_d256_online_v5)
+                              : fa2_v4_now ? (full ? p_fa2_d512_online_v4 : p_fa2_d256_online_v4)
                               : fa2_v3_now ? (full ? p_fa2_d512_online_v3 : p_fa2_d256_online_v3)
                               : fa2_online_v2 ? (full ? p_fa2_d512_online_v2 : p_fa2_d256_online_v2)
                                               : (full ? p_fa2_d512_online : p_fa2_d256_online);
-                uint32_t ngroups = (fa2_v4_now || fa2_v3_now) ? ((ntiles + 1u) / 2u) : ntiles;
+                uint32_t ngroups = fa2_v5_now ? ((ntiles + 3u) / 4u)
+                                 : (fa2_v4_now || fa2_v3_now) ? ((ntiles + 1u) / 2u)
+                                                              : ntiles;
                 cmd.dispatch(pfa, {&b_q, &kv_k[src], &kv_v[src], &b_attn}, &pf, sizeof(pf),
                              ngroups * (uint32_t)cfg.n_kv, 1, 1);
             } else {

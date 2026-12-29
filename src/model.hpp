@@ -96,6 +96,7 @@ public:
     bool fa2_online_v2 = false; // IRIS_FA2_ONLINE_V2: register-O rescale + Q-register preload online FA2
     bool fa2_online_v3 = false; // IRIS_FA2_ONLINE_V3: Br=32 (2 query M16 tiles/WG, 2x KV DRAM reuse)
     bool fa2_online_v4 = false; // IRIS_FA2_ONLINE_V4: fused 4-barrier softmax + K/V register prefetch (bit-identical to V3)
+    bool fa2_online_v5 = false; // IRIS_FA2_ONLINE_V5: Br=64 (16 tokens/WG, WG=512, 2x KV reuse) online FA2 (bit-identical to V3/V4)
     bool fuse_norm_add = false;
     bool fuse_preattn_quant = false; // IRIS_FUSE_PREATTN_QUANT: fused pre-attn rmsnorm+Q4 quantize + write_yn skip
     bool fuse_interlayer = false; // IRIS_FUSE_INTERLAYER: ple_post_norm+scale+next-layer pre-attn norm/Q4 quantize fused
@@ -157,6 +158,7 @@ public:
     Pipeline p_fa2_d256_online_v2, p_fa2_d512_online_v2;
     Pipeline p_fa2_d256_online_v3, p_fa2_d512_online_v3;
     Pipeline p_fa2_d256_online_v4, p_fa2_d512_online_v4;
+    Pipeline p_fa2_d256_online_v5, p_fa2_d512_online_v5;
     Pipeline p_gelu_mul, p_gelu_mul_ple, p_gelu_mul_quant_q8, p_gelu_mul_quant_q4, p_add_rmsnorm_quant_q8, p_add_rmsnorm_quant_q4, p_add_scale_rmsnorm_quant_q4, p_add, p_scale, p_ple_combine, p_softcap;
     Pipeline p_rmsnorm_add;
     Pipeline p_rmsnorm_quant_q4;
