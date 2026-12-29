@@ -12,8 +12,10 @@ shared int8_t sb[16 * 16];
 shared int so[16 * 16];
 void main() {
     uint li = gl_LocalInvocationIndex;
-    sa[li] = uint8_t(li & 127u);
-    sb[li] = int8_t(int(li) - 64);
+    for (uint i = li; i < 256u; i += 64u) {
+        sa[i] = uint8_t(i & 127u);
+        sb[i] = int8_t(int(i & 127u) - 64);
+    }
     barrier();
     coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
     coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;

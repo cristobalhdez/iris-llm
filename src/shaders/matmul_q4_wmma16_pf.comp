@@ -40,8 +40,8 @@ float f16_to_f32(uint h) {
     uint _l8 = tid & 7u; \
     uint _r0 = tid >> 3u; \
     bool _vA = _r0 < BM; \
-    bool _vaA = _vA && (_r0 < pc.T); \
     uint _tA = gm * BM + _r0; \
+    bool _vaA = _vA && (_tA < pc.T); \
     av = _vaA ? xd4[_tA * row_x_u4 + (G) * 8u + _l8] : uvec4(0u); \
     am = 0u; \
     if (_vA && _l8 == 0u) am = _vaA ? xmeta[_tA * ng + (G)] : 0u; \

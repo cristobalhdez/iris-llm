@@ -82,6 +82,7 @@ float f16_to_f32(uint h) {
     }
 #define Q4_WRITE(K, AV) if (pc.T > K) y[K * pc.OUT + o_] = AV * pc.yscale;
 void main() {
+    if (pc.T > 8u) return;
     uint tid = gl_LocalInvocationIndex;
     uint wave = tid >> 5u;
     uint lane = tid & 31u;
