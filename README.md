@@ -15,8 +15,9 @@ Baseline: `llama.cpp` Vulkan/RADV running `UD-Q4_K_XL` (commit `9c003a9`).
 
 | Workload | `llama.cpp` | **Iris-llm** | Speedup / Note |
 |---|---:|---:|---|
-| **Prefill 4k** (`nemotron-q4`, `+ IRIS_PREFILL_KV_SHARE_ELIDE=1`) | `875.89 t/s` | **`1,541.60 t/s`** | **`1.760×`** (`bitdiff=0` causal-cone elision) |
-| **Prefill 4k (Prod + DFlash)** (`nemotron-q4mix-s2`, `MAX_T=2048` + H1) | `875.89 t/s` | **`1,260.09 t/s`** | **`1.439×`** (`1.89×` vs `MAX_T=512`, `tau=5.000`) |
+| **Prefill 4k (Lossless Q4)** (`H1 + H1-PLE + FA2 V5 + PLE Q8`) | `875.89 t/s` | **`1,648.75 t/s`** | **`1.882×`** (`bitdiff=0` causal-cone elision + `2×` FA2 KV reuse) |
+| **Prefill 4k (Prod + DFlash, `H6`)** (`q4mix-s2`, `MAX_T=2048` + `H1 + V5 + H6`) | `875.89 t/s` | **`1,501.19 t/s`** | **`1.714×`** (`1,457.7 t/s` w/ `--prefix-reuse`, `0` target KL, `EXACT_MATCH`) |
+| **Prefill 4k (Prod + DFlash, exact taps)** (`q4mix-s2`, `MAX_T=2048` + `H1 + V5`) | `875.89 t/s` | **`1,327.45 t/s`** | **`1.516×`** (`1.99×` vs `MAX_T=512`, `tau=3.706` unchanged) |
 | **Prefill 4k (42 dense layers)** (`IRIS_FAST=1 IRIS_FA2_ONLINE_V4=1 ...`) | `875.89 t/s` | **`917.87 t/s`** | **`1.048×`** |
 | **Base Decode P128** (`w.down_T` v2 sparse, `u05_d05`) | `21.59 t/s` | **`27.06 t/s`** | **`1.253×`** (`72.8%` `w.down_T` skip) |
 | **Base Decode P128** (dense exact, `16A+16B`) | `21.59 t/s` | **`24.03 t/s`** | **`1.113×`** (`bitdiff=0`) |
@@ -34,7 +35,7 @@ Full historical logs, clean-window ablations, and the prefill roofline roadmap l
 ## What's Inside
 
 - **Zero external inference frameworks** — own C++20 runtime (`src/vk.cpp`, `src/model.cpp`, `src/draft.cpp`), own tokenizer (`src/itok.cpp`), own minimal strict JSON parser (`src/json.hpp`), and own custom `.iris` v1/v2 weight format (`src/iris_format.hpp`, `src/quantize.cpp`).
-- **79 Vulkan compute shaders** (`src/shaders/*.comp`, `*.glsl`) compiled with `glslc` and validated with `spirv-val` during CMake build — including cooperative-matrix WMMA Q4/Q8 kernels, FlashAttention-2 online v2–v4, FWHT-128 rotated Q3 (`Q3_AFFINE_G128`), and sparse gate-predicated `w.up` / column-transposed `w.down_T` MLP kernels.
+- **81 Vulkan compute shaders** (`src/shaders/*.comp`, `*.glsl`) compiled with `glslc` and validated with `spirv-val` during CMake build — including cooperative-matrix WMMA Q4/Q8 kernels, FlashAttention-2 online v2–v5 (`Br=64 / 16 tokens/WG`, `2×` KV reuse), FWHT-128 rotated Q3 (`Q3_AFFINE_G128`), and sparse gate-predicated `w.up` / column-transposed `w.down_T` MLP kernels.
 - **DFlash speculative decoding** — both greedy and lossless Leviathan/Chen sampled rejection (`IRIS_DFLASH_SAMPLED=1`), per-slot draft KV cache, and tail-only reset on prefix divergence.
 - **Byte-exact JSON Schema constrained decoding** (`src/json_grammar.hpp`, opt-in `IRIS_SERVE_JSON_GRAMMAR=1`) — RFC 8259 automaton running in `~0.15–0.24 ms/tok` on `V=262,144`, leaving `<|channel>thought ... <channel|>` unconstrained, supporting DFlash dual-masking & rollback.
 - **OpenAI-compatible HTTP server** (`src/serve.cpp`) — `/health`, `/v1/models`, `/v1/chat/completions`, SSE streaming with validated UTF-8 buffering, `tools` / `tool_calls`, `reasoning_content`, `response_format=json_schema|json_object`, LRU multi-slot prefix-KV pool (`IRIS_SERVE_PREFIX_SLOTS=N`), and continuous micro-batching (`IRIS_SERVE_MICROBATCH=1`).
@@ -83,9 +84,9 @@ Prepare your `NVIDIA-Nemotron-3.5-Bolt-E4B` safetensors directory (and optional 
 
 ### 2. Run CLI inference (`iris-run`)
 ```bash
-IRIS_FAST=1 IRIS_FA2_ONLINE_V4=1 IRIS_Q4_PREFILL_TILED=1 \
+IRIS_FAST=1 IRIS_FA2_ONLINE_V5=1 IRIS_Q4_PREFILL_TILED=1 \
 IRIS_USE_Q4_WMMA_BK64=1 IRIS_FUSE_GATE_UP_GELU=1 IRIS_PLE_WMMA=1 \
-IRIS_PREFILL_KV_SHARE_ELIDE=1 IRIS_MAX_T=4608 \
+IRIS_PLE_PROJ_Q8=1 IRIS_PREFILL_KV_SHARE_ELIDE=1 IRIS_MAX_T=4608 \
 ./build/iris-run \
   --model models/iris/nemotron-q4mix-s2.iris \
   --tokenizer /path/to/tokenizer.json \
@@ -120,7 +121,10 @@ curl -s http://127.0.0.1:18081/health
 | Flag | Purpose |
 |---|---|
 | `IRIS_FAST=1` | Recommended performance preset (respects explicit `=0` overrides) |
-| `IRIS_PREFILL_KV_SHARE_ELIDE=1` | Exact causal-cone dead-token elision in shared-KV layers `24..41` (`bitdiff=0`, **`1,541 t/s`** 4k Q4) |
+| `IRIS_PREFILL_KV_SHARE_ELIDE=1` | Exact causal-cone dead-token elision in shared-KV layers `24..41` + PLE slices (`bitdiff=0`) |
+| `IRIS_FA2_ONLINE_V5=1` | FlashAttention-2 online V5 (`WG=512`, `Br=64 / 16 tokens/WG`, `2×` KV reuse, `bitdiff=0`, `2.01×` faster `d512`) |
+| `IRIS_PLE_PROJ_Q8=1` | Load-time `F32 -> Q8_0` quantization of `top.ple_model_proj` (`−75.5 MiB` VRAM, routes to `matmul_q8_wmma`) |
+| `IRIS_PREFILL_DFLASH_APPROX_TAP36=1` | Target-lossless (`0` KL) DFlash tap-36 proxy at layer 24 (`1,458–1,501 t/s` w/ DFlash + `--prefix-reuse`) |
 | `IRIS_FA2_ONLINE_V4=1` | Fused 4-barrier FlashAttention-2 online kernel (heavy-first LPT workgroup order) |
 | `IRIS_SPARSE_UP_GATE=1` / `IRIS_MLP_GATE_UP_FUSED=1` | Gate-predicated sparse `w.up` (optional `IRIS_SPARSE_UP_EPS`) |
 | `IRIS_SPARSE_DOWN_GATE=1` | Column-transposed sparse `w.down_T` v2 ordered bitmask |

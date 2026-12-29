@@ -28,7 +28,6 @@ struct PC_DecAttn { uint32_t pos0, seq_kv, sliding, splits, NKV, NH; float scale
 struct PC_DecCombine { uint32_t splits, NH, D, out_t; };
 struct PC_FA2 { uint32_t T, seq_kv, pos0, sliding, ntiles, score_stride; float scale; uint32_t kv_row_off; };
 struct PC_FA2Online { uint32_t T, seq_kv, pos0, sliding, ntiles; float scale; uint32_t kv_row_off; };
-struct PC_FA2OnlinePrune { uint32_t T, seq_kv, pos0, sliding, ntiles; float scale; uint32_t kv_row_off; float prune_thresh; };
 struct PC_Gelu { uint32_t n; };
 struct PC_GeluPle { uint32_t n, dim, ple_stride, lay_off; };
 struct PC_Add { uint32_t n; };
@@ -2000,87 +1999,6 @@ static bool selftest_f32_wmma(VkCtx& ctx, Pipeline& ptiled, Pipeline& pwmma) {
     return ok;
 }
 
-static bool selftest_fa2_v5_prune(VkCtx& ctx, Pipeline& p512_v5, Pipeline& p512_prune) {
-    const int D = 512;
-    const float scale = 0.044194173824159216f;
-    auto run_case = [&](uint32_t T, uint32_t pos0, uint32_t seq, bool strong_gap) -> bool {
-        const uint32_t ntiles = (T + 3u) / 4u;
-        const uint32_t ngroups = (ntiles + 3u) / 4u;
-        std::vector<float> Q((size_t)T * 8u * (size_t)D);
-        for (uint32_t t = 0u; t < T; ++t)
-            for (uint32_t h = 0u; h < 8u; ++h)
-                for (int d = 0; d < D; ++d) {
-                    uint32_t mix = (t * 13u + h * 7u + (uint32_t)d) % 97u;
-                    float base = strong_gap ? 0.8f : 0.05f;
-                    Q[((size_t)t * 8u + h) * (size_t)D + d] =
-                        base + 0.15f * (0.5f + 0.5f * std::sin((float)mix * 0.37f));
-                }
-        std::vector<uint16_t> Kh((size_t)seq * 2u * (size_t)D), Vh((size_t)seq * 2u * (size_t)D);
-        for (uint32_t kvp = 0u; kvp < seq; ++kvp)
-            for (uint32_t kh = 0u; kh < 2u; ++kh)
-                for (int d = 0; d < D; ++d) {
-                    uint32_t p1 = (kvp * 17u + kh * 5u + (uint32_t)d) % 89u;
-                    uint32_t p2 = (kvp * 11u + kh * 3u + (uint32_t)d) % 101u;
-                    float pattern = 0.5f + 0.5f * std::cos((float)p1 * 0.29f);
-                    float kv;
-                    if (strong_gap) {
-                        // Sinks [0..32), needle [64..80), and local tail score ~+18..+22;
-                        // other middle blocks score ~0 -> gap > 18 > thresh(9.0), exercising
-                        // BOTH pruned (s_any_active==0) and active-needle (s_any_active==1) Phase 2 paths.
-                        bool high = (kvp < 32u) || (kvp >= 64u && kvp < 80u) || (kvp + 128u >= seq);
-                        kv = high ? (0.8f + 0.2f * pattern) : (0.02f * (pattern - 0.5f));
-                    } else {
-                        kv = 0.05f + 0.10f * pattern;
-                    }
-                    float vv = 0.7f * std::sin((float)p2 * 0.19f - 0.4f);
-                    size_t ei = ((size_t)kvp * 2u + kh) * (size_t)D + d;
-                    Kh[ei] = f32_to_fp16(kv);
-                    Vh[ei] = f32_to_fp16(vv);
-                }
-        VkBuf bq = ctx.create_buffer(Q.size() * 4, true);
-        VkBuf bk = ctx.create_buffer(Kh.size() * 2, true);
-        VkBuf bv = ctx.create_buffer(Vh.size() * 2, true);
-        VkBuf bo_ref = ctx.create_buffer(Q.size() * 4, true);
-        VkBuf bo_inf = ctx.create_buffer(Q.size() * 4, true);
-        VkBuf bo_prn = ctx.create_buffer(Q.size() * 4, true);
-        ctx.upload(bq, Q.data(), Q.size() * 4);
-        ctx.upload(bk, Kh.data(), Kh.size() * 2);
-        ctx.upload(bv, Vh.data(), Vh.size() * 2);
-        {
-            Cmd cmd(ctx);
-            PC_FA2Online pf_ref{T, seq, pos0, 0u, ntiles, scale, 0u};
-            cmd.dispatch(p512_v5, {&bq, &bk, &bv, &bo_ref}, &pf_ref, sizeof(pf_ref), ngroups * 2u, 1, 1);
-            PC_FA2OnlinePrune pf_inf{T, seq, pos0, 0u, ntiles, scale, 0u, 1e9f};
-            cmd.dispatch(p512_prune, {&bq, &bk, &bv, &bo_inf}, &pf_inf, sizeof(pf_inf), ngroups * 2u, 1, 1);
-            PC_FA2OnlinePrune pf_prn{T, seq, pos0, 0u, ntiles, scale, 0u, 9.0f};
-            cmd.dispatch(p512_prune, {&bq, &bk, &bv, &bo_prn}, &pf_prn, sizeof(pf_prn), ngroups * 2u, 1, 1);
-            cmd.submit_wait();
-        }
-        std::vector<float> gref(Q.size()), ginf(Q.size()), gprn(Q.size());
-        ctx.download(bo_ref, gref.data(), gref.size() * 4);
-        ctx.download(bo_inf, ginf.data(), ginf.size() * 4);
-        ctx.download(bo_prn, gprn.data(), gprn.size() * 4);
-        float max_inf = 0.0f, max_prn = 0.0f;
-        bool fin_ok = true;
-        for (size_t i = 0; i < gref.size(); ++i) {
-            if (!std::isfinite(ginf[i]) || !std::isfinite(gprn[i])) { fin_ok = false; break; }
-            max_inf = std::max(max_inf, std::fabs(ginf[i] - gref[i]));
-            max_prn = std::max(max_prn, std::fabs(gprn[i] - gref[i]));
-        }
-        bool ok = fin_ok && (max_inf < 2e-4f) && (max_prn < 5e-3f);
-        std::fprintf(stderr, "  fa2_v5_prune selftest (D=512 T=%u pos0=%u seq=%u): %s (inf_maxerr=%g prn9_maxerr=%g fin=%d)\n",
-                     T, pos0, seq, ok ? "PASS" : "FAIL", max_inf, max_prn, (int)fin_ok);
-        ctx.destroy_buffer(bq); ctx.destroy_buffer(bk); ctx.destroy_buffer(bv);
-        ctx.destroy_buffer(bo_ref); ctx.destroy_buffer(bo_inf); ctx.destroy_buffer(bo_prn);
-        return ok;
-    };
-    // Case 1: nblocks = 5 <= 34 (Phase 1 only, n_mid == 0; catches Phase 2 over-run bug)
-    bool ok1 = run_case(65u, 0u, 65u, false);
-    // Case 2: nblocks = 44 > 34 (Phase 1 + 10 Phase 2 middle blocks with both pruned & needle blocks)
-    bool ok2 = run_case(65u, 635u, 700u, true);
-    return ok1 && ok2;
-}
-
 static bool selftest_dflash_capture(VkCtx& ctx, Pipeline& pipe) {
     const uint32_t T = 3, H = 8, taps = 5, tap = 2;
     std::vector<float> src((size_t)T * H), dst((size_t)T * taps * H, -1.0f);
@@ -2331,7 +2249,7 @@ Model::~Model() {
                             &p_fa2_d256_online_v2, &p_fa2_d512_online_v2,
                             &p_fa2_d256_online_v3, &p_fa2_d512_online_v3,
                             &p_fa2_d256_online_v4, &p_fa2_d512_online_v4,
-                            &p_fa2_d256_online_v5, &p_fa2_d512_online_v5, &p_fa2_d512_online_v5_prune,
+                            &p_fa2_d256_online_v5, &p_fa2_d512_online_v5,
                             &p_gelu_mul, &p_gelu_mul_ple, &p_gelu_mul_quant_q8, &p_gelu_mul_quant_q4,
                             &p_add_rmsnorm_quant_q8, &p_add_rmsnorm_quant_q4,
                             &p_add_scale_rmsnorm_quant_q4, &p_add, &p_scale, &p_ple_combine,
@@ -2360,16 +2278,6 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     fa2_online_v3 = env_on("IRIS_FA2_ONLINE_V3");
     fa2_online_v4 = env_on("IRIS_FA2_ONLINE_V4");
     fa2_online_v5 = env_on("IRIS_FA2_ONLINE_V5");
-    fa2_block_prune_thresh = 0.0f;
-    if (const char* e = std::getenv("IRIS_FA2_BLOCK_PRUNE")) {
-        if (e[0] != '\0') {
-            char* end = nullptr;
-            float v = std::strtof(e, &end);
-            if (!end || *end != '\0' || !std::isfinite(v) || v < 0.0f)
-                throw std::runtime_error(std::string("invalid IRIS_FA2_BLOCK_PRUNE: ") + e);
-            fa2_block_prune_thresh = v; // 0 / 0.0 disables
-        }
-    }
     fuse_norm_add = env_on("IRIS_FUSE_NORM_ADD");
     fuse_preattn_quant = env_on("IRIS_FUSE_PREATTN_QUANT");
     fuse_interlayer = env_on("IRIS_FUSE_INTERLAYER");
@@ -3038,25 +2946,22 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_combine unavailable (%s)\n", e.what()); p_dec_attn_combine = Pipeline{}; }
     p_fa2_d256 = loadp("fa2_d256", 5, 32, true);
     p_fa2_d512 = loadp("fa2_d512", 5, 32, true);
-    if ((fa2_online || fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5 || fa2_block_prune_thresh > 0.0f) && !ref_attn && !ref_dec_attn) {
+    if ((fa2_online || fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5) && !ref_attn && !ref_dec_attn) {
         p_fa2_d256_online = loadp("fa2_d256_online", 4, 32, true);
         p_fa2_d512_online = loadp("fa2_d512_online", 4, 32, true);
-        if (fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5 || fa2_block_prune_thresh > 0.0f) {
+        if (fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5) {
             p_fa2_d256_online_v2 = loadp("fa2_d256_online_v2", 4, 32, true);
             p_fa2_d512_online_v2 = loadp("fa2_d512_online_v2", 4, 32, true);
-            if (fa2_online_v3 || fa2_online_v4 || fa2_online_v5 || fa2_block_prune_thresh > 0.0f) {
+            if (fa2_online_v3 || fa2_online_v4 || fa2_online_v5) {
                 p_fa2_d256_online_v3 = loadp("fa2_d256_online_v3", 4, 32, true);
                 p_fa2_d512_online_v3 = loadp("fa2_d512_online_v3", 4, 32, true);
                 if (fa2_online_v4) {
                     p_fa2_d256_online_v4 = loadp("fa2_d256_online_v4", 4, 32, true);
                     p_fa2_d512_online_v4 = loadp("fa2_d512_online_v4", 4, 32, true);
                 }
-                if (fa2_online_v5 || fa2_block_prune_thresh > 0.0f) {
+                if (fa2_online_v5) {
                     p_fa2_d256_online_v5 = loadp("fa2_d256_online_v5", 4, 32, true);
                     p_fa2_d512_online_v5 = loadp("fa2_d512_online_v5", 4, 32, true);
-                }
-                if (fa2_block_prune_thresh > 0.0f) {
-                    p_fa2_d512_online_v5_prune = loadp("fa2_d512_online_v5_prune", 4, 32, true);
                 }
             }
             bool ok_fa2v2 = selftest_fa2_online_v2(*ctx, p_fa2_d256_online, p_fa2_d512_online,
@@ -3087,12 +2992,6 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                 std::fprintf(stderr, "  fa2_online_v5 selftest %s (bit-exact vs IRIS_FA2_ONLINE_V3=1)\n",
                              ok_fa2v5 ? "PASS" : "FAIL");
                 if (!ok_fa2v5) throw std::runtime_error("fa2_online_v5 selftest failed");
-            }
-            if (fa2_block_prune_thresh > 0.0f) {
-                fa2_v5_prune_ok = selftest_fa2_v5_prune(*ctx, p_fa2_d512_online_v5, p_fa2_d512_online_v5_prune);
-                if (!fa2_v5_prune_ok) throw std::runtime_error("fa2_v5_prune selftest failed");
-                std::fprintf(stderr, "  IRIS_FA2_BLOCK_PRUNE=%.2f active (H7 exact-QK V/PV block pruning on full-attn D=512)\n",
-                             fa2_block_prune_thresh);
             }
             // Exclude selftest dispatches from IRIS_PROFILE kernel timings.
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
@@ -4752,14 +4651,6 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 throw std::runtime_error("FA2 kernels require n_heads==8, n_kv==2, D==(full?512:256)");
             uint32_t ntiles = ((uint32_t)cur_T + 3u) / 4u;
             if (fa2_online_now) {
-                const bool fa2_v5_prune_now = full && fa2_v5_prune_ok && fa2_block_prune_thresh > 0.0f && !fa2_prefill_off;
-                if (fa2_v5_prune_now) {
-                    PC_FA2OnlinePrune pfp{(uint32_t)cur_T, seq, (uint32_t)cur_pos0, 0u,
-                                          ntiles, 1.0f, kv_row_off_slot, fa2_block_prune_thresh};
-                    uint32_t ngroups = (ntiles + 3u) / 4u;
-                    cmd.dispatch(p_fa2_d512_online_v5_prune, {&b_q, &kv_k[src], &kv_v[src], &b_attn},
-                                 &pfp, sizeof(pfp), ngroups * (uint32_t)cfg.n_kv, 1, 1);
-                } else {
                 PC_FA2Online pf{(uint32_t)cur_T, seq, (uint32_t)cur_pos0, full ? 0u : (uint32_t)cfg.sliding_window,
                                 ntiles, 1.0f, kv_row_off_slot};
                 const bool fa2_v5_now = fa2_online_v5 && !fa2_prefill_off;
@@ -4774,7 +4665,6 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                                                               : ntiles;
                 cmd.dispatch(pfa, {&b_q, &kv_k[src], &kv_v[src], &b_attn}, &pf, sizeof(pf),
                              ngroups * (uint32_t)cfg.n_kv, 1, 1);
-                }
             } else {
                 PC_FA2 pf{(uint32_t)cur_T, seq, (uint32_t)cur_pos0, full ? 0u : (uint32_t)cfg.sliding_window,
                           ntiles, MAX_SEQ, 1.0f, kv_row_off_slot};
