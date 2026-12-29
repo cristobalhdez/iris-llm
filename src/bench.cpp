@@ -50,10 +50,36 @@ int main() {
         }
     }
 
+    struct IdleGuard {
+        VkCtx& ctx;
+        ~IdleGuard() { if (ctx.dev != VK_NULL_HANDLE) vkDeviceWaitIdle(ctx.dev); }
+    };
+    struct PipeGuard {
+        VkCtx& ctx;
+        Pipeline p{};
+        PipeGuard(VkCtx& c, Pipeline pp) : ctx(c), p(pp) {}
+        PipeGuard(const PipeGuard&) = delete;
+        PipeGuard& operator=(const PipeGuard&) = delete;
+        ~PipeGuard() { if (p.pipe != VK_NULL_HANDLE) ctx.destroy_pipeline(p); }
+    };
+    struct BufGuard {
+        VkCtx& ctx;
+        VkBuf b{};
+        BufGuard(VkCtx& c, VkBuf bb) : ctx(c), b(bb) {}
+        BufGuard(const BufGuard&) = delete;
+        BufGuard& operator=(const BufGuard&) = delete;
+        ~BufGuard() { if (b.buf != VK_NULL_HANDLE) ctx.destroy_buffer(b); }
+    };
+
     std::string sdir = std::string(IRIS_SHADER_DIR);
-    auto p_bw = ctx.create_pipeline(sdir + "/bench_bw.spv", 2);
-    auto p_dot = ctx.create_pipeline(sdir + "/bench_dot4.spv", 1);
-    auto p_fma = ctx.create_pipeline(sdir + "/bench_fma.spv", 1);
+    {
+    PipeGuard pg_bw{ctx, ctx.create_pipeline(sdir + "/bench_bw.spv", 2)};
+    PipeGuard pg_dot{ctx, ctx.create_pipeline(sdir + "/bench_dot4.spv", 1)};
+    PipeGuard pg_fma{ctx, ctx.create_pipeline(sdir + "/bench_fma.spv", 1)};
+    IdleGuard idle_guard{ctx};
+    Pipeline& p_bw = pg_bw.p;
+    Pipeline& p_dot = pg_dot.p;
+    Pipeline& p_fma = pg_fma.p;
 
     auto median_of = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
@@ -63,8 +89,10 @@ int main() {
     // ---- DRAM read bandwidth ----
     {
         const uint64_t bytes = 1024ull << 20;
-        VkBuf in = ctx.create_buffer(bytes, false);
-        VkBuf out = ctx.create_buffer(8ull << 20, false);
+        BufGuard g_in{ctx, ctx.create_buffer(bytes, false)};
+        BufGuard g_out{ctx, ctx.create_buffer(8ull << 20, false)};
+        VkBuf& in = g_in.b;
+        VkBuf& out = g_out.b;
         struct PCbw { uint32_t n4; uint32_t iters; };
         PCbw pc{(uint32_t)(bytes / 16), 1u};
         const uint32_t grid = 2048; // 2048*256 = 524288 threads
@@ -85,8 +113,6 @@ int main() {
             std::printf("BW   run %d: %.3f ms  %.2f GB/s\n", r, ms, v);
         }
         std::printf("BW   median %.2f GB/s (1 GiB read, grid=%u)\n", median_of(gbs), grid);
-        ctx.destroy_buffer(in);
-        ctx.destroy_buffer(out);
     }
 
     // ---- int8 dot4 compute peak ----
@@ -94,7 +120,8 @@ int main() {
         const uint32_t grid = 4096; // 1,048,576 threads
         const uint32_t threads = grid * 256u;
         const uint32_t iters = 2048u;
-        VkBuf out = ctx.create_buffer((uint64_t)threads * 4, false);
+        BufGuard g_out{ctx, ctx.create_buffer((uint64_t)threads * 4, false)};
+        VkBuf& out = g_out.b;
         struct PCd { uint32_t iters; };
         PCd pc{iters};
         auto run = [&]() {
@@ -115,7 +142,6 @@ int main() {
             std::printf("DOT4 run %d: %.3f ms  %.2f GMAC/s\n", r, ms, v);
         }
         std::printf("DOT4 median %.2f GMAC/s (threads=%u iters=%u 8 dot4/iter)\n", median_of(gm), threads, iters);
-        ctx.destroy_buffer(out);
     }
 
     // ---- fp32 FMA compute peak ----
@@ -123,7 +149,8 @@ int main() {
         const uint32_t grid = 4096;
         const uint32_t threads = grid * 256u;
         const uint32_t iters = 2048u;
-        VkBuf out = ctx.create_buffer((uint64_t)threads * 4, false);
+        BufGuard g_out{ctx, ctx.create_buffer((uint64_t)threads * 4, false)};
+        VkBuf& out = g_out.b;
         struct PCf { uint32_t iters; };
         PCf pc{iters};
         auto run = [&]() {
@@ -144,7 +171,6 @@ int main() {
             std::printf("FMA  run %d: %.3f ms  %.3f TFLOP/s\n", r, ms, v);
         }
         std::printf("FMA  median %.3f TFLOP/s (threads=%u iters=%u 8 fma/iter)\n", median_of(gf), threads, iters);
-        ctx.destroy_buffer(out);
     }
 
     // ---- cooperative-matrix int8 (16x16x16) compute peak ----
@@ -218,11 +244,7 @@ int main() {
         if (out.buf != VK_NULL_HANDLE) ctx.destroy_buffer(out);
         if (p32.pipe != VK_NULL_HANDLE) ctx.destroy_pipeline(p32);
     }
-
-    vkDeviceWaitIdle(ctx.dev);
-    ctx.destroy_pipeline(p_bw);
-    ctx.destroy_pipeline(p_dot);
-    ctx.destroy_pipeline(p_fma);
+    } // idle_guard waits for device idle before pg_fma/pg_dot/pg_bw destroy
     ctx.shutdown();
     return 0;
     } catch (const std::exception& e) {

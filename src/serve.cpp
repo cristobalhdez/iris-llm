@@ -13,9 +13,11 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -2314,6 +2316,26 @@ static bool env_on_greedy(const char* name) {
     return e && e[0] != '\0' && e[0] != '0';
 }
 
+static int parse_dflash_spec_nmax(int block_size, int max_t) {
+    int nmax = 4;
+    if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) {
+        if (e[0] != '\0') {
+            errno = 0;
+            char* end = nullptr;
+            long long v = std::strtoll(e, &end, 10);
+            if (std::isspace((unsigned char)e[0]) || errno != 0 || end == e || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+                std::fprintf(stderr, "WARN: IRIS_DFLASH_SPEC_NMAX='%s' invalid; using default 4\n", e);
+            } else {
+                nmax = (int)v;
+            }
+        }
+    }
+    int cap = std::min(block_size - 1, std::max(0, max_t - 1));
+    if (nmax < 0) nmax = 0;
+    if (nmax > cap) nmax = cap;
+    return nmax;
+}
+
 // ---------------------------------------------------------------------------
 // Opt-in continuous micro-batched decode (IRIS_SERVE_MICROBATCH=1).
 // B<=4 concurrent requests share one weight-read pass per decode step through
@@ -2897,10 +2919,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         emit_tok(id_last);
         if (g_stop) { gr.finish_reason = "stop"; stopped = true; }
 
-        int nmax = 4;
-        if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) nmax = std::atoi(e);
-        if (nmax < 0) nmax = 0;
-        if (nmax > (int)model.draft->block_size - 1) nmax = (int)model.draft->block_size - 1;
+        int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T);
         const int block_T = (int)model.draft->block_size;
         const bool spec_trace = env_on_greedy("IRIS_DFLASH_SPEC_TRACE");
         int cycles = 0, drafted_total = 0, accepted_total = 0;
@@ -3084,10 +3103,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         emit_tok(id_last);
         if (g_stop) { gr.finish_reason = "stop"; stopped = true; }
 
-        int nmax = 4;
-        if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) nmax = std::atoi(e);
-        if (nmax < 0) nmax = 0;
-        if (nmax > (int)model.draft->block_size - 1) nmax = (int)model.draft->block_size - 1;
+        int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T);
         const int block_T = (int)model.draft->block_size;
         const bool fast_cycle = env_on_greedy("IRIS_DFLASH_FAST_CYCLE")
             && !use_grammar
