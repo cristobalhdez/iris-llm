@@ -15,7 +15,9 @@ Baseline: `llama.cpp` Vulkan/RADV running `UD-Q4_K_XL` (commit `9c003a9`).
 
 | Workload | `llama.cpp` | **Iris-llm** | Speedup / Note |
 |---|---:|---:|---|
-| **Prefill 4k** (`IRIS_FAST=1 IRIS_FA2_ONLINE_V4=1 ... IRIS_PLE_WMMA=1`) | `875.89 t/s` | **`917.87 t/s`** | **`1.048×`** |
+| **Prefill 4k** (`nemotron-q4`, `+ IRIS_PREFILL_KV_SHARE_ELIDE=1`) | `875.89 t/s` | **`1,541.60 t/s`** | **`1.760×`** (`bitdiff=0` causal-cone elision) |
+| **Prefill 4k (Prod + DFlash)** (`nemotron-q4mix-s2`, `MAX_T=2048` + H1) | `875.89 t/s` | **`1,260.09 t/s`** | **`1.439×`** (`1.89×` vs `MAX_T=512`, `tau=5.000`) |
+| **Prefill 4k (42 dense layers)** (`IRIS_FAST=1 IRIS_FA2_ONLINE_V4=1 ...`) | `875.89 t/s` | **`917.87 t/s`** | **`1.048×`** |
 | **Base Decode P128** (`w.down_T` v2 sparse, `u05_d05`) | `21.59 t/s` | **`27.06 t/s`** | **`1.253×`** (`72.8%` `w.down_T` skip) |
 | **Base Decode P128** (dense exact, `16A+16B`) | `21.59 t/s` | **`24.03 t/s`** | **`1.113×`** (`bitdiff=0`) |
 | **DFlash Decode P128** (CLI greedy, `nmax=7`) | `46.00 t/s` | **`52.89 t/s`** | **`1.150×`** (up to `65.81 t/s` JSON) |
@@ -25,7 +27,7 @@ Baseline: `llama.cpp` Vulkan/RADV running `UD-Q4_K_XL` (commit `9c003a9`).
 
 On an 18-case real-schema structured output & tool-calling evaluation, `iris-serve` (`nemotron-q4mix-s2.iris` + lossless sampled DFlash + `json_schema`) scored **18/18** (`0` leaks, `0` errors) vs `llama-server` (`10/10` JSON, `7/10` role, `7/8` amount).
 
-Full historical logs and ablation details live in [`PROGRESS.md`](./PROGRESS.md) and [`docs/`](./docs/).
+Full historical logs, clean-window ablations, and the prefill roofline roadmap live in [`PROGRESS.md`](./PROGRESS.md), [`docs/PREFILL_BEYOND_917_ROADMAP.md`](./docs/PREFILL_BEYOND_917_ROADMAP.md), and [`docs/`](./docs/).
 
 ---
 
@@ -82,7 +84,8 @@ Prepare your `NVIDIA-Nemotron-3.5-Bolt-E4B` safetensors directory (and optional 
 ### 2. Run CLI inference (`iris-run`)
 ```bash
 IRIS_FAST=1 IRIS_FA2_ONLINE_V4=1 IRIS_Q4_PREFILL_TILED=1 \
-IRIS_USE_Q4_WMMA_BK64=1 IRIS_MAX_T=4608 \
+IRIS_USE_Q4_WMMA_BK64=1 IRIS_FUSE_GATE_UP_GELU=1 IRIS_PLE_WMMA=1 \
+IRIS_PREFILL_KV_SHARE_ELIDE=1 IRIS_MAX_T=4608 \
 ./build/iris-run \
   --model models/iris/nemotron-q4mix-s2.iris \
   --tokenizer /path/to/tokenizer.json \
@@ -117,7 +120,8 @@ curl -s http://127.0.0.1:18081/health
 | Flag | Purpose |
 |---|---|
 | `IRIS_FAST=1` | Recommended performance preset (respects explicit `=0` overrides) |
-| `IRIS_FA2_ONLINE_V4=1` | Fused 4-barrier FlashAttention-2 online kernel |
+| `IRIS_PREFILL_KV_SHARE_ELIDE=1` | Exact causal-cone dead-token elision in shared-KV layers `24..41` (`bitdiff=0`, **`1,541 t/s`** 4k Q4) |
+| `IRIS_FA2_ONLINE_V4=1` | Fused 4-barrier FlashAttention-2 online kernel (heavy-first LPT workgroup order) |
 | `IRIS_SPARSE_UP_GATE=1` / `IRIS_MLP_GATE_UP_FUSED=1` | Gate-predicated sparse `w.up` (optional `IRIS_SPARSE_UP_EPS`) |
 | `IRIS_SPARSE_DOWN_GATE=1` | Column-transposed sparse `w.down_T` v2 ordered bitmask |
 | `IRIS_DECODE_RING=1` | Two-slot overlapped command-buffer ring for `T=1` greedy decode |
