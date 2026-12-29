@@ -32,6 +32,7 @@ void main() {
         barrier();
     }
     float m = sh[0];
+    barrier();
     float sum = 0.0;
     for (uint i = start; i < end; i += 256u) sum += exp(s[base + i] - m);
     sh[tid] = sum;
@@ -40,8 +41,9 @@ void main() {
         if (tid < st) sh[tid] += sh[tid + st];
         barrier();
     }
-    float inv = 1.0 / sh[0];
+    float tot = sh[0];
+    float inv = (tot > 0.0 && !isinf(tot) && !isnan(tot)) ? (1.0 / tot) : 0.0;
     for (uint i = start; i < end; i += 256u) {
-        s[base + i] = exp(s[base + i] - m) * inv;
+        s[base + i] = (inv > 0.0) ? (exp(s[base + i] - m) * inv) : 0.0;
     }
 }
