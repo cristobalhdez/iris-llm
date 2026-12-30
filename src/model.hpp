@@ -124,6 +124,7 @@ public:
     bool q8_wmma_fast_scale = false;     // IRIS_Q8_WMMA_FAST_SCALE=1: E3b scale-only fast path in matmul_q8_wmma (default OFF)
     bool gpu_spec_sample = false;        // IRIS_GPU_SPEC_SAMPLE=1: opt-in fused GPU softcap + truncated-softmax rejection sampler (default OFF, fail-closed)
     bool fuse_gate_up_l2_quant = false;  // IRIS_FUSE_GATE_UP_L2_QUANT=1: E4 L2 last-arriver quantize inside gate_up_gelu_ring (default OFF)
+    bool fuse_verify_gate_up = false;    // IRIS_FUSE_VERIFY_GATE_UP=1: opt-in BM=16 BN=32 fused gate+up+gelu_l2q verify + BN=32 w.down (default OFF)
     bool fuzzy_prefix_enabled = false; // IRIS_SERVE_FUZZY_PREFIX=1: H8 opt-in controlled-approx 2-segment differential KV reuse (reuses shifted KV in [r_end, s_end) incl. full-attn & draft_kv; default OFF)
     int fuzzy_prefix_halo = 512;       // IRIS_SERVE_FUZZY_HALO: post-edit recompute halo (default cfg.sliding_window; raise to 1024 for full DFlash window)
     int fuzzy_prefix_tail = 64;        // IRIS_SERVE_FUZZY_TAIL: minimum trailing tokens recomputed in Segment 2
@@ -146,6 +147,8 @@ public:
     bool q4_gate_up_gelu_ok = false; // IRIS_FUSE_GATE_UP_GELU selftest
     bool q4_gate_up_gelu_ring_ok = false; // IRIS_Q4_LDS_RING=1 selftest
     bool q4_gate_up_gelu_l2q_ok = false; // IRIS_FUSE_GATE_UP_L2_QUANT=1 selftest
+    bool q4_wmma16_pf_bn32_ok = false;   // IRIS_FUSE_VERIFY_GATE_UP=1 BN=32 w.down selftest
+    bool q4_verify_gu_l2q_ok = false;    // IRIS_FUSE_VERIFY_GATE_UP=1 BM=16 BN=32 fused gate+up+gelu_l2q selftest
     bool q8_wmma_fast_scale_ok = false;  // IRIS_Q8_WMMA_FAST_SCALE=1 selftest
     bool f16_unpack_hw_ok = false;   // GPU 65,536-pattern unpackHalf2x16 == fp16_to_f32 selftest
     bool q4_wmma64_bn128_ok = false;
@@ -188,7 +191,7 @@ public:
     Pipeline p_argmax;
     Pipeline p_spec_row_stats, p_spec_reject; // IRIS_GPU_SPEC_SAMPLE=1 (opt-in, default OFF)
     Pipeline p_rope_rows, p_kv_store_rows; // micro-batch per-row pos RoPE + KV arena store
-    Pipeline p_quant_q8, p_quant_q4_act, p_fwht_quant_q4_act, p_fwht_rt, p_matmul_q3, p_matmul_q4, p_matmul_q4_sparse_up, p_matmul_q4_gate_up_sparse, p_gelu_mul_compact, p_matmul_q4_sparse_down, p_matmul_q4_wmma, p_matmul_q4_wmma_bk32, p_matmul_q4_wmma_bk64, p_matmul_q4_wmma_bk64_ring, p_matmul_q4_wmma_gate_up_gelu, p_matmul_q4_wmma_gate_up_gelu_ring, p_matmul_q4_wmma_gate_up_gelu_l2q, p_matmul_q4_wmma64, p_matmul_q4_wmma64_bn128, p_matmul_q4_wmma16, p_matmul_q4_wmma16_bn128, p_matmul_q4_wmma16_pf, p_matmul_q4_tbatch, p_matmul_q8_tbatch, p_f32_to_f16;
+    Pipeline p_quant_q8, p_quant_q4_act, p_fwht_quant_q4_act, p_fwht_rt, p_matmul_q3, p_matmul_q4, p_matmul_q4_sparse_up, p_matmul_q4_gate_up_sparse, p_gelu_mul_compact, p_matmul_q4_sparse_down, p_matmul_q4_wmma, p_matmul_q4_wmma_bk32, p_matmul_q4_wmma_bk64, p_matmul_q4_wmma_bk64_ring, p_matmul_q4_wmma_gate_up_gelu, p_matmul_q4_wmma_gate_up_gelu_ring, p_matmul_q4_wmma_gate_up_gelu_l2q, p_matmul_q4_wmma64, p_matmul_q4_wmma64_bn128, p_matmul_q4_wmma16, p_matmul_q4_wmma16_bn128, p_matmul_q4_wmma16_pf, p_matmul_q4_wmma16_pf_bn32, p_matmul_q4_wmma16_gate_up_gelu_l2q, p_matmul_q4_tbatch, p_matmul_q8_tbatch, p_f32_to_f16;
 
     // activations
     VkBuf b_ids, b_x, b_tmp, b_tmp2, b_y;

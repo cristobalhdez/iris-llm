@@ -698,6 +698,226 @@ static bool selftest_q4(VkCtx& ctx, Pipeline& pquant, Pipeline& pmm, bool wmma, 
     return ok;
 }
 
+// ---- IRIS_FUSE_VERIFY_GATE_UP selftests (opt-in, default OFF) ----
+// Bit-exact device-vs-device check of the BM=16 BN=32 prefetch kernel against the
+// already host-pinned matmul_q4_wmma16 (bitdiff=0 across T, IN, OUT incl. OUT tail).
+static bool selftest_q4_bn32(VkCtx& ctx, Pipeline& pquant, Pipeline& pbn32, Pipeline& pref, bool tiled) {
+    auto run_case = [&](int T, int IN, int OUT, float yscale) -> bool {
+        const int ng = IN / 128;
+        std::vector<float> Wf((size_t)OUT * IN), Xf((size_t)T * IN);
+        for (int o = 0; o < OUT; ++o)
+            for (int i = 0; i < IN; ++i)
+                Wf[(size_t)o * IN + i] = (((float)((i * 37 + o * 101 + 7) % 71)) - 35.0f) * 0.11f + 0.07f;
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < IN; ++i)
+                Xf[(size_t)t * IN + i] = std::sin((float)i * 0.13f + (float)t) * 2.0f + (float)(i % 7 - 3) * 0.2f;
+        uint64_t nib_row = (uint64_t)IN / 2;
+        uint64_t meta_stride = (((uint64_t)ng * 4u) + 15u) & ~15ull;
+        uint64_t tile_rows = tiled ? (((uint64_t)(OUT + 63) / 64ull) * 64ull) : (uint64_t)OUT;
+        uint64_t nib_total = tile_rows * nib_row;
+        uint64_t meta_total = (uint64_t)OUT * meta_stride;
+        std::vector<uint8_t> wplanes(nib_total + meta_total, 0);
+        std::vector<BlockQ4AffineG128> qrow;
+        for (int o = 0; o < OUT; ++o) {
+            qrow.clear();
+            quantize_q4_affine_g128_row(Wf.data() + (size_t)o * IN, IN, qrow);
+            for (int g = 0; g < ng; ++g) {
+                uint64_t noff = tiled ? q4_tiled_group_off((uint64_t)o, (uint64_t)g, (uint64_t)ng)
+                                      : ((uint64_t)o * nib_row + (uint64_t)g * 64ull);
+                std::memcpy(wplanes.data() + noff, qrow[g].qs, 64);
+                uint32_t mw = (uint32_t)qrow[g].s | ((uint32_t)qrow[g].m << 16);
+                std::memcpy(wplanes.data() + nib_total + (size_t)o * meta_stride + (size_t)g * 4, &mw, 4);
+            }
+        }
+        struct LocalBufGuard {
+            VkCtx* c;
+            VkBuf* b;
+            ~LocalBufGuard() { if (c && b) c->destroy_buffer(*b); }
+        };
+        VkBuf bw = ctx.create_buffer(wplanes.size(), true); LocalBufGuard g_w{&ctx, &bw};
+        VkBuf bx = ctx.create_buffer(Xf.size() * 4, true); LocalBufGuard g_x{&ctx, &bx};
+        VkBuf bqd = ctx.create_buffer((size_t)T * IN, true); LocalBufGuard g_qd{&ctx, &bqd};
+        VkBuf bqm = ctx.create_buffer((size_t)T * ng * 4, true); LocalBufGuard g_qm{&ctx, &bqm};
+        VkBuf by_ref = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_yr{&ctx, &by_ref};
+        VkBuf by_new = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_yn{&ctx, &by_new};
+        std::memcpy(bw.mapped, wplanes.data(), wplanes.size());
+        ctx.upload(bx, Xf.data(), Xf.size() * 4);
+        {
+            Cmd cmd(ctx);
+            PC_QuantQ4 pq{(uint32_t)T, (uint32_t)IN};
+            cmd.dispatch(pquant, {&bx, &bqd, &bqm}, &pq, sizeof(pq), (uint32_t)(T * ng), 1, 1);
+            PC_Q4 pc{(uint32_t)T, (uint32_t)IN, (uint32_t)OUT, yscale,
+                     (uint32_t)(nib_total / 4), (uint32_t)(meta_stride / 4), tiled ? 1u : 0u};
+            cmd.dispatch(pref, {&bw, &bw, &bqd, &bqm, &by_ref}, &pc, sizeof(pc),
+                         (uint32_t)((OUT + 63) / 64), (uint32_t)((T + 15) / 16), 1);
+            cmd.dispatch(pbn32, {&bw, &bw, &bqd, &bqm, &by_new}, &pc, sizeof(pc),
+                         (uint32_t)((OUT + 31) / 32), (uint32_t)((T + 15) / 16), 1);
+            cmd.submit_wait();
+        }
+        std::vector<float> gr((size_t)T * OUT), gnv((size_t)T * OUT);
+        ctx.download(by_ref, gr.data(), gr.size() * 4);
+        ctx.download(by_new, gnv.data(), gnv.size() * 4);
+        int bitdiff = 0;
+        float maxerr = 0.0f;
+        for (size_t i = 0; i < gr.size(); ++i) {
+            uint32_t a, b;
+            std::memcpy(&a, &gr[i], 4);
+            std::memcpy(&b, &gnv[i], 4);
+            if (a != b) {
+                ++bitdiff;
+                float e = std::fabs(gr[i] - gnv[i]);
+                if (e > maxerr) maxerr = e;
+            }
+        }
+        std::fprintf(stderr, "  q4 wmma16_pf_bn32 vs wmma16 selftest (T=%d IN=%d OUT=%d yscale=%.2f %s): %s (bitdiff=%d maxerr=%g)\n",
+                     T, IN, OUT, yscale, tiled ? "tiled" : "rowmajor",
+                     bitdiff == 0 ? "PASS" : "FAIL", bitdiff, maxerr);
+        return bitdiff == 0;
+    };
+    bool ok = true;
+    ok = run_case(2, 256, 64, 1.0f) && ok;
+    ok = run_case(5, 256, 37, 0.75f) && ok;
+    ok = run_case(8, 2560, 256, 1.0f) && ok;
+    ok = run_case(16, 512, 37, 1.0f) && ok;
+    return ok;
+}
+
+// Bit-exact check of the BM=16 BN=32 fused verify gate+up+gelu+L2-quant kernel (y, QD, QM, CNT)
+// against unfused matmul_q4_wmma16 (w.gate, w.up) + gelu_mul_quant_q4 (write_yf=1).
+static bool selftest_verify_gate_up_l2q(VkCtx& ctx, Pipeline& pquant, Pipeline& pfuse_v,
+                                        Pipeline& pmm16, Pipeline& pgeluq4, VkBuf& tab, bool tiled) {
+    const int IN = 256, OUT = 256;
+    const int ng_in = IN / 128;
+    const int ng_out = OUT / 128;
+    auto build_w = [&](int seed, std::vector<uint8_t>& wplanes, uint64_t& nib_total, uint64_t& meta_stride) {
+        uint64_t nib_row = (uint64_t)IN / 2;
+        meta_stride = (((uint64_t)ng_in * 4u) + 15u) & ~15ull;
+        uint64_t tile_rows = tiled ? (((uint64_t)(OUT + 63) / 64ull) * 64ull) : (uint64_t)OUT;
+        nib_total = tile_rows * nib_row;
+        uint64_t meta_total = (uint64_t)OUT * meta_stride;
+        wplanes.assign(nib_total + meta_total, 0);
+        std::vector<float> Wf((size_t)OUT * IN);
+        for (int o = 0; o < OUT; ++o)
+            for (int i = 0; i < IN; ++i) {
+                int idx = o * IN + i;
+                Wf[(size_t)idx] = (((float)((idx * 37 + seed * 101 + 13) % 199)) - 99.0f) * 0.013f;
+            }
+        std::vector<BlockQ4AffineG128> qrow;
+        for (int o = 0; o < OUT; ++o) {
+            qrow.clear();
+            quantize_q4_affine_g128_row(Wf.data() + (size_t)o * IN, IN, qrow);
+            for (int g = 0; g < ng_in; ++g) {
+                uint64_t noff = tiled ? q4_tiled_group_off((uint64_t)o, (uint64_t)g, (uint64_t)ng_in)
+                                      : ((uint64_t)o * nib_row + (uint64_t)g * 64ull);
+                std::memcpy(wplanes.data() + noff, qrow[g].qs, 64);
+                uint32_t mw = (uint32_t)qrow[g].s | ((uint32_t)qrow[g].m << 16);
+                std::memcpy(wplanes.data() + nib_total + (size_t)o * meta_stride + (size_t)g * 4, &mw, 4);
+            }
+        }
+    };
+    std::vector<uint8_t> wg, wu;
+    uint64_t nib_g = 0, nib_u = 0, ms_g = 0, ms_u = 0;
+    build_w(3, wg, nib_g, ms_g);
+    build_w(4, wu, nib_u, ms_u);
+    struct LocalBufGuard {
+        VkCtx* c;
+        VkBuf* b;
+        ~LocalBufGuard() { if (c && b) c->destroy_buffer(*b); }
+    };
+    VkBuf bwg = ctx.create_buffer(wg.size(), true); LocalBufGuard g_wg{&ctx, &bwg};
+    VkBuf bwu = ctx.create_buffer(wu.size(), true); LocalBufGuard g_wu{&ctx, &bwu};
+    std::memcpy(bwg.mapped, wg.data(), wg.size());
+    std::memcpy(bwu.mapped, wu.data(), wu.size());
+    bool ok_all = true;
+    const int Ts[5] = {2, 5, 8, 15, 16};
+    const float ys[2] = {1.0f, 0.75f};
+    for (int yi = 0; yi < 2; ++yi) {
+        for (int ti = 0; ti < 5; ++ti) {
+            const int T = Ts[ti];
+            const float yscale = ys[yi];
+            std::vector<float> Xf((size_t)T * IN);
+            for (int t = 0; t < T; ++t)
+                for (int i = 0; i < IN; ++i) {
+                    int idx = t * IN + i;
+                    // Row 1 all-zero exercises the amax == 0.0 quantization path.
+                    Xf[(size_t)idx] = (t == 1) ? 0.0f
+                        : (std::sin((float)idx * 0.067f + 0.2f) * 1.9f + (float)((idx * 17) % 19 - 9) * 0.04f);
+                }
+            const size_t cnt_words = (size_t)ng_out;
+            VkBuf bx = ctx.create_buffer(Xf.size() * 4, true); LocalBufGuard g_x{&ctx, &bx};
+            VkBuf bqd_in = ctx.create_buffer((size_t)T * IN, true); LocalBufGuard g_qdi{&ctx, &bqd_in};
+            VkBuf bqm_in = ctx.create_buffer((size_t)T * ng_in * 4, true); LocalBufGuard g_qmi{&ctx, &bqm_in};
+            VkBuf by_new = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_yn{&ctx, &by_new};
+            VkBuf bqd_new = ctx.create_buffer((size_t)T * OUT, true); LocalBufGuard g_qdn{&ctx, &bqd_new};
+            VkBuf bqm_new = ctx.create_buffer((size_t)T * ng_out * 4, true); LocalBufGuard g_qmn{&ctx, &bqm_new};
+            VkBuf bcnt = ctx.create_buffer(cnt_words * 4, true); LocalBufGuard g_cnt{&ctx, &bcnt};
+            VkBuf by_ref = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_yr{&ctx, &by_ref};
+            VkBuf bg_ref = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_gr{&ctx, &bg_ref};
+            VkBuf bu_ref = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_ur{&ctx, &bu_ref};
+            VkBuf bqd_ref = ctx.create_buffer((size_t)T * OUT, true); LocalBufGuard g_qdr{&ctx, &bqd_ref};
+            VkBuf bqm_ref = ctx.create_buffer((size_t)T * ng_out * 4, true); LocalBufGuard g_qmr{&ctx, &bqm_ref};
+            std::memset(bcnt.mapped, 0, bcnt.bytes);
+            std::memset(by_new.mapped, 0x55, by_new.bytes);
+            std::memset(bqd_new.mapped, 0x55, bqd_new.bytes);
+            std::memset(bqm_new.mapped, 0x55, bqm_new.bytes);
+            ctx.upload(bx, Xf.data(), Xf.size() * 4);
+            {
+                Cmd cmd(ctx);
+                PC_QuantQ4 pq_in{(uint32_t)T, (uint32_t)IN};
+                cmd.dispatch(pquant, {&bx, &bqd_in, &bqm_in}, &pq_in, sizeof(pq_in), (uint32_t)(T * ng_in), 1, 1);
+                PC_GateUpGelu pg{(uint32_t)T, (uint32_t)IN, (uint32_t)OUT, yscale,
+                                 (uint32_t)(nib_g / 4), (uint32_t)(nib_u / 4), (uint32_t)(ms_g / 4),
+                                 tiled ? 1u : 0u};
+                // Dispatch twice back-to-back to verify the 4-WG arrival counter self-resets.
+                cmd.dispatch(pfuse_v, {&bwg, &bwg, &bwu, &bwu, &bqd_in, &bqm_in, &by_new, &tab, &bqd_new, &bqm_new, &bcnt},
+                             &pg, sizeof(pg), (uint32_t)((OUT + 31) / 32), (uint32_t)((T + 15) / 16), 1, true);
+                cmd.dispatch(pfuse_v, {&bwg, &bwg, &bwu, &bwu, &bqd_in, &bqm_in, &by_new, &tab, &bqd_new, &bqm_new, &bcnt},
+                             &pg, sizeof(pg), (uint32_t)((OUT + 31) / 32), (uint32_t)((T + 15) / 16), 1, true);
+                PC_Q4 pcg{(uint32_t)T, (uint32_t)IN, (uint32_t)OUT, yscale,
+                          (uint32_t)(nib_g / 4), (uint32_t)(ms_g / 4), tiled ? 1u : 0u};
+                cmd.dispatch(pmm16, {&bwg, &bwg, &bqd_in, &bqm_in, &bg_ref}, &pcg, sizeof(pcg),
+                             (uint32_t)((OUT + 63) / 64), (uint32_t)((T + 15) / 16), 1, true);
+                PC_Q4 pcu = pcg;
+                pcu.meta_w_off = (uint32_t)(nib_u / 4);
+                pcu.meta_stride_w = (uint32_t)(ms_u / 4);
+                cmd.dispatch(pmm16, {&bwu, &bwu, &bqd_in, &bqm_in, &bu_ref}, &pcu, sizeof(pcu),
+                             (uint32_t)((OUT + 63) / 64), (uint32_t)((T + 15) / 16), 1, true);
+                PC_GeluQ4 pgq{(uint32_t)T, (uint32_t)OUT, 1u};
+                cmd.dispatch(pgeluq4, {&bg_ref, &bu_ref, &tab, &bqd_ref, &bqm_ref, &by_ref},
+                             &pgq, sizeof(pgq), (uint32_t)(T * ng_out), 1, 1, true);
+                cmd.submit_wait();
+            }
+            std::vector<float> yn((size_t)T * OUT), yr((size_t)T * OUT);
+            std::vector<uint8_t> qdn((size_t)T * OUT), qdr((size_t)T * OUT);
+            std::vector<uint32_t> qmn((size_t)T * ng_out), qmr((size_t)T * ng_out);
+            std::vector<uint32_t> cnt_out(cnt_words);
+            ctx.download(by_new, yn.data(), yn.size() * 4);
+            ctx.download(by_ref, yr.data(), yr.size() * 4);
+            ctx.download(bqd_new, qdn.data(), qdn.size());
+            ctx.download(bqd_ref, qdr.data(), qdr.size());
+            ctx.download(bqm_new, qmn.data(), qmn.size() * 4);
+            ctx.download(bqm_ref, qmr.data(), qmr.size() * 4);
+            ctx.download(bcnt, cnt_out.data(), cnt_out.size() * 4);
+            int by_bad = 0, qd_bad = 0, qm_bad = 0, cnt_bad = 0;
+            for (size_t i = 0; i < yn.size(); ++i) {
+                uint32_t a, b;
+                std::memcpy(&a, &yn[i], 4);
+                std::memcpy(&b, &yr[i], 4);
+                if (a != b) ++by_bad;
+            }
+            for (size_t i = 0; i < qdn.size(); ++i) if (qdn[i] != qdr[i]) ++qd_bad;
+            for (size_t i = 0; i < qmn.size(); ++i) if (qmn[i] != qmr[i]) ++qm_bad;
+            for (size_t i = 0; i < cnt_out.size(); ++i) if (cnt_out[i] != 0u) ++cnt_bad;
+            bool ok = (by_bad == 0 && qd_bad == 0 && qm_bad == 0 && cnt_bad == 0);
+            std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q selftest (T=%d IN=%d OUT=%d yscale=%.2f %s): %s (y=%d qd=%d qm=%d cnt=%d)\n",
+                         T, IN, OUT, yscale, tiled ? "tiled" : "rowmajor",
+                         ok ? "PASS" : "FAIL", by_bad, qd_bad, qm_bad, cnt_bad);
+            ok_all = ok_all && ok;
+        }
+    }
+    return ok_all;
+}
+
 // ---- IRIS_FWHT_Q3 selftests (opt-in, fail-closed) ----
 // selftest_fwht: GPU fwht_rt.comp applies the shared 128-butterfly twice at
 // FWHT_SCALE_A (0.0625) — exact fp32 arithmetic gives Y = X/2 bit-exactly on dyadic
@@ -2701,6 +2921,7 @@ Model::~Model() {
                             &p_matmul_q4_wmma_gate_up_gelu_ring, &p_matmul_q4_wmma_gate_up_gelu_l2q, &p_matmul_q4_wmma64,
                             &p_matmul_q4_wmma64_bn128, &p_matmul_q4_wmma16,
                             &p_matmul_q4_wmma16_bn128, &p_matmul_q4_wmma16_pf,
+                            &p_matmul_q4_wmma16_pf_bn32, &p_matmul_q4_wmma16_gate_up_gelu_l2q,
                             &p_matmul_q4_tbatch, &p_matmul_q8_tbatch, &p_f32_to_f16}) dp(*p);
     } else if (draft) {
         draft->ctx = nullptr;
@@ -2730,6 +2951,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     q8_wmma_fast_scale = env_on("IRIS_Q8_WMMA_FAST_SCALE");
     fuse_gate_up_l2_quant = env_on("IRIS_FUSE_GATE_UP_L2_QUANT");
     gpu_spec_sample = env_on("IRIS_GPU_SPEC_SAMPLE");
+    fuse_verify_gate_up = env_on("IRIS_FUSE_VERIFY_GATE_UP");
     fuzzy_prefix_enabled = env_on("IRIS_SERVE_FUZZY_PREFIX");
     fuse_gate_up_gelu = env_on("IRIS_FUSE_GATE_UP_GELU");
     if (const char* e = std::getenv("IRIS_Q4_BK32_SWIZZLE")) {
@@ -2773,6 +2995,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         std::fprintf(stderr, "  IRIS_Q8_WMMA_FAST_SCALE=1 requested (E3b 4-lane hardware scale unpack in matmul_q8_wmma)\n");
     if (fuse_gate_up_l2_quant)
         std::fprintf(stderr, "  IRIS_FUSE_GATE_UP_L2_QUANT=1 requested (E4 L2 last-arriver quantize inside gate_up_gelu_ring)\n");
+    if (fuse_verify_gate_up)
+        std::fprintf(stderr, "  IRIS_FUSE_VERIFY_GATE_UP=1 requested (BM=16 BN=32 fused gate+up+gelu_l2q verify + BN=32 w.down)\n");
     fast_draft_norm = env_on("IRIS_DFLASH_FAST_DRAFT_NORM") || fuse_norm_add;
     fast_barriers = env_on("IRIS_FAST_BARRIERS");
     // IRIS_SPARSE_UP_GATE=1: gate-predicated sparse-UP decode GEMV (default OFF).
@@ -3676,7 +3900,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             p_matmul_q4_wmma_bk32 = Pipeline{};
         }
     }
-    if (q4_lds_ring || q8_wmma_fast_scale || fuse_gate_up_l2_quant) {
+    if (q4_lds_ring || q8_wmma_fast_scale || fuse_gate_up_l2_quant || fuse_verify_gate_up) {
         try {
             f16_unpack_hw_ok = selftest_f16_unpack(*ctx, shader_dir + "/f16_unpack_check.spv");
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
@@ -3688,6 +3912,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             q4_lds_ring = false;
             q8_wmma_fast_scale = false;
             fuse_gate_up_l2_quant = false;
+            fuse_verify_gate_up = false;
         }
     }
     if (q8_wmma_fast_scale && f16_unpack_hw_ok) {
@@ -3763,6 +3988,20 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "  q4 wmma16 bn128 pipeline unavailable (%s)\n", e.what());
         p_matmul_q4_wmma16_bn128 = Pipeline{};
+    }
+    if (fuse_verify_gate_up && f16_unpack_hw_ok) {
+        try {
+            p_matmul_q4_wmma16_pf_bn32 = loadp("matmul_q4_wmma16_pf_bn32", 5, 32, true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  q4 wmma16 pf bn32 pipeline unavailable (%s)\n", e.what());
+            ctx->destroy_pipeline(p_matmul_q4_wmma16_pf_bn32);
+        }
+        try {
+            p_matmul_q4_wmma16_gate_up_gelu_l2q = loadp("matmul_q4_wmma16_gate_up_gelu_l2q", 11, 32, true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q pipeline unavailable (%s)\n", e.what());
+            ctx->destroy_pipeline(p_matmul_q4_wmma16_gate_up_gelu_l2q);
+        }
     }
     try {
         p_matmul_q4_wmma16_pf = loadp("matmul_q4_wmma16_pf", 5, 32, true);
@@ -4159,7 +4398,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             B += t * cfg.n_heads * dmax_est * c4;                                         // b_attn
             B += (unsigned __int128)((ref_attn || ref_dec_attn) ? (uint64_t)Tt : 1ull) * cfg.n_heads * MAX_SEQ * c4; // b_scores
             B += t * cfg.intermediate * c4 * 3;                                           // b_gate, b_up, b_mlp
-            if (fuse_gate_up_l2_quant) {
+            if (fuse_gate_up_l2_quant || fuse_verify_gate_up) {
                 unsigned __int128 cn = ((t + 127) / 128) * (((unsigned __int128)cfg.intermediate + 127) / 128);
                 B += (cn ? cn : (unsigned __int128)1) * c4;                               // b_gu_l2q_cnt
             }
@@ -4356,6 +4595,41 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             q4_gate_up_gelu_ok = false;
         }
     }
+    if (fuse_verify_gate_up && f16_unpack_hw_ok) {
+        if (p_matmul_q4_wmma16_pf_bn32.pipe != VK_NULL_HANDLE && q4_wmma16_ok &&
+            p_matmul_q4_wmma16.pipe != VK_NULL_HANDLE && p_quant_q4_act.pipe != VK_NULL_HANDLE) {
+            bool oktt = selftest_q4_bn32(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_pf_bn32,
+                                         p_matmul_q4_wmma16, true);
+            bool okrr = selftest_q4_bn32(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_pf_bn32,
+                                         p_matmul_q4_wmma16, false);
+            q4_wmma16_pf_bn32_ok = oktt && okrr;
+            std::fprintf(stderr, "  q4 wmma16_pf_bn32 selftest %s (tiled %s / rowmajor %s); dispatch %s\n",
+                         q4_wmma16_pf_bn32_ok ? "PASS" : "FAIL", oktt ? "PASS" : "FAIL", okrr ? "PASS" : "FAIL",
+                         q4_wmma16_pf_bn32_ok ? "enabled" : "disabled");
+            if (!q4_wmma16_pf_bn32_ok) ctx->destroy_pipeline(p_matmul_q4_wmma16_pf_bn32);
+        } else {
+            std::fprintf(stderr, "  IRIS_FUSE_VERIFY_GATE_UP=1: BN=32 verify pipeline/prerequisites unavailable; disabled\n");
+            q4_wmma16_pf_bn32_ok = false;
+        }
+        if (p_matmul_q4_wmma16_gate_up_gelu_l2q.pipe != VK_NULL_HANDLE && q4_wmma16_ok &&
+            p_matmul_q4_wmma16.pipe != VK_NULL_HANDLE &&
+            p_gelu_mul_quant_q4.pipe != VK_NULL_HANDLE && p_quant_q4_act.pipe != VK_NULL_HANDLE &&
+            b_gu_l2q_cnt.buf != VK_NULL_HANDLE) {
+            bool oktv = selftest_verify_gate_up_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_gate_up_gelu_l2q,
+                                                    p_matmul_q4_wmma16, p_gelu_mul_quant_q4, b_gelu_table, true);
+            bool okrv = selftest_verify_gate_up_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_gate_up_gelu_l2q,
+                                                    p_matmul_q4_wmma16, p_gelu_mul_quant_q4, b_gelu_table, false);
+            q4_verify_gu_l2q_ok = oktv && okrv;
+            std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q selftest %s (tiled %s / rowmajor %s); dispatch %s\n",
+                         q4_verify_gu_l2q_ok ? "PASS" : "FAIL", oktv ? "PASS" : "FAIL", okrv ? "PASS" : "FAIL",
+                         q4_verify_gu_l2q_ok ? "enabled" : "disabled");
+            if (!q4_verify_gu_l2q_ok) ctx->destroy_pipeline(p_matmul_q4_wmma16_gate_up_gelu_l2q);
+        } else {
+            std::fprintf(stderr, "  IRIS_FUSE_VERIFY_GATE_UP=1: fused verify gate+up pipeline/prerequisites unavailable; disabled\n");
+            q4_verify_gu_l2q_ok = false;
+        }
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
+    }
     {
         uint64_t total_budget = 0, total_used = 0;
         for (uint32_t h = 0; h < ctx->memprops.memoryHeapCount; ++h) {
@@ -4391,7 +4665,7 @@ void Model::allocate_activations() {
     b_gate = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_gate"), 4);
     b_up = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_up"), 4);
     b_mlp = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_mlp"), 4);
-    if (fuse_gate_up_l2_quant) {
+    if (fuse_gate_up_l2_quant || fuse_verify_gate_up) {
         uint64_t cnt_n = (((uint64_t)MAX_T + 127ull) / 128ull) * (((uint64_t)cfg.intermediate + 127ull) / 128ull);
         b_gu_l2q_cnt = mk(std::max<uint64_t>(cnt_n, 1ull), 4);
         if (b_gu_l2q_cnt.mapped && b_gu_l2q_cnt.bytes) std::memset(b_gu_l2q_cnt.mapped, 0, b_gu_l2q_cnt.bytes);
@@ -4682,6 +4956,14 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                     return;
                 }
                 if (tin <= 16u) {
+                    // IRIS_FUSE_VERIFY_GATE_UP=1: BM=16 BN=32 prefetch verify GEMV/GEMM (halves BN ->
+                    // 80 WGs instead of 40 for w.down on 12 CUs, cutting the 4th-wave idle tail).
+                    // Gate/up keep their own route (gate_up=true).
+                    if (fuse_verify_gate_up && q4_wmma16_pf_bn32_ok && f16_unpack_hw_ok && !gate_up) {
+                        cmd.dispatch(p_matmul_q4_wmma16_pf_bn32, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 31u) / 32u, (tin + 15u) / 16u, 1, sync);
+                        apply_side(W, X, tin, in, out, Y);
+                        return;
+                    }
                     bool use_pf = (!gate_up) && (tin <= 8u) && q4_tiled_pf_policy_auto && q4_wmma16_pf_tiled_ok;
                     if (use_pf) {
                         cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
@@ -5467,6 +5749,16 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             (w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 ||
              w.down->ir_dtype == (uint32_t)DType::Q8_0);
         bool fuse_gu_l2q_done = false;
+        const uint64_t l2q_cnt_need_v = (uint64_t)(inter / Q4_GROUP) * 4ull;
+        const bool fuse_gu_verify_now = !fuse_gu_now && fuse_verify_gate_up && q4_verify_gu_l2q_ok &&
+            f16_unpack_hw_ok && fuse_gu_dtype && cur_T >= 2 && cur_T <= 16 && dump_dir.empty() &&
+            (H % 128u) == 0u && (inter % 128u) == 0u && w.down &&
+            w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 && !w.down->out8 &&
+            p_matmul_q4_wmma16_gate_up_gelu_l2q.pipe != VK_NULL_HANDLE &&
+            b_gu_l2q_cnt.buf != VK_NULL_HANDLE && b_gu_l2q_cnt.bytes >= l2q_cnt_need_v &&
+            b_gate.bytes >= (uint64_t)cur_T * (uint64_t)inter &&
+            b_up.bytes >= (uint64_t)cur_T * (uint64_t)(inter / Q4_GROUP) * 4ull;
+        bool fuse_gu_verify_done = false;
         if (fuse_gu_now) {
             PC_GateUpGelu pg{(uint32_t)cur_T, H, inter, 1.0f,
                              (uint32_t)(w.gate->q4_meta_off / 4),
@@ -5495,6 +5787,19 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                              {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_mlp, &b_gelu_table},
                              &pg, sizeof(pg), (inter + 31u) / 32u, ((uint32_t)cur_T + 127u) / 128u, 1, true);
             }
+        } else if (fuse_gu_verify_now) {
+            // IRIS_FUSE_VERIFY_GATE_UP=1: BM=16 BN=32 fused gate+up+gelu+L2-q4 (gm=0 only, T<=16).
+            // Writes coherent f32 b_mlp (unused by down when overrides are passed) + disjoint
+            // b_gate (QD) / b_up (QM), the same RAW/WAR-free pattern as the E4 prefill dispatch.
+            PC_GateUpGelu pg{(uint32_t)cur_T, H, inter, 1.0f,
+                             (uint32_t)(w.gate->q4_meta_off / 4),
+                             (uint32_t)(w.up->q4_meta_off / 4),
+                             (uint32_t)(w.gate->q4_meta_stride / 4),
+                             w.gate->q4_tiled ? 1u : 0u};
+            cmd.dispatch(p_matmul_q4_wmma16_gate_up_gelu_l2q,
+                         {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_mlp, &b_gelu_table, &b_gate, &b_up, &b_gu_l2q_cnt},
+                         &pg, sizeof(pg), (inter + 31u) / 32u, (uint32_t)(cur_T + 15) / 16u, 1, true);
+            fuse_gu_verify_done = true;
         } else {
         const bool gu_fused_dtype = w.gate && w.up &&
             w.gate->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
@@ -5551,6 +5856,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                              {w.down_T, w.down_T, &b_mlp, &b_sd_mask, &b_tmp, &b_sparse_down_stats},
                              &psd, sizeof(psd), H / 128u, 1, 1);
                 ++q4_ct_sparse_down;
+            } else if (fuse_gu_verify_done) {
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true, true, false, false, &b_gate, &b_up);
             } else if (fuse_gu_l2q_done) {
                 mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true, true, false, false, &b_gate, &b_up);
             } else if (fuse_gu_now && can_fuse && w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
