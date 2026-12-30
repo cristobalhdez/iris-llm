@@ -166,6 +166,9 @@ public:
     bool q8_wmma16_ok = false;
     bool wmma16_lmhead = false; // route Q8 verify lm_head (cn 2..16) to p_matmul_q8_wmma16
     bool dec_attn_ok = false;
+    bool batch_verify_attn = false;     // IRIS_BATCH_VERIFY_ATTN=1: single-KV-read batched split-K verify attn + draft_attn_d128_v2 (opt-in, default OFF)
+    bool batch_verify_attn_ok = false;  // decode_attn_tbatch selftest status (bit-exact vs serial decode_attn + combine)
+    bool draft_attn_v2_ok = false;      // draft_attn_d128_v2 selftest status (bit-exact vs draft_attn_d128)
     bool dflash_enabled = false;
     std::unique_ptr<DraftModel> draft;
     TopW top;
@@ -173,6 +176,7 @@ public:
 
     Pipeline p_matmul_q8, p_matmul_q8t, p_matmul_q8_tiled, p_matmul_q8_wmma, p_matmul_q8_wmma_fast_scale, p_matmul_q8_wmma16, p_matmul_f32, p_matmul_f32_tiled, p_matmul_f32_wmma_f16, p_matmul_f32_tbatch, p_rmsnorm, p_embed, p_embed_q4, p_rope;
     Pipeline p_attn_scores, p_softmax, p_attn_value, p_dec_attn_d256, p_dec_attn_d512, p_dec_attn_combine;
+    Pipeline p_dec_attn_tbatch_d256, p_dec_attn_tbatch_d512, p_dec_attn_combine_tbatch;
     Pipeline p_fa2_d256, p_fa2_d512;
     Pipeline p_fa2_d256_online, p_fa2_d512_online;
     Pipeline p_fa2_d256_online_v2, p_fa2_d512_online_v2;
@@ -185,7 +189,7 @@ public:
     Pipeline p_qkv_norm_rope_kv16;
     Pipeline p_kv_rope_shift_f16;
     Pipeline p_rmsnorm_add_quant_q4;
-    Pipeline p_dflash_capture, p_draft_attn, p_silu_mul_quant_q8;
+    Pipeline p_dflash_capture, p_draft_attn, p_draft_attn_d128_v2, p_silu_mul_quant_q8;
     Pipeline p_gather_cols;
     Pipeline p_q4_side_apply;
     Pipeline p_argmax;

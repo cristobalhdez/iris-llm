@@ -1,0 +1,120 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// DFlash draft non-causal SWA attention, token-tile batched variant (T <= 8).
+// WG = 128 (4 wave32 = the 4 GQA query heads of one kv head); each lane holds 4 query
+// tokens (vec4 q[4] / acc[4]) for the same 4 dims, so every context/noise K/V row is
+// loaded once per wave (4 tokens in registers) and reused by the 4 GQA waves through
+// vL1D (16x reuse) using uvec2 64-bit loads + hardware unpackHalf2x16.
+// Per-token p_lo = max(ctx_min, qpos+1 > swa ? qpos+1 - swa : 0) and the exact update
+// order of draft_attn_d128.comp are preserved (context keys ascending p, then noise
+// keys kt=0..T-1, alpha = exp(m - mn)) -> bitdiff=0 per token.
+// Grid: (NKV * ceil(T/4), 1, 1).
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Qb { vec4 q4[]; };     // [T,NH,D/4] f32
+layout(std430, binding = 1) readonly buffer CK { uvec2 ck2[]; };   // f16 [seq, NKV, D]
+layout(std430, binding = 2) readonly buffer CV { uvec2 cv2[]; };   // f16 [seq, NKV, D]
+layout(std430, binding = 3) readonly buffer NK { vec4 nk[]; };     // [T, NKV, D/4] f32 noise K
+layout(std430, binding = 4) readonly buffer NV { vec4 nv[]; };     // [T, NKV, D/4] f32 noise V
+layout(std430, binding = 5) writeonly buffer Ob { vec4 o4[]; };    // [T, NH, D/4] f32
+layout(push_constant) uniform PC {
+    uint T; uint NH; uint NKV; uint seq_ctx; uint pos0; uint swa; float scale; uint ctx_min;
+} pc;
+const uint D = 128u;
+const uint D4 = 32u;
+const uint NT = 4u;
+
+float dot4_sub(vec4 a, vec4 b) {
+    float s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 16u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 8u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 4u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 2u));
+    s += subgroupShuffle(s, (gl_SubgroupInvocationID ^ 1u));
+    return s;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint gqa = pc.NH / pc.NKV;
+    if (wave >= gqa) return;
+    uint wg = gl_WorkGroupID.x;
+    uint kh = wg % pc.NKV;
+    uint tile = wg / pc.NKV;
+    uint h = kh * gqa + wave;
+    uint t0 = tile * NT;
+
+    vec4 qv[NT];
+    vec4 acc[NT];
+    float m[NT];
+    float l[NT];
+    uint plo[NT];
+    uint valid[NT];
+    uint p_lo_min = 0xFFFFFFFFu;
+    [[unroll]] for (uint i = 0u; i < NT; ++i) {
+        uint t = t0 + i;
+        uint ok = (t < pc.T) ? 1u : 0u;
+        valid[i] = ok;
+        qv[i] = vec4(0.0);
+        acc[i] = vec4(0.0);
+        m[i] = -1e30f;
+        l[i] = 0.0f;
+        plo[i] = 0xFFFFFFFFu;
+        if (ok != 0u) {
+            uint qpos = pc.pos0 + t;
+            uint p_lo = 0u;
+            if (qpos + 1u > pc.swa) p_lo = qpos + 1u - pc.swa;
+            if (pc.ctx_min > p_lo) p_lo = pc.ctx_min;
+            plo[i] = p_lo;
+            p_lo_min = min(p_lo_min, p_lo);
+            qv[i] = q4[(t * pc.NH + h) * D4 + lane];
+        }
+    }
+    uint p_end = min(pc.seq_ctx, pc.pos0);
+    for (uint p = p_lo_min; p < p_end; ++p) {
+        uint idx = (p * pc.NKV + kh) * D4 + lane;
+        uvec2 kw = ck2[idx];
+        uvec2 vw = cv2[idx];
+        vec2 k0 = unpackHalf2x16(kw.x);
+        vec2 k1 = unpackHalf2x16(kw.y);
+        vec2 v0 = unpackHalf2x16(vw.x);
+        vec2 v1 = unpackHalf2x16(vw.y);
+        vec4 k = vec4(k0.x, k0.y, k1.x, k1.y);
+        vec4 v = vec4(v0.x, v0.y, v1.x, v1.y);
+        [[unroll]] for (uint i = 0u; i < NT; ++i) {
+            if (p >= plo[i]) {
+                float s = dot4_sub(qv[i], k) * pc.scale;
+                float mn = max(m[i], s);
+                float alpha = exp(m[i] - mn);
+                float pweight = exp(s - mn);
+                l[i] = l[i] * alpha + pweight;
+                acc[i] = acc[i] * alpha + v * pweight;
+                m[i] = mn;
+            }
+        }
+    }
+    for (uint kt = 0u; kt < pc.T; ++kt) {
+        vec4 kk = nk[(kt * pc.NKV + kh) * D4 + lane];
+        vec4 vv = nv[(kt * pc.NKV + kh) * D4 + lane];
+        [[unroll]] for (uint i = 0u; i < NT; ++i) {
+            if (valid[i] != 0u) {
+                float s = dot4_sub(qv[i], kk) * pc.scale;
+                float mn = max(m[i], s);
+                float alpha = exp(m[i] - mn);
+                float pweight = exp(s - mn);
+                l[i] = l[i] * alpha + pweight;
+                acc[i] = acc[i] * alpha + vv * pweight;
+                m[i] = mn;
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < NT; ++i) {
+        if (valid[i] != 0u) {
+            uint t = t0 + i;
+            float inv = l[i] > 0.0f ? (1.0f / l[i]) : 0.0f;
+            o4[(t * pc.NH + h) * D4 + lane] = acc[i] * inv;
+        }
+    }
+}
