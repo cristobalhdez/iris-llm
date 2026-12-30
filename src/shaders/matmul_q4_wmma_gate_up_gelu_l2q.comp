@@ -1,0 +1,378 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// E4 (opt-in IRIS_FUSE_GATE_UP_L2_QUANT=1): Fused prefill gate+up Q4 G=128 WMMA GEMM + GELU
+// multiply + L2-resident last-arriver Q4 activation quantization (2-stage 30,720 B LDS ring).
+// Bit-exact vs matmul_q4_wmma_gate_up_gelu_ring + quantize_q4_act:
+//   - Keeps the proven BM=128 x BN=32 dual-B BK=64 2-stage LDS ring K-loop untouched
+//     (128 VGPRs, 0 spills, 8 waves/SIMD, 30,720 B LDS).
+//   - Writes coherent f32 b_mlp (write-through to L2), then atomically increments a per-(gm, c)
+//     arrival counter for the 4 WGs covering one G=128 output group (gn = 4c..4c+3).
+//   - The 4th arriving WG (lock-free, no spin-wait) resets the counter and quantizes the 64 KB
+//     L2-hot 128x128 tile directly into (b_xq4_data, b_xq4_meta) using the exact same wave32
+//     reduction, div_rn, round_even, and f32_to_f16 as quantize_q4_act.comp.
+// Requires pc.OUT % 128 == 0 and pc.IN % 128 == 0 (enforced by host dispatch guard).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WGNib { uvec2 wn2g[]; };
+layout(std430, binding = 1) readonly buffer WGM { uint wmetag[]; };
+layout(std430, binding = 2) readonly buffer WUNib { uvec2 wn2u[]; };
+layout(std430, binding = 3) readonly buffer WUM { uint wmetau[]; };
+layout(std430, binding = 4) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 5) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 6) coherent buffer Y { float y[]; };
+layout(std430, binding = 7) readonly buffer TAB { uint tab[]; };
+layout(std430, binding = 8) writeonly buffer QD { uint qd[]; };
+layout(std430, binding = 9) writeonly buffer QM { uint qm[]; };
+layout(std430, binding = 10) coherent buffer CNT { uint cnt[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+    uint meta_w_off_g;
+    uint meta_w_off_u;
+    uint meta_stride_w;
+    uint tiled;
+} pc;
+
+#include "gelu_table.glsl"
+
+const uint BM = 128u;
+const uint BN = 32u;
+const uint ROWS = 192u; // 128 A rows + 32 gate B rows + 32 up B rows
+const uint ROWV = 18u;
+const uint BUFW = ROWS * ROWV; // 3,456 words = 13,824 B per stage
+shared uint sD[2u * BUFW];     // 27,648 B
+shared float sAD[2u * BM];     // 1,024 B
+shared float sAS[2u * BM];     // 1,024 B
+shared float sBDg[2u * BN];    // 256 B
+shared float sBMg[2u * BN];    // 256 B
+shared float sBDu[2u * BN];    // 256 B
+shared float sBMu[2u * BN];    // 256 B
+// total shared: 30,720 B
+
+float round_even(float x) {
+    float r = floor(x);
+    float diff = x - r;
+    if (diff > 0.5) return r + 1.0;
+    if (diff == 0.5 && mod(r, 2.0) != 0.0) return r + 1.0;
+    return r;
+}
+float div_rn(float a, float b) { return float(double(a) / double(b)); }
+
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+#define LOAD_META_REGS(G) { \
+    if (tid < 128u) { \
+        pm = a_meta_valid ? xmeta[a_meta_base + (G)] : 0u; \
+    } else if (tid < 160u) { \
+        pm = bg_meta_valid ? wmetag[bg_meta_base + (G)] : 0u; \
+    } else if (tid < 192u) { \
+        pm = bu_meta_valid ? wmetau[bu_meta_base + (G)] : 0u; \
+    } \
+}
+#define STORE_META(MS) { \
+    if (tid < 128u) { \
+        sAD[(MS) * BM + tid] = unpackHalf2x16(pm).x; \
+        int _S = int(pm >> 16u); \
+        if (_S >= 32768) _S -= 65536; \
+        sAS[(MS) * BM + tid] = float(_S); \
+    } else if (tid < 160u) { \
+        uint _lr = tid - 128u; \
+        vec2 _sm = unpackHalf2x16(pm); \
+        sBDg[(MS) * BN + _lr] = _sm.x; \
+        sBMg[(MS) * BN + _lr] = _sm.y; \
+    } else if (tid < 192u) { \
+        uint _lr = tid - 160u; \
+        vec2 _sm = unpackHalf2x16(pm); \
+        sBDu[(MS) * BN + _lr] = _sm.x; \
+        sBMu[(MS) * BN + _lr] = _sm.y; \
+    } \
+}
+
+#define LOAD_DATA_REGS(G, SUB) { \
+    if (a_valid) { \
+        uint _au4 = a_data_base + (G) * 8u + (SUB) * 4u; \
+        pvA0 = xd4[_au4 + 0u]; \
+        pvA1 = xd4[_au4 + 1u]; \
+    } else { \
+        pvA0 = uvec4(0u); \
+        pvA1 = uvec4(0u); \
+    } \
+    pvB = uvec2(0u); \
+    if (b_valid) { \
+        uint _bo = b_data_base + (G) * b_group_stride + (SUB) * 4u; \
+        pvB = (tid < 128u) ? wn2g[_bo] : wn2u[_bo]; \
+    } \
+}
+#define STORE_DATA(DS) { \
+    uint _da = (DS) * BUFW + da_local; \
+    sD[_da + 0u] = pvA0.x; \
+    sD[_da + 1u] = pvA0.y; \
+    sD[_da + 2u] = pvA0.z; \
+    sD[_da + 3u] = pvA0.w; \
+    sD[_da + 4u] = pvA1.x; \
+    sD[_da + 5u] = pvA1.y; \
+    sD[_da + 6u] = pvA1.z; \
+    sD[_da + 7u] = pvA1.w; \
+    uint _db = (DS) * BUFW + db_local; \
+    uint _a = pvB.x; \
+    uint _b = pvB.y; \
+    sD[_db + 0u] = _a & 0x0F0F0F0Fu; \
+    sD[_db + 1u] = (_a >> 4u) & 0x0F0F0F0Fu; \
+    sD[_db + 2u] = _b & 0x0F0F0F0Fu; \
+    sD[_db + 3u] = (_b >> 4u) & 0x0F0F0F0Fu; \
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wave_m = wave & 3u;
+    uint wave_n = wave >> 2u;
+    uint is_tiled = pc.tiled & 1u;
+    uint group_n = pc.tiled >> 8u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    if (group_n > 1u && gl_NumWorkGroups.y > 1u) {
+        uint grid_n = gl_NumWorkGroups.x;
+        uint grid_m = gl_NumWorkGroups.y;
+        uint pid = gl_WorkGroupID.y * grid_n + gl_WorkGroupID.x;
+        uint num_pid_in_group = grid_m * group_n;
+        uint group_id = pid / num_pid_in_group;
+        uint first_n = group_id * group_n;
+        uint group_size_n = min(grid_n - first_n, group_n);
+        uint in_group = pid % num_pid_in_group;
+        gn = first_n + (in_group % group_size_n);
+        gm = in_group / group_size_n;
+    }
+    uint ng = pc.IN >> 7u;
+    if (ng == 0u) return;
+    uint row_nib_u2 = pc.IN >> 4u;
+    uint row_x_u4 = pc.IN >> 4u;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    uint arow0 = wave_m * 32u;
+    uint browg = BM + wave_n * 16u;
+    uint browu = BM + BN + wave_n * 16u;
+
+    uint arow_ld = tid >> 1u;
+    uint ahalf_ld = tid & 1u;
+    uint at_ld = gm * BM + arow_ld;
+    bool a_valid = at_ld < pc.T;
+    uint a_data_base = at_ld * row_x_u4 + ahalf_ld * 2u;
+    uint da_local = arow_ld * ROWV + ahalf_ld * 8u;
+
+    uint br_ld = (tid & 127u) >> 2u;
+    uint bq_ld = tid & 3u;
+    uint bo_ld = gn * BN + br_ld;
+    bool b_valid = bo_ld < pc.OUT;
+    uint b_group_stride = (is_tiled != 0u) ? 512u : 8u;
+    uint b_data_base = (is_tiled != 0u)
+        ? (((bo_ld >> 6u) * ng * 64u + (bo_ld & 63u)) * 8u + bq_ld)
+        : (bo_ld * row_nib_u2 + bq_ld);
+    uint brow_store = BM + ((tid >= 128u) ? BN : 0u) + br_ld;
+    uint db_local = brow_store * ROWV + bq_ld * 4u;
+
+    uint at_m = gm * BM + tid;
+    bool a_meta_valid = (tid < 128u) && (at_m < pc.T);
+    uint a_meta_base = a_meta_valid ? (at_m * ng) : 0u;
+    uint bog_m = (tid >= 128u && tid < 160u) ? (gn * BN + (tid - 128u)) : 0u;
+    bool bg_meta_valid = (tid >= 128u && tid < 160u) && (bog_m < pc.OUT);
+    uint bg_meta_base = bg_meta_valid ? (pc.meta_w_off_g + bog_m * pc.meta_stride_w) : 0u;
+    uint bou_m = (tid >= 160u && tid < 192u) ? (gn * BN + (tid - 160u)) : 0u;
+    bool bu_meta_valid = (tid >= 160u && tid < 192u) && (bou_m < pc.OUT);
+    uint bu_meta_base = bu_meta_valid ? (pc.meta_w_off_u + bou_m * pc.meta_stride_w) : 0u;
+
+    float accg[2][8];
+    float accu[2][8];
+    [[unroll]] for (int m = 0; m < 2; ++m)
+        [[unroll]] for (int k = 0; k < 8; ++k) { accg[m][k] = 0.0; accu[m][k] = 0.0; }
+
+    uvec4 pvA0, pvA1;
+    uvec2 pvB;
+    uint pm = 0u;
+
+    LOAD_META_REGS(0u)
+    LOAD_DATA_REGS(0u, 0u)
+    STORE_META(0u)
+    STORE_DATA(0u)
+    barrier();
+
+    for (uint g = 0u; g < ng; ++g) {
+        uint ms = g & 1u;
+        uint ms_next = ms ^ 1u;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa0, fa1;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> cig0, cig1, ciu0, ciu1;
+        cig0 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        cig1 = cig0; ciu0 = cig0; ciu1 = cig0;
+
+        LOAD_DATA_REGS(g, 1u)
+        [[unroll]] for (uint ksl = 0u; ksl < 4u; ++ksl) {
+            uint off = ksl * 4u;
+            coopMatLoad(fa0, sD, (arow0 + 0u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fa1, sD, (arow0 + 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb0, sD, browg * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            cig0 = coopMatMulAdd(fa0, fb0, cig0);
+            cig1 = coopMatMulAdd(fa1, fb0, cig1);
+            coopMatLoad(fb0, sD, browu * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ciu0 = coopMatMulAdd(fa0, fb0, ciu0);
+            ciu1 = coopMatMulAdd(fa1, fb0, ciu1);
+        }
+        STORE_DATA(1u)
+        barrier();
+
+        if (g + 1u < ng) {
+            LOAD_META_REGS(g + 1u)
+            LOAD_DATA_REGS(g + 1u, 0u)
+        }
+        [[unroll]] for (uint ksl = 0u; ksl < 4u; ++ksl) {
+            uint off = BUFW + ksl * 4u;
+            coopMatLoad(fa0, sD, off + (arow0 + 0u) * ROWV, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fa1, sD, off + (arow0 + 16u) * ROWV, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb0, sD, off + browg * ROWV, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            cig0 = coopMatMulAdd(fa0, fb0, cig0);
+            cig1 = coopMatMulAdd(fa1, fb0, cig1);
+            coopMatLoad(fb0, sD, off + browu * ROWV, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ciu0 = coopMatMulAdd(fa0, fb0, ciu0);
+            ciu1 = coopMatMulAdd(fa1, fb0, ciu1);
+        }
+        {
+            uint mbA = ms * BM;
+            uint mbB = ms * BN;
+            float sg = sBDg[mbB + wave_n * 16u + col_local];
+            float mg = sBMg[mbB + wave_n * 16u + col_local];
+            float su = sBDu[mbB + wave_n * 16u + col_local];
+            float mu = sBMu[mbB + wave_n * 16u + col_local];
+            {
+                float adx[8], asx[8];
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rr = mbA + arow0 + 2u * uint(k) + rpar;
+                    adx[k] = sAD[rr];
+                    asx[k] = sAS[rr];
+                }
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    accg[0][k] = fma(float(cig0[k]), sg * adx[k], accg[0][k]);
+                    accg[0][k] = fma(asx[k], mg * adx[k], accg[0][k]);
+                    accu[0][k] = fma(float(ciu0[k]), su * adx[k], accu[0][k]);
+                    accu[0][k] = fma(asx[k], mu * adx[k], accu[0][k]);
+                }
+            }
+            {
+                float adx[8], asx[8];
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rr = mbA + arow0 + 16u + 2u * uint(k) + rpar;
+                    adx[k] = sAD[rr];
+                    asx[k] = sAS[rr];
+                }
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    accg[1][k] = fma(float(cig1[k]), sg * adx[k], accg[1][k]);
+                    accg[1][k] = fma(asx[k], mg * adx[k], accg[1][k]);
+                    accu[1][k] = fma(float(ciu1[k]), su * adx[k], accu[1][k]);
+                    accu[1][k] = fma(asx[k], mu * adx[k], accu[1][k]);
+                }
+            }
+        }
+        if (g + 1u < ng) {
+            STORE_META(ms_next)
+            STORE_DATA(0u)
+            barrier();
+        }
+    }
+
+    // ---- epilogue: write coherent f32 b_mlp into L2 ----
+    uint o = gn * BN + wave_n * 16u + col_local;
+    if (o < pc.OUT) {
+        [[unroll]] for (int m = 0; m < 2; ++m) {
+            [[unroll]] for (int k = 0; k < 8; ++k) {
+                uint rloc = wave_m * 32u + uint(m) * 16u + 2u * uint(k) + rpar;
+                uint t = gm * BM + rloc;
+                if (t < pc.T) {
+                    float gv = accg[m][k] * pc.yscale;
+                    float uv = accu[m][k] * pc.yscale;
+                    y[t * pc.OUT + o] = gelu_table(gv) * uv;
+                }
+            }
+        }
+    }
+
+    // Publish all y[] writes from this WG to L2 before incrementing the 4-WG arrival counter.
+    memoryBarrierBuffer();
+    barrier();
+    uint ng_out = pc.OUT >> 7u;
+    uint c = gn >> 2u;
+    if (tid == 0u) {
+        uint cidx = gm * ng_out + c;
+        uint prev = atomicAdd(cnt[cidx], 1u);
+        if (prev == 3u) atomicExchange(cnt[cidx], 0u);
+        sD[0] = prev;
+    }
+    barrier();
+    if (sD[0] != 3u) return;
+    memoryBarrierBuffer();
+
+    // ---- 4th arriving WG: quantize the L2-hot 128x128 tile (bit-exact vs quantize_q4_act) ----
+    uint col_base = (c << 7u) + (lane << 2u);
+    for (uint r = wave; r < BM; r += 8u) {
+        uint t = gm * BM + r;
+        if (t < pc.T) {
+            uint base = t * pc.OUT + col_base;
+            vec4 v = vec4(y[base + 0u], y[base + 1u], y[base + 2u], y[base + 3u]);
+            vec4 av = abs(v);
+            float m4 = max(max(av.x, av.y), max(av.z, av.w));
+            float amax = subgroupClusteredMax(m4, 32u);
+            float d = 0.0;
+            float id = 0.0;
+            if (amax != 0.0) {
+                d = div_rn(amax, 127.0);
+                id = div_rn(127.0, amax);
+            }
+            int q0 = int(clamp(round_even(v.x * id), -127.0, 127.0));
+            int q1 = int(clamp(round_even(v.y * id), -127.0, 127.0));
+            int q2 = int(clamp(round_even(v.z * id), -127.0, 127.0));
+            int q3 = int(clamp(round_even(v.w * id), -127.0, 127.0));
+            int sl = q0 + q1 + q2 + q3;
+            int Sx = subgroupClusteredAdd(sl, 32u);
+            uint word = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) |
+                        ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+            uint gidx = t * ng_out + c;
+            qd[gidx * 32u + lane] = word;
+            if (lane == 0u) {
+                uint meta = f32_to_f16(d) | ((uint(Sx) & 0xFFFFu) << 16);
+                qm[gidx] = meta;
+            }
+        }
+    }
+}

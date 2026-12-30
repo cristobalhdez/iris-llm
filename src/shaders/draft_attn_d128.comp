@@ -11,7 +11,7 @@ layout(std430, binding = 3) readonly buffer NK { vec4 nk[]; };      // [T, NKV, 
 layout(std430, binding = 4) readonly buffer NV { vec4 nv[]; };      // [T, NKV, D/4] f32 noise V
 layout(std430, binding = 5) writeonly buffer Ob { vec4 o4[]; };     // [T, NH, D/4] f32
 layout(push_constant) uniform PC {
-    uint T; uint NH; uint NKV; uint seq_ctx; uint pos0; uint swa; float scale;
+    uint T; uint NH; uint NKV; uint seq_ctx; uint pos0; uint swa; float scale; uint ctx_min;
 } pc;
 const uint D = 128u;
 float f16_to_f32(uint h) {
@@ -51,6 +51,7 @@ void main() {
     vec4 acc = vec4(0.0);
     uint p_lo = 0u;
     if (qpos + 1u > pc.swa) p_lo = qpos + 1u - pc.swa;
+    if (pc.ctx_min > p_lo) p_lo = pc.ctx_min;
     // context keys
     for (uint p = p_lo; p < pc.seq_ctx && p < pc.pos0; ++p) {
         uint elem = (p * pc.NKV + kh) * D + lane * 4u;

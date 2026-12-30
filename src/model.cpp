@@ -38,7 +38,7 @@ struct PC_Scale { uint32_t n; float s; };
 struct PC_Combine { uint32_t n; float s; uint32_t out_stride; uint32_t tok_stride; uint32_t tok_off; };
 struct PC_Softcap { uint32_t n; float cap; };
 struct PC_DflashCapture { uint32_t N, H, tap, ntaps, row_off; };
-struct PC_DraftAttn { uint32_t T, NH, NKV, seq_ctx, pos0, swa; float scale; };
+struct PC_DraftAttn { uint32_t T, NH, NKV, seq_ctx, pos0, swa; float scale; uint32_t ctx_min; };
 struct PC_QuantQ8 { uint32_t T, IN; };
 struct PC_AddRms { uint32_t rows, H; float eps; };
 struct PC_AddRmsQ4 { uint32_t rows, H; float eps; uint32_t write_yn; };
@@ -1012,6 +1012,121 @@ static bool selftest_gate_up_gelu(VkCtx& ctx, Pipeline& pquant, Pipeline& pfuse,
     ctx.destroy_buffer(bqd); ctx.destroy_buffer(bqm); ctx.destroy_buffer(bfused);
     ctx.destroy_buffer(bg); ctx.destroy_buffer(bu); ctx.destroy_buffer(bref);
     return bad == 0;
+}
+
+static bool selftest_gate_up_gelu_l2q(VkCtx& ctx, Pipeline& pquant, Pipeline& pfuse_l2q,
+                                      Pipeline& pfuse_ref, VkBuf& tab, bool tiled, float yscale,
+                                      uint32_t group_n = 0u) {
+    // T=129 crosses BM=128 boundary; OUT=256 exercises 2 output G=128 groups (8 WGs per M-tile,
+    // 16 WGs total) and verifies atomic arrival counter self-reset across 2 back-to-back dispatches
+    // (including an all-zero row to exercise the amax == 0.0 branch and optional L2 swizzle group_n).
+    const int T = 129, IN = 256, OUT = 256;
+    const int ng_in = IN / 128;
+    const int ng_out = OUT / 128;
+    auto build_w = [&](int seed, std::vector<uint8_t>& wplanes, uint64_t& nib_total, uint64_t& meta_stride) {
+        uint64_t nib_row = (uint64_t)IN / 2;
+        meta_stride = (((uint64_t)ng_in * 4u) + 15u) & ~15ull;
+        uint64_t tile_rows = tiled ? (((uint64_t)(OUT + 63) / 64ull) * 64ull) : (uint64_t)OUT;
+        nib_total = tile_rows * nib_row;
+        uint64_t meta_total = (uint64_t)OUT * meta_stride;
+        wplanes.assign(nib_total + meta_total, 0);
+        std::vector<float> Wf((size_t)OUT * IN);
+        for (int o = 0; o < OUT; ++o) {
+            for (int i = 0; i < IN; ++i) {
+                int idx = o * IN + i;
+                Wf[(size_t)idx] = (((float)((idx * 37 + seed * 101 + 13) % 199)) - 99.0f) * 0.013f;
+            }
+        }
+        std::vector<BlockQ4AffineG128> qrow;
+        for (int o = 0; o < OUT; ++o) {
+            qrow.clear();
+            quantize_q4_affine_g128_row(Wf.data() + (size_t)o * IN, IN, qrow);
+            for (int g = 0; g < ng_in; ++g) {
+                uint64_t noff = tiled ? q4_tiled_group_off((uint64_t)o, (uint64_t)g, (uint64_t)ng_in)
+                                      : ((uint64_t)o * nib_row + (uint64_t)g * 64ull);
+                std::memcpy(wplanes.data() + noff, qrow[g].qs, 64);
+                uint32_t mw = (uint32_t)qrow[g].s | ((uint32_t)qrow[g].m << 16);
+                std::memcpy(wplanes.data() + nib_total + (size_t)o * meta_stride + (size_t)g * 4, &mw, 4);
+            }
+        }
+    };
+    std::vector<uint8_t> wg, wu;
+    uint64_t nib_g = 0, nib_u = 0, ms_g = 0, ms_u = 0;
+    build_w(3, wg, nib_g, ms_g);
+    build_w(4, wu, nib_u, ms_u);
+    std::vector<float> Xf((size_t)T * IN);
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < IN; ++i) {
+            int idx = t * IN + i;
+            // Row 7 is all-zero to exercise amax == 0.0 quantization path in L2-resident epilogue.
+            Xf[(size_t)idx] = (t == 7) ? 0.0f
+                : (std::sin((float)idx * 0.067f + 0.2f) * 1.9f + (float)((idx * 17) % 19 - 9) * 0.04f);
+        }
+    }
+    struct LocalBufGuard {
+        VkCtx* c;
+        VkBuf* b;
+        ~LocalBufGuard() { if (c && b) c->destroy_buffer(*b); }
+    };
+    const size_t cnt_words = (size_t)((T + 127) / 128) * (size_t)ng_out;
+    VkBuf bwg = ctx.create_buffer(wg.size(), true); LocalBufGuard g_wg{&ctx, &bwg};
+    VkBuf bwu = ctx.create_buffer(wu.size(), true); LocalBufGuard g_wu{&ctx, &bwu};
+    VkBuf bx = ctx.create_buffer(Xf.size() * 4, true); LocalBufGuard g_x{&ctx, &bx};
+    VkBuf bqd_in = ctx.create_buffer((size_t)T * IN, true); LocalBufGuard g_qdi{&ctx, &bqd_in};
+    VkBuf bqm_in = ctx.create_buffer((size_t)T * ng_in * 4, true); LocalBufGuard g_qmi{&ctx, &bqm_in};
+    VkBuf by_l2q = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_yl{&ctx, &by_l2q};
+    VkBuf bqd_l2q = ctx.create_buffer((size_t)T * OUT, true); LocalBufGuard g_qdl{&ctx, &bqd_l2q};
+    VkBuf bqm_l2q = ctx.create_buffer((size_t)T * ng_out * 4, true); LocalBufGuard g_qml{&ctx, &bqm_l2q};
+    VkBuf bcnt = ctx.create_buffer(cnt_words * 4, true); LocalBufGuard g_cnt{&ctx, &bcnt};
+    VkBuf by_ref = ctx.create_buffer((size_t)T * OUT * 4, true); LocalBufGuard g_yr{&ctx, &by_ref};
+    VkBuf bqd_ref = ctx.create_buffer((size_t)T * OUT, true); LocalBufGuard g_qdr{&ctx, &bqd_ref};
+    VkBuf bqm_ref = ctx.create_buffer((size_t)T * ng_out * 4, true); LocalBufGuard g_qmr{&ctx, &bqm_ref};
+    std::memcpy(bwg.mapped, wg.data(), wg.size());
+    std::memcpy(bwu.mapped, wu.data(), wu.size());
+    std::memset(bcnt.mapped, 0, bcnt.bytes);
+    std::memset(by_l2q.mapped, 0x55, by_l2q.bytes);
+    std::memset(bqd_l2q.mapped, 0x55, bqd_l2q.bytes);
+    std::memset(bqm_l2q.mapped, 0x55, bqm_l2q.bytes);
+    ctx.upload(bx, Xf.data(), Xf.size() * 4);
+    {
+        Cmd cmd(ctx);
+        PC_QuantQ4 pq_in{(uint32_t)T, (uint32_t)IN};
+        cmd.dispatch(pquant, {&bx, &bqd_in, &bqm_in}, &pq_in, sizeof(pq_in), (uint32_t)(T * ng_in), 1, 1);
+        PC_GateUpGelu pg{(uint32_t)T, (uint32_t)IN, (uint32_t)OUT, yscale,
+                         (uint32_t)(nib_g / 4), (uint32_t)(nib_u / 4), (uint32_t)(ms_g / 4),
+                         (tiled ? 1u : 0u) | (group_n << 8u)};
+        // Dispatch twice back-to-back in one Cmd to verify counter self-reset across layers.
+        cmd.dispatch(pfuse_l2q, {&bwg, &bwg, &bwu, &bwu, &bqd_in, &bqm_in, &by_l2q, &tab, &bqd_l2q, &bqm_l2q, &bcnt},
+                     &pg, sizeof(pg), (uint32_t)((OUT + 31) / 32), (uint32_t)((T + 127) / 128), 1, true);
+        cmd.dispatch(pfuse_l2q, {&bwg, &bwg, &bwu, &bwu, &bqd_in, &bqm_in, &by_l2q, &tab, &bqd_l2q, &bqm_l2q, &bcnt},
+                     &pg, sizeof(pg), (uint32_t)((OUT + 31) / 32), (uint32_t)((T + 127) / 128), 1, true);
+        cmd.dispatch(pfuse_ref, {&bwg, &bwg, &bwu, &bwu, &bqd_in, &bqm_in, &by_ref, &tab},
+                     &pg, sizeof(pg), (uint32_t)((OUT + 31) / 32), (uint32_t)((T + 127) / 128), 1, true);
+        PC_QuantQ4 pq_out{(uint32_t)T, (uint32_t)OUT};
+        cmd.dispatch(pquant, {&by_ref, &bqd_ref, &bqm_ref}, &pq_out, sizeof(pq_out), (uint32_t)(T * ng_out), 1, 1);
+        cmd.submit_wait();
+    }
+    std::vector<uint32_t> yl((size_t)T * OUT), yr((size_t)T * OUT);
+    std::vector<uint8_t> qdl((size_t)T * OUT), qdr((size_t)T * OUT);
+    std::vector<uint32_t> qml((size_t)T * ng_out), qmr((size_t)T * ng_out);
+    std::vector<uint32_t> cnt_out(cnt_words);
+    ctx.download(by_l2q, yl.data(), yl.size() * 4);
+    ctx.download(by_ref, yr.data(), yr.size() * 4);
+    ctx.download(bqd_l2q, qdl.data(), qdl.size());
+    ctx.download(bqd_ref, qdr.data(), qdr.size());
+    ctx.download(bqm_l2q, qml.data(), qml.size() * 4);
+    ctx.download(bqm_ref, qmr.data(), qmr.size() * 4);
+    ctx.download(bcnt, cnt_out.data(), cnt_out.size() * 4);
+    int bad_y = 0, bad_qd = 0, bad_qm = 0, bad_cnt = 0;
+    for (size_t i = 0; i < yl.size(); ++i) if (yl[i] != yr[i]) ++bad_y;
+    for (size_t i = 0; i < qdl.size(); ++i) if (qdl[i] != qdr[i]) ++bad_qd;
+    for (size_t i = 0; i < qml.size(); ++i) if (qml[i] != qmr[i]) ++bad_qm;
+    for (size_t i = 0; i < cnt_out.size(); ++i) if (cnt_out[i] != 0u) ++bad_cnt;
+    bool ok = (bad_y == 0 && bad_qd == 0 && bad_qm == 0 && bad_cnt == 0);
+    std::fprintf(stderr, "  q4 wmma gate_up_gelu_l2q selftest (T=%d IN=%d OUT=%d yscale=%.2f %s gn=%u): %s (y=%d qd=%d qm=%d cnt=%d)\n",
+                 T, IN, OUT, yscale, tiled ? "tiled" : "rowmajor", group_n,
+                 ok ? "PASS" : "FAIL", bad_y, bad_qd, bad_qm, bad_cnt);
+    return ok;
 }
 
 static bool selftest_rmsnorm_add(VkCtx& ctx, Pipeline& prms, Pipeline& padd, Pipeline& pscale, Pipeline& pfused) {
@@ -2417,7 +2532,7 @@ static bool selftest_draft_silu(VkCtx& ctx, Pipeline& pipe) {
 }
 
 static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
-    auto run_case = [&](int T, int ctxlen, int swa, float scale) -> bool {
+    auto run_case = [&](int T, int ctxlen, int swa, float scale, int ctx_min = 0) -> bool {
         const int NH = 32, NKV = 8, D = 128;
         std::vector<float> Q((size_t)T * NH * D), Kn((size_t)T * NKV * D), Vn((size_t)T * NKV * D);
         for (size_t i = 0; i < Q.size(); ++i) Q[i] = std::sin((float)i * 0.013f + 0.2f) * 0.4f;
@@ -2427,11 +2542,19 @@ static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
             Kc[i] = f32_to_fp16(std::sin((float)i * 0.007f) * 0.4f);
             Vc[i] = f32_to_fp16(std::cos((float)i * 0.009f) * 0.4f);
         }
+        // Poison unpopulated rows [0, ctx_min) with fp16 NaN to prove ctx_min never reads below floor.
+        for (int p = 0; p < std::min(ctx_min, ctxlen); ++p) {
+            for (int i = 0; i < NKV * D; ++i) {
+                Kc[(size_t)p * NKV * D + (size_t)i] = 0x7E00u;
+                Vc[(size_t)p * NKV * D + (size_t)i] = 0x7E00u;
+            }
+        }
         // CPU reference
         std::vector<float> ref((size_t)T * NH * D, 0.0f);
         for (int t = 0; t < T; ++t) {
             int qpos = ctxlen + t;
             int p_lo = (qpos + 1 > swa) ? (qpos + 1 - swa) : 0;
+            if (ctx_min > p_lo) p_lo = ctx_min;
             for (int h = 0; h < NH; ++h) {
                 int kh = h / (NH / NKV);
                 std::vector<float> scores; std::vector<int> vkind; std::vector<int> vidx;
@@ -2471,7 +2594,7 @@ static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
         std::memcpy(bvc.mapped, Vc.data(), Vc.size() * 2);
         {
             Cmd cmd(ctx);
-            PC_DraftAttn pc{(uint32_t)T, (uint32_t)NH, (uint32_t)NKV, (uint32_t)ctxlen, (uint32_t)ctxlen, (uint32_t)swa, scale};
+            PC_DraftAttn pc{(uint32_t)T, (uint32_t)NH, (uint32_t)NKV, (uint32_t)ctxlen, (uint32_t)ctxlen, (uint32_t)swa, scale, (uint32_t)ctx_min};
             cmd.dispatch(pipe, {&bq, &bkc, &bvc, &bkn, &bvn, &bo}, &pc, sizeof(pc),
                          (uint32_t)((T * NH + 7) / 8), 1, 1);
             cmd.submit_wait();
@@ -2479,10 +2602,14 @@ static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
         std::vector<float> got(ref.size());
         ctx.download(bo, got.data(), got.size() * 4);
         float maxerr = 0.0f;
-        for (size_t i = 0; i < ref.size(); ++i) maxerr = std::max(maxerr, std::fabs(got[i] - ref[i]));
-        bool ok = maxerr <= 2.0e-4f;
-        std::fprintf(stderr, "  draft_attn_d128 selftest (T=%d ctx=%d swa=%d scale=%.6f): %s (maxerr=%g tol=2e-4)\n",
-                     T, ctxlen, swa, scale, ok ? "PASS" : "FAIL", maxerr);
+        bool has_nan = false;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(got[i])) { has_nan = true; break; }
+            maxerr = std::max(maxerr, std::fabs(got[i] - ref[i]));
+        }
+        bool ok = !has_nan && (maxerr <= 2.0e-4f);
+        std::fprintf(stderr, "  draft_attn_d128 selftest (T=%d ctx=%d swa=%d ctx_min=%d scale=%.6f): %s (maxerr=%g tol=2e-4)\n",
+                     T, ctxlen, swa, ctx_min, scale, ok ? "PASS" : "FAIL", maxerr);
         ctx.destroy_buffer(bq); ctx.destroy_buffer(bkn); ctx.destroy_buffer(bvn);
         ctx.destroy_buffer(bkc); ctx.destroy_buffer(bvc); ctx.destroy_buffer(bo);
         return ok;
@@ -2491,6 +2618,8 @@ static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
     bool ok = run_case(5, 5, 1024, sc);
     ok = run_case(5, 70, 1024, sc) && ok;
     ok = run_case(2, 1030, 1024, sc) && ok;
+    ok = run_case(5, 70, 1024, sc, 40) && ok; // E5: poisoned [0,40) never read
+    ok = run_case(5, 70, 1024, sc, 70) && ok; // E5: all-context-empty fallback (noise-only)
     return ok;
 }
 
@@ -2538,7 +2667,7 @@ Model::~Model() {
         for (auto& b : draft_kv_v) db(b);
         kv_k.clear(); kv_v.clear(); draft_kv_k.clear(); draft_kv_v.clear();
         for (VkBuf* b : {&b_ids, &b_x, &b_tmp, &b_tmp2, &b_y, &b_q, &b_k, &b_v, &b_attn, &b_scores,
-                         &b_gate, &b_up, &b_mlp, &b_sparse_up_stats, &b_sd_mask, &b_sparse_down_stats,
+                         &b_gate, &b_up, &b_mlp, &b_gu_l2q_cnt, &b_sparse_up_stats, &b_sd_mask, &b_sparse_down_stats,
                          &b_ple_token, &b_ple_proj, &b_ple_tmp, &b_ple, &b_ple_gate, &b_ple_gate2,
                          &b_logits, &b_argmax, &b_xq, &b_side_x, &b_side_xq, &b_side_y, &b_side_dbg,
                          &b_xq4_data, &b_xq4_meta, &b_fa2_scores, &b_dec_o, &b_dec_ml, &b_gelu_table,
@@ -2547,7 +2676,7 @@ Model::~Model() {
                          &b_draft_qn, &b_draft_knoise, &b_draft_vnoise, &b_draft_attn, &b_draft_o,
                          &b_draft_gate, &b_draft_up, &b_draft_out}) db(*b);
         for (Pipeline* p : {&p_matmul_q8, &p_matmul_q8t, &p_matmul_q8_tiled, &p_matmul_q8_wmma,
-                            &p_matmul_q8_wmma16, &p_matmul_f32, &p_matmul_f32_tiled,
+                            &p_matmul_q8_wmma_fast_scale, &p_matmul_q8_wmma16, &p_matmul_f32, &p_matmul_f32_tiled,
                             &p_matmul_f32_wmma_f16, &p_matmul_f32_tbatch, &p_rmsnorm, &p_embed,
                             &p_embed_q4, &p_rope, &p_attn_scores, &p_softmax, &p_attn_value,
                             &p_dec_attn_d256, &p_dec_attn_d512, &p_dec_attn_combine,
@@ -2568,7 +2697,7 @@ Model::~Model() {
                             &p_matmul_q4_gate_up_sparse, &p_gelu_mul_compact, &p_matmul_q4_sparse_down,
                             &p_matmul_q4_wmma, &p_matmul_q4_wmma_bk32, &p_matmul_q4_wmma_bk64,
                             &p_matmul_q4_wmma_bk64_ring, &p_matmul_q4_wmma_gate_up_gelu,
-                            &p_matmul_q4_wmma_gate_up_gelu_ring, &p_matmul_q4_wmma64,
+                            &p_matmul_q4_wmma_gate_up_gelu_ring, &p_matmul_q4_wmma_gate_up_gelu_l2q, &p_matmul_q4_wmma64,
                             &p_matmul_q4_wmma64_bn128, &p_matmul_q4_wmma16,
                             &p_matmul_q4_wmma16_bn128, &p_matmul_q4_wmma16_pf,
                             &p_matmul_q4_tbatch, &p_matmul_q8_tbatch, &p_f32_to_f16}) dp(*p);
@@ -2595,7 +2724,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     prefill_kv_share_elide = env_on("IRIS_PREFILL_KV_SHARE_ELIDE");
     prefill_l23_cut = env_on("IRIS_PREFILL_L23_CUT");
     prefill_dflash_approx_tap36 = env_on("IRIS_PREFILL_DFLASH_APPROX_TAP36");
+    prefix_lazy_draft_kv = env_on("IRIS_PREFIX_LAZY_DRAFT_KV");
     q4_lds_ring = env_on("IRIS_Q4_LDS_RING");
+    q8_wmma_fast_scale = env_on("IRIS_Q8_WMMA_FAST_SCALE");
+    fuse_gate_up_l2_quant = env_on("IRIS_FUSE_GATE_UP_L2_QUANT");
     fuzzy_prefix_enabled = env_on("IRIS_SERVE_FUZZY_PREFIX");
     fuse_gate_up_gelu = env_on("IRIS_FUSE_GATE_UP_GELU");
     if (const char* e = std::getenv("IRIS_Q4_BK32_SWIZZLE")) {
@@ -2633,6 +2765,12 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         std::fprintf(stderr, "  IRIS_PREFILL_L23_CUT=1 active (E1 compact layer first_shared-1 right after KV write)\n");
     if (prefill_dflash_approx_tap36)
         std::fprintf(stderr, "  IRIS_PREFILL_DFLASH_APPROX_TAP36=1 active (H6 target-lossless DFlash proxy tap>first_shared)\n");
+    if (prefix_lazy_draft_kv)
+        std::fprintf(stderr, "  IRIS_PREFIX_LAZY_DRAFT_KV=1 active (E5 valid-range tracked draft_kv enables SWA pruning with --prefix-reuse)\n");
+    if (q8_wmma_fast_scale)
+        std::fprintf(stderr, "  IRIS_Q8_WMMA_FAST_SCALE=1 requested (E3b 4-lane hardware scale unpack in matmul_q8_wmma)\n");
+    if (fuse_gate_up_l2_quant)
+        std::fprintf(stderr, "  IRIS_FUSE_GATE_UP_L2_QUANT=1 requested (E4 L2 last-arriver quantize inside gate_up_gelu_ring)\n");
     fast_draft_norm = env_on("IRIS_DFLASH_FAST_DRAFT_NORM") || fuse_norm_add;
     fast_barriers = env_on("IRIS_FAST_BARRIERS");
     // IRIS_SPARSE_UP_GATE=1: gate-predicated sparse-UP decode GEMV (default OFF).
@@ -3524,16 +3662,26 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             p_matmul_q4_wmma_bk32 = Pipeline{};
         }
     }
-    if (q4_lds_ring) {
+    if (q4_lds_ring || q8_wmma_fast_scale || fuse_gate_up_l2_quant) {
         try {
             f16_unpack_hw_ok = selftest_f16_unpack(*ctx, shader_dir + "/f16_unpack_check.spv");
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "  unpackHalf2x16 selftest unavailable (%s); disabling IRIS_Q4_LDS_RING\n", e.what());
+            std::fprintf(stderr, "  unpackHalf2x16 selftest unavailable (%s); disabling hardware-unpack kernels\n", e.what());
             f16_unpack_hw_ok = false;
         }
         if (!f16_unpack_hw_ok) {
             q4_lds_ring = false;
+            q8_wmma_fast_scale = false;
+            fuse_gate_up_l2_quant = false;
+        }
+    }
+    if (q8_wmma_fast_scale && f16_unpack_hw_ok) {
+        try {
+            p_matmul_q8_wmma_fast_scale = loadp("matmul_q8_wmma_fast_scale", 3, 32, true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  q8 wmma fast_scale pipeline unavailable (%s); using base matmul_q8_wmma\n", e.what());
+            ctx->destroy_pipeline(p_matmul_q8_wmma_fast_scale);
         }
     }
     if (env_on("IRIS_USE_Q4_WMMA_BK64")) {
@@ -3565,6 +3713,14 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "  q4 wmma gate_up_gelu_ring pipeline unavailable (%s); using base gate_up_gelu\n", e.what());
                 ctx->destroy_pipeline(p_matmul_q4_wmma_gate_up_gelu_ring);
+            }
+        }
+        if (fuse_gate_up_l2_quant && f16_unpack_hw_ok) {
+            try {
+                p_matmul_q4_wmma_gate_up_gelu_l2q = loadp("matmul_q4_wmma_gate_up_gelu_l2q", 11, 32, true);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  q4 wmma gate_up_gelu_l2q pipeline unavailable (%s); using base/ring gate_up_gelu\n", e.what());
+                ctx->destroy_pipeline(p_matmul_q4_wmma_gate_up_gelu_l2q);
             }
         }
     }
@@ -3614,6 +3770,14 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     }
 
     wmma_ok = (p_matmul_q8_wmma.pipe != VK_NULL_HANDLE) && selftest_q8_wmma(*ctx, p_matmul_q8_wmma);
+    if (q8_wmma_fast_scale && f16_unpack_hw_ok && p_matmul_q8_wmma_fast_scale.pipe != VK_NULL_HANDLE) {
+        q8_wmma_fast_scale_ok = selftest_q8_wmma(*ctx, p_matmul_q8_wmma_fast_scale);
+        std::fprintf(stderr, "  q8 wmma fast_scale selftest %s; dispatch %s\n",
+                     q8_wmma_fast_scale_ok ? "PASS" : "FAIL",
+                     q8_wmma_fast_scale_ok ? "enabled" : "disabled");
+        if (!q8_wmma_fast_scale_ok) ctx->destroy_pipeline(p_matmul_q8_wmma_fast_scale);
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
+    }
     if (p_matmul_q8_wmma16.pipe != VK_NULL_HANDLE)
         q8_wmma16_ok = selftest_q8_wmma(*ctx, p_matmul_q8_wmma16, true);
     if (has_q4) {
@@ -3936,6 +4100,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             throw std::runtime_error("draft silu quant selftest failed");
         if (!selftest_draft_attn(*ctx, p_draft_attn))
             throw std::runtime_error("draft attention selftest failed");
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
     }
     // ---- runtime IRIS_MAX_T + activation/KV memory-budget auto-clamp ----
     // fa2_online / ref_attn / ref_dec_attn / dflash_enabled / draft / side_max_k are
@@ -3980,6 +4145,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             B += t * cfg.n_heads * dmax_est * c4;                                         // b_attn
             B += (unsigned __int128)((ref_attn || ref_dec_attn) ? (uint64_t)Tt : 1ull) * cfg.n_heads * MAX_SEQ * c4; // b_scores
             B += t * cfg.intermediate * c4 * 3;                                           // b_gate, b_up, b_mlp
+            if (fuse_gate_up_l2_quant) {
+                unsigned __int128 cn = ((t + 127) / 128) * (((unsigned __int128)cfg.intermediate + 127) / 128);
+                B += (cn ? cn : (unsigned __int128)1) * c4;                               // b_gu_l2q_cnt
+            }
             if (sparse_up_gate || gate_up_fused) B += 8;                                  // b_sparse_up_stats
             if (sparse_down_gate) {
                 B += (unsigned __int128)((cfg.intermediate + 31u) / 32u) * c4;            // b_sd_mask
@@ -4105,7 +4274,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                          q4_gate_up_gelu_ok ? "enabled" : "disabled");
             if (q4_gate_up_gelu_ok)
                 std::fprintf(stderr, "  IRIS_FUSE_GATE_UP_GELU=1 active (fused prefill gate+up Q4 WMMA + GELU multiply -> f32 b_mlp)\n");
-            if (q4_lds_ring && f16_unpack_hw_ok && p_matmul_q4_wmma_gate_up_gelu_ring.pipe != VK_NULL_HANDLE) {
+            if (q4_gate_up_gelu_ok && q4_lds_ring && f16_unpack_hw_ok && p_matmul_q4_wmma_gate_up_gelu_ring.pipe != VK_NULL_HANDLE) {
                 bool oktr = selftest_gate_up_gelu(*ctx, p_quant_q4_act, p_matmul_q4_wmma_gate_up_gelu_ring,
                                                   p_matmul_q4_wmma, p_gelu_mul, b_gelu_table, true, 1.0f);
                 bool okrr = selftest_gate_up_gelu(*ctx, p_quant_q4_act, p_matmul_q4_wmma_gate_up_gelu_ring,
@@ -4115,6 +4284,20 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                              q4_gate_up_gelu_ring_ok ? "PASS" : "FAIL", oktr ? "PASS" : "FAIL", okrr ? "PASS" : "FAIL",
                              q4_gate_up_gelu_ring_ok ? "enabled" : "disabled");
                 if (!q4_gate_up_gelu_ring_ok) ctx->destroy_pipeline(p_matmul_q4_wmma_gate_up_gelu_ring);
+            }
+            if (q4_gate_up_gelu_ok && fuse_gate_up_l2_quant && f16_unpack_hw_ok &&
+                p_matmul_q4_wmma_gate_up_gelu_l2q.pipe != VK_NULL_HANDLE &&
+                b_gu_l2q_cnt.buf != VK_NULL_HANDLE) {
+                Pipeline& pref = q4_gate_up_gelu_ring_ok ? p_matmul_q4_wmma_gate_up_gelu_ring : p_matmul_q4_wmma_gate_up_gelu;
+                bool oktl = selftest_gate_up_gelu_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma_gate_up_gelu_l2q,
+                                                      pref, b_gelu_table, true, 1.0f, 0u);
+                bool okrl = selftest_gate_up_gelu_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma_gate_up_gelu_l2q,
+                                                      pref, b_gelu_table, false, 0.75f, 6u);
+                q4_gate_up_gelu_l2q_ok = oktl && okrl;
+                std::fprintf(stderr, "  q4 wmma gate_up_gelu_l2q selftest %s (tiled %s / rowmajor+swz %s); dispatch %s\n",
+                             q4_gate_up_gelu_l2q_ok ? "PASS" : "FAIL", oktl ? "PASS" : "FAIL", okrl ? "PASS" : "FAIL",
+                             q4_gate_up_gelu_l2q_ok ? "enabled" : "disabled");
+                if (!q4_gate_up_gelu_l2q_ok) ctx->destroy_pipeline(p_matmul_q4_wmma_gate_up_gelu_l2q);
             }
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
         } else {
@@ -4157,6 +4340,11 @@ void Model::allocate_activations() {
     b_gate = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_gate"), 4);
     b_up = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_up"), 4);
     b_mlp = mk(checked_mul_u64(MAX_T, (uint64_t)cfg.intermediate, "b_mlp"), 4);
+    if (fuse_gate_up_l2_quant) {
+        uint64_t cnt_n = (((uint64_t)MAX_T + 127ull) / 128ull) * (((uint64_t)cfg.intermediate + 127ull) / 128ull);
+        b_gu_l2q_cnt = mk(std::max<uint64_t>(cnt_n, 1ull), 4);
+        if (b_gu_l2q_cnt.mapped && b_gu_l2q_cnt.bytes) std::memset(b_gu_l2q_cnt.mapped, 0, b_gu_l2q_cnt.bytes);
+    }
     if (sparse_up_gate || gate_up_fused) {
         b_sparse_up_stats = ctx->create_buffer(8, sparse_up_stats_on);
         if (b_sparse_up_stats.mapped) std::memset(b_sparse_up_stats.mapped, 0, 8);
@@ -4247,6 +4435,8 @@ void Model::allocate_activations() {
             b_draft_k = mk((uint64_t)MAX_T * dt, 4);
             b_draft_v = mk((uint64_t)MAX_T * dt, 4);
             draft_kv_slots = std::max(1, kv_slots);
+            draft_kv_valid_lo.assign((size_t)draft_kv_slots, 0);
+            draft_kv_valid_hi.assign((size_t)draft_kv_slots, 0);
             draft_kv_k.resize((size_t)draft_kv_slots * draft->n_layers);
             draft_kv_v.resize((size_t)draft_kv_slots * draft->n_layers);
             for (int s = 0; s < draft_kv_slots; ++s) {
@@ -4390,10 +4580,12 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     };
     auto mm_q8 = [&](VkBuf& W, VkBuf& X, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y,
                      float yscale = 1.0f, bool prequant = false, bool sync = true, bool gate_up = false,
-                     bool is_up = false) {
+                     bool is_up = false, VkBuf* q4_d_override = nullptr, VkBuf* q4_m_override = nullptr) {
         if (W.ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
             if ((in % 128u) != 0u) throw std::runtime_error("Q4 matmul requires IN % 128 == 0");
             if (!prequant) quant4(X, tin, in);
+            VkBuf* q4d = q4_d_override ? q4_d_override : &b_xq4_data;
+            VkBuf* q4m = q4_m_override ? q4_m_override : &b_xq4_meta;
             PC_Q4 pc{tin, in, out, yscale, (uint32_t)(W.q4_meta_off / 4), (uint32_t)(W.q4_meta_stride / 4), W.q4_tiled ? 1u : 0u};
             // IRIS_SPARSE_UP_GATE: ONLY at w.up (gate_up=true is shared by BOTH w.gate and
             // w.up callers — the explicit is_up flag is the trap guard), T==1 decode,
@@ -4406,7 +4598,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                                 sparse_up_eps, sparse_up_eps > 0.0f ? 0u : 1u,
                                 sparse_up_stats_on ? 1u : 0u};
                 cmd.dispatch(p_matmul_q4_sparse_up,
-                             {&W, &W, &b_xq4_data, &b_xq4_meta, &Y, &b_gate, &b_sparse_up_stats},
+                             {&W, &W, q4d, q4m, &Y, &b_gate, &b_sparse_up_stats},
                              &pcs, sizeof(pcs), (out + 7u) / 8u, tin, 1, sync);
                 ++q4_ct_sparse_up;
                 apply_side(W, X, tin, in, out, Y);
@@ -4416,7 +4608,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 if (tin == 1u) {
                     if (!q4_scalar_tiled_ok) throw std::runtime_error("tiled Q4 scalar pipeline unavailable");
                     if (in > 10240u) throw std::runtime_error("tiled Q4 scalar matmul requires IN <= 10240");
-                    cmd.dispatch(p_matmul_q4, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 7u) / 8u, tin, 1, sync);
+                    cmd.dispatch(p_matmul_q4, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 7u) / 8u, tin, 1, sync);
                     ++q4_ct_scalar_t;
                     apply_side(W, X, tin, in, out, Y);
                     return;
@@ -4424,26 +4616,26 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 if (tin <= 16u) {
                     bool use_pf = (!gate_up) && (tin <= 8u) && q4_tiled_pf_policy_auto && q4_wmma16_pf_tiled_ok;
                     if (use_pf) {
-                        cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
+                        cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
                         ++q4_ct_pf_t;
                     } else if (q4_wmma16_tiled_ok) {
-                        cmd.dispatch(p_matmul_q4_wmma16, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
+                        cmd.dispatch(p_matmul_q4_wmma16, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
                         ++q4_ct_base_t;
                     } else if (q4_wmma_tiled_ok) {
-                        cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
+                        cmd.dispatch(p_matmul_q4_wmma, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
                         ++q4_ct_bm128_t;
                     } else throw std::runtime_error("no tiled Q4 verify route available");
                     apply_side(W, X, tin, in, out, Y);
                     return;
                 }
                 if (q4_wmma64_bn128_ok && tin >= 17u && (out % 128u) == 0u) {
-                    cmd.dispatch(p_matmul_q4_wmma64_bn128, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 127u) / 128u, (tin + 63u) / 64u, 1, sync);
+                    cmd.dispatch(p_matmul_q4_wmma64_bn128, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 127u) / 128u, (tin + 63u) / 64u, 1, sync);
                     ++q4_ct_bm64_bn128_t;
                     apply_side(W, X, tin, in, out, Y);
                     return;
                 }
                 if (tin <= 64u && q4_wmma64_ok) {
-                    cmd.dispatch(p_matmul_q4_wmma64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 63u) / 64u, 1, sync);
+                    cmd.dispatch(p_matmul_q4_wmma64, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 63u) / 64u, 1, sync);
                     ++q4_ct_bm64_t;
                     apply_side(W, X, tin, in, out, Y);
                     return;
@@ -4452,7 +4644,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                     PC_Q4 pcb = pc;
                     pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
                     Pipeline& p64 = q4_wmma_bk64_ring_ok ? p_matmul_q4_wmma_bk64_ring : p_matmul_q4_wmma_bk64;
-                    cmd.dispatch(p64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
+                    cmd.dispatch(p64, {&W, &W, q4d, q4m, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
                     ++q4_ct_bm128_bk64_t;
                     apply_side(W, X, tin, in, out, Y);
                     return;
@@ -4460,43 +4652,43 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 if (tin > 64u && q4_wmma_bk32_ok) {
                     PC_Q4 pcb = pc;
                     pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
-                    cmd.dispatch(p_matmul_q4_wmma_bk32, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
+                    cmd.dispatch(p_matmul_q4_wmma_bk32, {&W, &W, q4d, q4m, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
                     ++q4_ct_bm128_bk32_t;
                     apply_side(W, X, tin, in, out, Y);
                     return;
                 }
                 if (!q4_wmma_tiled_ok) throw std::runtime_error("tiled Q4 BM128 pipeline unavailable");
-                cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
+                cmd.dispatch(p_matmul_q4_wmma, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
                 ++q4_ct_bm128_t;
                 apply_side(W, X, tin, in, out, Y);
                 return;
             }
             if (q4_tbatch_ok && tin >= 2u && tin <= 8u) {
-                cmd.dispatch(p_matmul_q4_tbatch, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 31u) / 32u, 1, 1, sync); ++q4_ct_tbatch_r;
+                cmd.dispatch(p_matmul_q4_tbatch, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 31u) / 32u, 1, 1, sync); ++q4_ct_tbatch_r;
             } else if (q4_wmma16_pf_ok && tin >= 2u && tin <= 16u) {
-                cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync); ++q4_ct_pf_r;
+                cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync); ++q4_ct_pf_r;
             } else if (q4_wmma16_bn128_ok && tin >= 2u && tin <= 16u) {
-                cmd.dispatch(p_matmul_q4_wmma16_bn128, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 127u) / 128u, (tin + 15u) / 16u, 1, sync); ++q4_ct_bn128_r;
+                cmd.dispatch(p_matmul_q4_wmma16_bn128, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 127u) / 128u, (tin + 15u) / 16u, 1, sync); ++q4_ct_bn128_r;
             } else if (q4_wmma16_ok && tin >= 2u && tin <= 16u) {
-                cmd.dispatch(p_matmul_q4_wmma16, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync); ++q4_ct_base_r;
+                cmd.dispatch(p_matmul_q4_wmma16, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync); ++q4_ct_base_r;
             } else if (q4_wmma_ok && tin >= 2u && (out % 64u) == 0u) {
                 if (tin >= 17u && tin <= 64u && q4_wmma64_ok) {
-                    cmd.dispatch(p_matmul_q4_wmma64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 63u) / 64u, 1, sync); ++q4_ct_bm64_r;
+                    cmd.dispatch(p_matmul_q4_wmma64, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 63u) / 64u, 1, sync); ++q4_ct_bm64_r;
                 } else if (tin > 64u && q4_wmma_bk64_ok) {
                     PC_Q4 pcb = pc;
                     pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
                     Pipeline& p64 = q4_wmma_bk64_ring_ok ? p_matmul_q4_wmma_bk64_ring : p_matmul_q4_wmma_bk64;
-                    cmd.dispatch(p64, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk64_r;
+                    cmd.dispatch(p64, {&W, &W, q4d, q4m, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk64_r;
                 } else if (tin > 64u && q4_wmma_bk32_ok) {
                     PC_Q4 pcb = pc;
                     pcb.tiled = (q4_swizzle_group(in, 64u) << 8u) | (pc.tiled & 1u);
-                    cmd.dispatch(p_matmul_q4_wmma_bk32, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk32_r;
+                    cmd.dispatch(p_matmul_q4_wmma_bk32, {&W, &W, q4d, q4m, &Y}, &pcb, sizeof(pcb), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_bk32_r;
                 } else {
-                    cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_r;
+                    cmd.dispatch(p_matmul_q4_wmma, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync); ++q4_ct_bm128_r;
                 }
             } else {
                 if ((in / 128u) > 80u) throw std::runtime_error("Q4 scalar decode matmul requires IN <= 10240");
-                cmd.dispatch(p_matmul_q4, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 7u) / 8u, tin, 1, sync); ++q4_ct_scalar_r;
+                cmd.dispatch(p_matmul_q4, {&W, &W, q4d, q4m, &Y}, &pc, sizeof(pc), (out + 7u) / 8u, tin, 1, sync); ++q4_ct_scalar_r;
             }
             apply_side(W, X, tin, in, out, Y);
             return;
@@ -4648,7 +4840,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         const bool all_draft_swa = draft && draft->sliding_window > 0 &&
                                    std::all_of(draft->swa_pattern.begin(), draft->swa_pattern.end(),
                                                [](bool b) { return b; });
-        const bool allow_swa_prune = !prefix_reuse_enabled &&
+        const bool allow_swa_prune = (!prefix_reuse_enabled || prefix_lazy_draft_kv) &&
                                      all_draft_swa && b_draft_fcin.buf != VK_NULL_HANDLE &&
                                      total_prompt_len >= pos0 + T;
         if (allow_swa_prune) {
@@ -4889,7 +5081,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         }
         // Q/K/V projections overlap: all read the same quantized input, write distinct buffers.
         const bool kv_active = (cfg.kv_src[i] < 0);
-        const bool l23_cut_here = prefill_l23_cut && can_elide && !approx_tap36_now &&
+        const bool l23_cut_here = prefill_l23_cut && can_elide &&
+                                  (!approx_tap36_now || (draft_keep == 0 && prefill_tail_rows == 0)) &&
                                   kv_active && (i == cfg.first_shared - 1) &&
                                   (target_at_first_shared < cur_T);
         const uint32_t ro_angles = full
@@ -5205,16 +5398,35 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             (inter % 64u) == 0u &&
             (w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 ||
              w.down->ir_dtype == (uint32_t)DType::Q8_0);
+        bool fuse_gu_l2q_done = false;
         if (fuse_gu_now) {
             PC_GateUpGelu pg{(uint32_t)cur_T, H, inter, 1.0f,
                              (uint32_t)(w.gate->q4_meta_off / 4),
                              (uint32_t)(w.up->q4_meta_off / 4),
                              (uint32_t)(w.gate->q4_meta_stride / 4),
                              (w.gate->q4_tiled ? 1u : 0u) | (q4_swizzle_group(H, 64u) << 8u)};
-            Pipeline& pgu = q4_gate_up_gelu_ring_ok ? p_matmul_q4_wmma_gate_up_gelu_ring : p_matmul_q4_wmma_gate_up_gelu;
-            cmd.dispatch(pgu,
-                         {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_mlp, &b_gelu_table},
-                         &pg, sizeof(pg), (inter + 31u) / 32u, ((uint32_t)cur_T + 127u) / 128u, 1, true);
+            const bool can_fuse_down_q4 = (dump_dir.empty() || i != dump_layer) &&
+                w.down && w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128;
+            const uint64_t l2q_cnt_need = (uint64_t)(((uint32_t)cur_T + 127u) / 128u) *
+                                          (uint64_t)(inter / Q4_GROUP) * 4ull;
+            const bool fuse_gu_l2q_now = fuse_gate_up_l2_quant && q4_gate_up_gelu_l2q_ok &&
+                can_fuse_down_q4 && (inter % 128u) == 0u &&
+                b_gu_l2q_cnt.buf != VK_NULL_HANDLE && b_gu_l2q_cnt.bytes >= l2q_cnt_need &&
+                b_gate.bytes >= (uint64_t)cur_T * (uint64_t)inter &&
+                b_up.bytes >= (uint64_t)cur_T * (uint64_t)(inter / Q4_GROUP) * 4ull;
+            if (fuse_gu_l2q_now) {
+                // Disjoint quantized output buffers (b_gate = QD, b_up = QM; unused when fuse_gu_now)
+                // avoid any RAW/WAR hazard against the K-loop's b_xq4_data/b_xq4_meta inputs.
+                cmd.dispatch(p_matmul_q4_wmma_gate_up_gelu_l2q,
+                             {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_mlp, &b_gelu_table, &b_gate, &b_up, &b_gu_l2q_cnt},
+                             &pg, sizeof(pg), (inter + 31u) / 32u, ((uint32_t)cur_T + 127u) / 128u, 1, true);
+                fuse_gu_l2q_done = true;
+            } else {
+                Pipeline& pgu = q4_gate_up_gelu_ring_ok ? p_matmul_q4_wmma_gate_up_gelu_ring : p_matmul_q4_wmma_gate_up_gelu;
+                cmd.dispatch(pgu,
+                             {w.gate, w.gate, w.up, w.up, &b_xq4_data, &b_xq4_meta, &b_mlp, &b_gelu_table},
+                             &pg, sizeof(pg), (inter + 31u) / 32u, ((uint32_t)cur_T + 127u) / 128u, 1, true);
+            }
         } else {
         const bool gu_fused_dtype = w.gate && w.up &&
             w.gate->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 &&
@@ -5271,6 +5483,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                              {w.down_T, w.down_T, &b_mlp, &b_sd_mask, &b_tmp, &b_sparse_down_stats},
                              &psd, sizeof(psd), H / 128u, 1, 1);
                 ++q4_ct_sparse_down;
+            } else if (fuse_gu_l2q_done) {
+                mm_q8(*w.down, b_mlp, (uint32_t)cur_T, inter, H, b_tmp, 1.0f, true, true, false, false, &b_gate, &b_up);
             } else if (fuse_gu_now && can_fuse && w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
                 PC_QuantQ4 pq{(uint32_t)cur_T, inter};
                 uint32_t groups = (uint32_t)cur_T * (inter / Q4_GROUP);
@@ -5385,10 +5599,16 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         if (!dump_dir.empty()) {
             dump(b_dflash_feats, (size_t)T * tl_ref.size() * H, "dflash_feats");
         }
-        if (draft && auto_inject_draft && draft_keep > 0) {
-            int orig_start = T - draft_keep;
-            int feat_row0 = orig_start - draft_shift;
-            draft_inject_features(cmd, draft_keep, pos0 + orig_start, feat_row0, kv_slot);
+        if (draft && auto_inject_draft) {
+            const int dslot = (draft_kv_slots > 1) ? kv_slot : 0;
+            if (draft_keep < T) {
+                draft_kv_mark_pruned(dslot, pos0, pos0 + (T - draft_keep));
+            }
+            if (draft_keep > 0) {
+                int orig_start = T - draft_keep;
+                int feat_row0 = orig_start - draft_shift;
+                draft_inject_features(cmd, draft_keep, pos0 + orig_start, feat_row0, kv_slot);
+            }
         }
         if (draft) {
             bool no_block = false;
@@ -5445,7 +5665,8 @@ void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out,
         const bool in_ok = (in % 128u) == 0u;
         const bool out_ok = (out % 64u) == 0u;
         if (wmma_ok && in_ok && out_ok) {
-            cmd.dispatch(p_matmul_q8_wmma, {&W, &b_xq, &Y}, &pc, sizeof(pc),
+            Pipeline& pq8 = q8_wmma_fast_scale_ok ? p_matmul_q8_wmma_fast_scale : p_matmul_q8_wmma;
+            cmd.dispatch(pq8, {&W, &b_xq, &Y}, &pc, sizeof(pc),
                          (out + 63u) / 64u, (tin + 127u) / 128u, 1);
         } else {
             if (wmma_ok && !in_ok && out_ok) {
@@ -5550,6 +5771,7 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
             if (fv) { std::fwrite(tv.data(), 2, tv.size(), fv); std::fclose(fv); }
         }
     }
+    draft_kv_mark_written(kv_slot, pos0, pos0 + T);
 }
 
 void Model::q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant) {
@@ -5673,7 +5895,17 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
             cmd.dispatch(p_rope, {kout}, &pr, sizeof(pr), groups, 1, 1);
         }
         {
-            PC_DraftAttn pa{(uint32_t)T, NH, NKV, MAX_SEQ, (uint32_t)pos0, swa, kq_scale};
+            uint32_t ctx_min = 0u;
+            if (prefix_lazy_draft_kv) {
+                int lo = (kv_slot < (int)draft_kv_valid_lo.size()) ? draft_kv_valid_lo[(size_t)kv_slot] : 0;
+                int hi = (kv_slot < (int)draft_kv_valid_hi.size()) ? draft_kv_valid_hi[(size_t)kv_slot] : 0;
+                if (lo >= hi || hi < pos0) {
+                    ctx_min = (uint32_t)pos0;
+                } else {
+                    ctx_min = (uint32_t)std::max(0, lo);
+                }
+            }
+            PC_DraftAttn pa{(uint32_t)T, NH, NKV, MAX_SEQ, (uint32_t)pos0, swa, kq_scale, ctx_min};
             cmd.dispatch(p_draft_attn, {qout, &draft_kv_k[dbase + (size_t)l], &draft_kv_v[dbase + (size_t)l], kout, &b_draft_vnoise, &b_draft_attn},
                          &pa, sizeof(pa), (uint32_t)((T * NH + 7) / 8), 1, 1);
             if (l == 0) dump_buf(b_draft_attn, (size_t)T * NH * HD, "draft_attn0");
@@ -6072,9 +6304,45 @@ bool Model::decode_ring_greedy(int32_t first_tok, int pos0, int kv_slot, int max
     return true;
 }
 
+void Model::draft_kv_mark_written(int dslot, int w_lo, int w_hi) {
+    const int n_dslots = std::max(1, draft_kv_slots);
+    if (dslot < 0 || dslot >= n_dslots || w_hi <= w_lo) return;
+    if ((int)draft_kv_valid_lo.size() < n_dslots) draft_kv_valid_lo.resize((size_t)n_dslots, 0);
+    if ((int)draft_kv_valid_hi.size() < n_dslots) draft_kv_valid_hi.resize((size_t)n_dslots, 0);
+    int& lo = draft_kv_valid_lo[(size_t)dslot];
+    int& hi = draft_kv_valid_hi[(size_t)dslot];
+    if (lo >= hi) {
+        lo = w_lo;
+        hi = w_hi;
+    } else if (w_lo <= hi && w_hi >= lo) {
+        if (w_lo < lo) lo = w_lo;
+        if (w_hi > hi) hi = w_hi;
+    } else {
+        lo = w_lo;
+        hi = w_hi;
+    }
+}
+
+void Model::draft_kv_mark_pruned(int dslot, int p_lo, int p_hi) {
+    const int n_dslots = std::max(1, draft_kv_slots);
+    if (dslot < 0 || dslot >= n_dslots || p_hi <= p_lo) return;
+    if ((int)draft_kv_valid_lo.size() < n_dslots) draft_kv_valid_lo.resize((size_t)n_dslots, 0);
+    if ((int)draft_kv_valid_hi.size() < n_dslots) draft_kv_valid_hi.resize((size_t)n_dslots, 0);
+    int& lo = draft_kv_valid_lo[(size_t)dslot];
+    int& hi = draft_kv_valid_hi[(size_t)dslot];
+    if (lo >= hi) return;
+    if (p_lo < hi && p_hi > lo) {
+        lo = std::max(lo, p_hi);
+        if (lo >= hi) { lo = 0; hi = 0; }
+    }
+}
+
 void Model::reset_draft_kv_state() {
     for (auto& b : draft_kv_k) if (b.mapped && b.bytes) std::memset(b.mapped, 0, b.bytes);
     for (auto& b : draft_kv_v) if (b.mapped && b.bytes) std::memset(b.mapped, 0, b.bytes);
+    const int n_dslots = std::max(1, draft_kv_slots);
+    draft_kv_valid_lo.assign((size_t)n_dslots, 0);
+    draft_kv_valid_hi.assign((size_t)n_dslots, 0);
 }
 
 void Model::reset_draft_kv_from(int start_pos, int kv_slot) {
@@ -6083,6 +6351,14 @@ void Model::reset_draft_kv_from(int start_pos, int kv_slot) {
     if (kv_slot < 0 || kv_slot >= n_dslots)
         throw std::runtime_error("reset_draft_kv_from kv_slot out of range");
     if (start_pos < 0) start_pos = 0;
+    if ((int)draft_kv_valid_lo.size() < n_dslots) draft_kv_valid_lo.resize((size_t)n_dslots, 0);
+    if ((int)draft_kv_valid_hi.size() < n_dslots) draft_kv_valid_hi.resize((size_t)n_dslots, 0);
+    if (draft_kv_valid_hi[(size_t)kv_slot] > start_pos)
+        draft_kv_valid_hi[(size_t)kv_slot] = start_pos;
+    if (draft_kv_valid_lo[(size_t)kv_slot] >= draft_kv_valid_hi[(size_t)kv_slot]) {
+        draft_kv_valid_lo[(size_t)kv_slot] = 0;
+        draft_kv_valid_hi[(size_t)kv_slot] = 0;
+    }
     if (start_pos >= (int)MAX_SEQ) return;
     const size_t dbase = (size_t)kv_slot * (size_t)draft->n_layers;
     const uint64_t dt = (uint64_t)draft->n_kv * draft->head_dim;
@@ -6159,6 +6435,9 @@ Model::PrefixReusePlan Model::prefix_reuse_plan(const std::vector<int>& tokens) 
         // Keep the reused prefix [0, lcp) warm in draft KV; invalidate only the tail.
         reset_draft_kv_from(lcp, 0);
         plan.draft_kv_reset = true;
+    } else if (plan.reuse_pos == 0) {
+        if (!draft_kv_valid_lo.empty()) draft_kv_valid_lo[0] = 0;
+        if (!draft_kv_valid_hi.empty()) draft_kv_valid_hi[0] = 0;
     }
     return plan;
 }
@@ -6305,6 +6584,9 @@ Model::PrefixSlotPlan Model::prefix_pool_plan(const std::vector<int>& tokens) {
         if (plan.divergence) {
             reset_draft_kv_from(reuse_pos, slot);
             plan.draft_kv_reset = true;
+        } else if (reuse_pos == 0) {
+            if ((size_t)slot < draft_kv_valid_lo.size()) draft_kv_valid_lo[(size_t)slot] = 0;
+            if ((size_t)slot < draft_kv_valid_hi.size()) draft_kv_valid_hi[(size_t)slot] = 0;
         }
     } else {
         // Shared single draft KV arena: full reset on slot switch, tail-only on divergence.
@@ -6314,6 +6596,9 @@ Model::PrefixSlotPlan Model::prefix_pool_plan(const std::vector<int>& tokens) {
         } else if (plan.divergence) {
             reset_draft_kv_from(reuse_pos, 0);
             plan.draft_kv_reset = true;
+        } else if (reuse_pos == 0) {
+            if (!draft_kv_valid_lo.empty()) draft_kv_valid_lo[0] = 0;
+            if (!draft_kv_valid_hi.empty()) draft_kv_valid_hi[0] = 0;
         }
     }
     prefix_active_slot = slot;
@@ -6446,6 +6731,21 @@ void Model::apply_fuzzy_kv_shift(Cmd& cmd, int src_pos0, int dst_pos0, int count
                 }
             }
             if (did_fill) cmd.barrier();
+        }
+        if ((int)draft_kv_valid_lo.size() > dslot && (int)draft_kv_valid_hi.size() > dslot) {
+            int& lo = draft_kv_valid_lo[(size_t)dslot];
+            int& hi = draft_kv_valid_hi[(size_t)dslot];
+            int lo_s = std::max(lo, src_pos0);
+            int hi_s = std::min(hi, src_pos0 + count);
+            if (lo < hi && lo_s < hi_s) {
+                lo = lo_s + delta;
+                hi = hi_s + delta;
+                if (total_prompt_len >= 0 && hi > total_prompt_len) hi = total_prompt_len;
+                if (lo >= hi) { lo = 0; hi = 0; }
+            } else {
+                lo = 0;
+                hi = 0;
+            }
         }
     }
 }

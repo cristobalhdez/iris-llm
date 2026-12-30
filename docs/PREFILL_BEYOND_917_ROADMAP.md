@@ -184,3 +184,16 @@ Clean-window 4k benchmark (`prompt_4096.txt`, `n_predict=64`, `heap_budget=19.3 
   - `matmul_q4_wmma_bk64` (`#45`) → `bk64_ring` (`#46`): `VGPR=128 → 128`, `LDS=15,360 → 30,720 B`, `Spill=0`.
   - `matmul_q4_wmma_gate_up_gelu` (`#47`) → `gate_up_gelu_ring` (`#48`): `VGPR=128 → 128`, `LDS=15,360 → 30,720 B`, `Spill=0`.
 - **Clean follow-up idea:** test *only* the 4-lane `if (_l8 < 4u) unpackHalf2x16` scale fix inside `matmul_q8_wmma` **without** the B-only prefetch registers, confirming `VGPR <= 128` and `LDS == 13,312 B` via `RADV_DEBUG=shaderstats`.
+
+## §7. E3b, E4, E5 Implementation & GPU Verification (2026-12-30)
+
+All 3 opt-in flags (default OFF) passed `glslc + spirv-val`, zero-warning release build, independent critic review (**`VERDICT: PASS`**, 0 P0 / 0 P1; 4 P2 hardening items fixed), startup selftests, and GPU measurements (`logs/audits/prefill_opt/e3b_e4_e5/`). **E6** (`fa2_d512_online_v5` restructure) was skipped because it is already at `86.6%` of peak DDR5 bandwidth (`2.15 GB/layer ÷ 80.92 GB/s = 26.6 ms` SoL vs `30.7 ms` measured).
+
+| Feature / Flag | Shader Stats (`RADV_DEBUG=shaderstats`) | Key Measured Result (`prompt_4096.txt`) | Quality | Verdict |
+|---|---|---|---|---|
+| **E5** `IRIS_PREFIX_LAZY_DRAFT_KV=1` | `draft_attn_d128`: `64 VGPR`, `0` spill, `16 waves/SIMD` | `--prefix-reuse`: `4,219.90 → 3,106.70 ms` (**`−1,113.20 ms` / `+35.8%`**); combined `+E3b+E4`: **`3,065.26 ms` (`1,331.05 t/s`, `1.520×`, `−1,154.64 ms` / `+37.7%`)** | `bitdiff=0`, `tau=5.000`, `52/52` accepted | **KEEP** |
+| **E3b** `IRIS_Q8_WMMA_FAST_SCALE=1` | `matmul_q8_wmma_fast_scale`: `128 VGPR` (`Pre-Sched 118`), `0` spill, `30,720 B` LDS, `8 waves/SIMD`, `1,637 inst` (`SALU 437→218`, `VOPD 58→150`) | `IRIS_PROFILE=1`: `q4` `65.06→59.65 ms` (**`−5.40 ms`, `−8.3%`**), `mix` `621.60→604.26 ms` (**`−17.34 ms`, `−2.8%`**); 4k A/B `mix`: `3,151.59→3,101.95 ms` (**`−49.64 ms`**) | `bitdiff=0`, `KL=0`, `tau=5.000` | **KEEP** |
+| **E4** `IRIS_FUSE_GATE_UP_L2_QUANT=1` | `matmul_q4_wmma_gate_up_gelu_l2q`: `128 VGPR` (`Pre-Sched 116`), `0` spill, `30,720 B` LDS, `8 waves/SIMD`, `3,353 inst` | `IRIS_PROFILE=1` (`q4`, `MAX_T=4608`): eliminates `quantize_q4_act` (`82.80→0 ms`, net **`−47.51 ms`** on `gate_up+quant`, total `2,420.50→2,383.55 ms`); 4k A/B `mix`: `3,151.59→3,124.47 ms` (**`−27.12 ms`**) | `bitdiff=0`, `KL=0`, `tau=5.000` | **KEEP** |
+
+- **Live `iris-serve` smoke test (`:18081`, `kv_slots=4 + DFlash + E1+E2+E3b+E4+E5`, `MAX_T=1024`):** Cold 4k (`4103 tok`) `3,815 ms`, shorter 2k prefix hit (`cached=2050/2060`, verifying `ctx_min` clamping) `737 ms`, append follow-up (`cached=2060/2077`) `241 ms` (`"Goodbye"`), `spec_tau=3.4`, `0` errors.
+- **Window note:** `athena-llm.service` was stopped cleanly for profiling; the `n_predict=64` A/B loop saw `heap_budget=7.41 GiB` (auto-clamping `MAX_T` identically across arms), whereas `prof_q4_e1_e2` ran at `18.24 GiB` (`MAX_T=4608`, zero clamp). One transient `Q4 decode self-test failed` occurred during `task-170` and cleared immediately on re-run (`task-190`).

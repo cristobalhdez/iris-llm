@@ -1,0 +1,182 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// E3b (opt-in IRIS_Q8_WMMA_FAST_SCALE=1): Q8 block32 WMMA GEMM, scale-only optimization
+// (bit-exact vs matmul_q8_wmma.comp; NO B-prefetch, preserves <= 128 VGPRs & 8 waves/SIMD):
+//   - Replaces divergent 1-lane (if _l8==0) 4x software f16_to_f32 with 4-lane parallel
+//     (if _l8<4) hardware unpackHalf2x16 (gated on exhaustive 65,536-pattern GPU selftest).
+//   - Splits A (xq, _p=0..3) and B (wgt, _p=4..5) loads with stepped row_stride_32 offsets.
+//   - Splits ras[2][8] into m=0 then m=1 scopes inside DO_BLOCK to cut peak live VGPRs by 8.
+//   - Skips trailing barriers on the final K chunk.
+// Requires IN % 128 == 0 and OUT % 64 == 0; enforced by host q8_gemm chooser.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Wb { uint wgt[]; };
+layout(std430, binding = 1) readonly buffer Xb { uint xq[]; };
+layout(std430, binding = 2) writeonly buffer Yb { float y[]; };
+layout(push_constant) uniform PC { uint T; uint IN; uint OUT; float yscale; } pc;
+const uint BM = 128u;
+const uint BN = 64u;
+const uint ROWS = 192u;
+const uint ROWV = 36u;
+const uint BUFW = ROWS * ROWV;
+shared uint sD[BUFW];
+shared float sSc[ROWS * 4u];
+
+#define LOAD_CHUNK(CK) { \
+    uint _l8 = tid & 7u; \
+    uint _r32 = tid >> 3u; \
+    uint _ck_off = (CK) * 36u; \
+    uint _t_base = gm * BM + _r32; \
+    uint _a_off = _t_base * row_stride + _ck_off; \
+    [[unroll]] for (uint _p = 0u; _p < 4u; ++_p) { \
+        uint _row = _p * 32u + _r32; \
+        bool _valid = (_t_base + _p * 32u) < pc.T; \
+        uint _w0 = 0u, _w1 = 0u, _w2 = 0u, _w3 = 0u; \
+        if (_valid) { \
+            _w0 = xq[_a_off + 1u + _l8]; \
+            _w1 = xq[_a_off + 10u + _l8]; \
+            _w2 = xq[_a_off + 19u + _l8]; \
+            _w3 = xq[_a_off + 28u + _l8]; \
+            if (_l8 < 4u) { \
+                sSc[_row * 4u + _l8] = unpackHalf2x16(xq[_a_off + _l8 * 9u]).x; \
+            } \
+        } else if (_l8 < 4u) { \
+            sSc[_row * 4u + _l8] = 0.0; \
+        } \
+        sD[_row * ROWV + _l8] = _w0; \
+        sD[_row * ROWV + 8u + _l8] = _w1; \
+        sD[_row * ROWV + 16u + _l8] = _w2; \
+        sD[_row * ROWV + 24u + _l8] = _w3; \
+        _a_off += row_stride_32; \
+    } \
+    uint _o_base = gn * BN + _r32; \
+    uint _b_off = _o_base * row_stride + _ck_off; \
+    [[unroll]] for (uint _p = 0u; _p < 2u; ++_p) { \
+        uint _row = BM + _p * 32u + _r32; \
+        bool _valid = (_o_base + _p * 32u) < pc.OUT; \
+        uint _w0 = 0u, _w1 = 0u, _w2 = 0u, _w3 = 0u; \
+        if (_valid) { \
+            _w0 = wgt[_b_off + 1u + _l8]; \
+            _w1 = wgt[_b_off + 10u + _l8]; \
+            _w2 = wgt[_b_off + 19u + _l8]; \
+            _w3 = wgt[_b_off + 28u + _l8]; \
+            if (_l8 < 4u) { \
+                sSc[_row * 4u + _l8] = unpackHalf2x16(wgt[_b_off + _l8 * 9u]).x; \
+            } \
+        } else if (_l8 < 4u) { \
+            sSc[_row * 4u + _l8] = 0.0; \
+        } \
+        sD[_row * ROWV + _l8] = _w0; \
+        sD[_row * ROWV + 8u + _l8] = _w1; \
+        sD[_row * ROWV + 16u + _l8] = _w2; \
+        sD[_row * ROWV + 24u + _l8] = _w3; \
+        _b_off += row_stride_32; \
+    } \
+}
+
+#define FLUSH_Q8_M(M, CI0, CI1) { \
+    float ras[8]; \
+    [[unroll]] for (int k = 0; k < 8; ++k) \
+        ras[k] = sSc[(arow0 + uint(M) * 16u + 2u * uint(k) + rpar) * 4u + (J_CUR)]; \
+    accf[M][0][0] = fma(float(CI0[0]), ras[0] * cb0, accf[M][0][0]); \
+    accf[M][0][1] = fma(float(CI0[1]), ras[1] * cb0, accf[M][0][1]); \
+    accf[M][0][2] = fma(float(CI0[2]), ras[2] * cb0, accf[M][0][2]); \
+    accf[M][0][3] = fma(float(CI0[3]), ras[3] * cb0, accf[M][0][3]); \
+    accf[M][0][4] = fma(float(CI0[4]), ras[4] * cb0, accf[M][0][4]); \
+    accf[M][0][5] = fma(float(CI0[5]), ras[5] * cb0, accf[M][0][5]); \
+    accf[M][0][6] = fma(float(CI0[6]), ras[6] * cb0, accf[M][0][6]); \
+    accf[M][0][7] = fma(float(CI0[7]), ras[7] * cb0, accf[M][0][7]); \
+    accf[M][1][0] = fma(float(CI1[0]), ras[0] * cb1, accf[M][1][0]); \
+    accf[M][1][1] = fma(float(CI1[1]), ras[1] * cb1, accf[M][1][1]); \
+    accf[M][1][2] = fma(float(CI1[2]), ras[2] * cb1, accf[M][1][2]); \
+    accf[M][1][3] = fma(float(CI1[3]), ras[3] * cb1, accf[M][1][3]); \
+    accf[M][1][4] = fma(float(CI1[4]), ras[4] * cb1, accf[M][1][4]); \
+    accf[M][1][5] = fma(float(CI1[5]), ras[5] * cb1, accf[M][1][5]); \
+    accf[M][1][6] = fma(float(CI1[6]), ras[6] * cb1, accf[M][1][6]); \
+    accf[M][1][7] = fma(float(CI1[7]), ras[7] * cb1, accf[M][1][7]); \
+}
+
+#define DO_BLOCK(J) { \
+    const uint J_CUR = (J); \
+    uint _oA = J_CUR * 8u; \
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa0, fa1; \
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0, fb1; \
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci00, ci01, ci10, ci11; \
+    ci00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0); \
+    ci01 = ci00; ci10 = ci00; ci11 = ci00; \
+    coopMatLoad(fa0, sD, (arow0 + 0u) * ROWV + _oA + 0u, ROWV, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(fa1, sD, (arow0 + 16u) * ROWV + _oA + 0u, ROWV, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(fb0, sD, (brow0 + 0u) * ROWV + _oA + 0u, ROWV, gl_CooperativeMatrixLayoutColumnMajor); \
+    coopMatLoad(fb1, sD, (brow0 + 16u) * ROWV + _oA + 0u, ROWV, gl_CooperativeMatrixLayoutColumnMajor); \
+    ci00 = coopMatMulAdd(fa0, fb0, ci00); \
+    ci01 = coopMatMulAdd(fa0, fb1, ci01); \
+    ci10 = coopMatMulAdd(fa1, fb0, ci10); \
+    ci11 = coopMatMulAdd(fa1, fb1, ci11); \
+    coopMatLoad(fa0, sD, (arow0 + 0u) * ROWV + _oA + 4u, ROWV, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(fa1, sD, (arow0 + 16u) * ROWV + _oA + 4u, ROWV, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(fb0, sD, (brow0 + 0u) * ROWV + _oA + 4u, ROWV, gl_CooperativeMatrixLayoutColumnMajor); \
+    coopMatLoad(fb1, sD, (brow0 + 16u) * ROWV + _oA + 4u, ROWV, gl_CooperativeMatrixLayoutColumnMajor); \
+    ci00 = coopMatMulAdd(fa0, fb0, ci00); \
+    ci01 = coopMatMulAdd(fa0, fb1, ci01); \
+    ci10 = coopMatMulAdd(fa1, fb0, ci10); \
+    ci11 = coopMatMulAdd(fa1, fb1, ci11); \
+    float cb0 = sSc[(brow0 + col_local) * 4u + J_CUR]; \
+    float cb1 = sSc[(brow0 + 16u + col_local) * 4u + J_CUR]; \
+    FLUSH_Q8_M(0, ci00, ci01) \
+    FLUSH_Q8_M(1, ci10, ci11) \
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wave_m = wave & 3u;
+    uint wave_n = wave >> 2u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    uint nb = pc.IN >> 5u;
+    uint nchunks = nb >> 2u;
+    if (nchunks == 0u) return;
+    uint row_stride = nb * 9u;
+    uint row_stride_32 = 32u * row_stride;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    uint arow0 = wave_m * 32u;
+    uint brow0 = BM + wave_n * 32u;
+
+    float accf[2][2][8];
+    [[unroll]] for (int m = 0; m < 2; ++m)
+        [[unroll]] for (int n = 0; n < 2; ++n)
+            [[unroll]] for (int k = 0; k < 8; ++k) accf[m][n][k] = 0.0;
+
+    LOAD_CHUNK(0u)
+    barrier();
+    for (uint ck = 0u; ck < nchunks; ++ck) {
+        DO_BLOCK(0u)
+        DO_BLOCK(1u)
+        DO_BLOCK(2u)
+        DO_BLOCK(3u)
+        if (ck + 1u < nchunks) {
+            barrier();
+            LOAD_CHUNK(ck + 1u)
+            barrier();
+        }
+    }
+
+    [[unroll]] for (int m = 0; m < 2; ++m) {
+        [[unroll]] for (int n = 0; n < 2; ++n) {
+            uint o = gn * BN + wave_n * 32u + uint(n) * 16u + col_local;
+            if (o < pc.OUT) {
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rloc = wave_m * 32u + uint(m) * 16u + 2u * uint(k) + rpar;
+                    uint t = gm * BM + rloc;
+                    if (t < pc.T) y[t * pc.OUT + o] = accf[m][n][k] * pc.yscale;
+                }
+            }
+        }
+    }
+}
