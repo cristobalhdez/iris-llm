@@ -4360,8 +4360,8 @@ void Model::allocate_activations() {
     b_ple = mk((uint64_t)MAX_T * cfg.n_layers * cfg.ple_dim, 4);
     b_ple_gate = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
     b_ple_gate2 = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
-    b_logits = mk((uint64_t)LM_CHUNK * cfg.vocab, 4);
-    b_argmax = mk((uint64_t)LM_CHUNK * 2, 4); // (u32 index, f32 max) per row
+    b_logits = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * cfg.vocab, 4, "b_logits bytes"), true, /*prefer_cached=*/true);
+    b_argmax = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * 2, 4, "b_argmax bytes"), true, /*prefer_cached=*/true); // (u32 index, f32 max) per row
     {
         uint32_t max_in = (uint32_t)cfg.intermediate;
         if ((uint32_t)(cfg.n_heads * dmax_act) > max_in) max_in = (uint32_t)(cfg.n_heads * dmax_act);
