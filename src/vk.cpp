@@ -6,6 +6,26 @@
 
 namespace iris {
 
+// Locate the HOST_VISIBLE|HOST_COHERENT|HOST_CACHED memtype for opt-in cached
+// readback paths (shared by IRIS_READBACK_CACHED and IRIS_LOGITS_CACHED).
+// Prefers a heap with remaining budget; otherwise falls back to the first
+// advertised cached memtype.
+static uint32_t find_cached_memtype(const VkPhysicalDeviceMemoryProperties& mp,
+                                    const uint64_t* heap_budget, const uint64_t* heap_used) {
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t chosen = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        const auto& mt = mp.memoryTypes[i];
+        if ((mt.propertyFlags & want) != want) continue;
+        uint32_t h = mt.heapIndex;
+        if (h < VK_MAX_MEMORY_HEAPS && heap_budget[h] > heap_used[h]) { chosen = i; break; }
+        if (chosen == UINT32_MAX) chosen = i;
+    }
+    return chosen;
+}
+
 void VkCtx::init(bool verbose) {
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -158,22 +178,29 @@ void VkCtx::init(bool verbose) {
         const char* e = std::getenv("IRIS_READBACK_CACHED");
         readback_cached = e && e[0] != '\0' && e[0] != '0';
         if (readback_cached) {
-            const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            uint32_t chosen = UINT32_MAX;
-            for (uint32_t i = 0; i < memprops.memoryTypeCount; ++i) {
-                const auto& mt = memprops.memoryTypes[i];
-                if ((mt.propertyFlags & want) != want) continue;
-                uint32_t h = mt.heapIndex;
-                if (h < VK_MAX_MEMORY_HEAPS && heap_budget[h] > heap_used_ours[h]) { chosen = i; break; }
-                if (chosen == UINT32_MAX) chosen = i;
-            }
+            uint32_t chosen = find_cached_memtype(memprops, heap_budget, heap_used_ours);
             if (chosen == UINT32_MAX) {
                 std::fprintf(stderr, "  readback: IRIS_READBACK_CACHED=1 (no HOST_VISIBLE|HOST_COHERENT|HOST_CACHED memtype advertised; host_required buffers use legacy fallback)\n");
             } else {
                 const auto& mt = memprops.memoryTypes[chosen];
                 std::fprintf(stderr, "  readback: IRIS_READBACK_CACHED=1 enabled -> host_required buffers prefer memtype[%u] flags=0x%x heap=%u HOST_VISIBLE HOST_COHERENT HOST_CACHED\n",
+                             chosen, mt.propertyFlags, mt.heapIndex);
+            }
+        }
+    }
+    {
+        // Opt-in IRIS_LOGITS_CACHED=1: scope HOST_CACHED placement strictly to
+        // CPU-readback buffers explicitly flagged prefer_cached (b_logits and
+        // b_argmax). Weights, KV caches, and activations keep DEVICE_LOCAL.
+        const char* e = std::getenv("IRIS_LOGITS_CACHED");
+        logits_cached = e && e[0] != '\0' && e[0] != '0';
+        if (logits_cached) {
+            uint32_t chosen = find_cached_memtype(memprops, heap_budget, heap_used_ours);
+            if (chosen == UINT32_MAX) {
+                std::fprintf(stderr, "  logits_cached: IRIS_LOGITS_CACHED=1 (no HOST_VISIBLE|HOST_COHERENT|HOST_CACHED memtype advertised; b_logits/b_argmax use legacy fallback)\n");
+            } else {
+                const auto& mt = memprops.memoryTypes[chosen];
+                std::fprintf(stderr, "  logits_cached: IRIS_LOGITS_CACHED=1 enabled -> ONLY b_logits/b_argmax prefer memtype[%u] flags=0x%x heap=%u HOST_VISIBLE HOST_COHERENT HOST_CACHED; all other buffers use default placement\n",
                              chosen, mt.propertyFlags, mt.heapIndex);
             }
         }
@@ -280,7 +307,7 @@ static uint32_t pick_memory_type(const VkPhysicalDeviceMemoryProperties& mp, con
     return best < 0 ? UINT32_MAX : (uint32_t)best;
 }
 
-VkBuf VkCtx::create_buffer(uint64_t bytes, bool host_required) {
+VkBuf VkCtx::create_buffer(uint64_t bytes, bool host_required, bool prefer_cached) {
     if (bytes == 0) bytes = 16;
     VkBuf b;
     b.bytes = bytes;
@@ -296,14 +323,17 @@ VkBuf VkCtx::create_buffer(uint64_t bytes, bool host_required) {
 
     uint32_t mt = UINT32_MAX;
     if (host_required) {
-        if (readback_cached && bytes <= (64ull << 20)) {
+        if ((readback_cached && bytes <= (64ull << 20)) || (logits_cached && prefer_cached)) {
             // Opt-in cached readback path: require HOST_VISIBLE|HOST_COHERENT|
             // HOST_CACHED with no DEVICE_LOCAL bias so the cached heap wins
-            // cleanly over the WC DEVICE_LOCAL memtypes (3/4/9). Readback-class
-            // buffers (<=64 MiB: logits/argmax/activation staging) get the
-            // cached heap; multi-hundred-MiB weight tensors keep legacy
-            // device-local placement so they cannot exhaust the cached heap
-            // before b_logits/b_argmax are allocated.
+            // cleanly over the WC DEVICE_LOCAL memtypes (3/4/9). Under
+            // IRIS_READBACK_CACHED=1 readback-class buffers (<=64 MiB:
+            // logits/argmax/activation staging) get the cached heap while
+            // multi-hundred-MiB weight tensors keep legacy device-local
+            // placement so they cannot exhaust the cached heap before
+            // b_logits/b_argmax are allocated. Under IRIS_LOGITS_CACHED=1 only
+            // buffers explicitly flagged prefer_cached (b_logits/b_argmax) take
+            // this path; everything else keeps the legacy default below.
             const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                                VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
@@ -346,6 +376,12 @@ VkBuf VkCtx::create_buffer(uint64_t bytes, bool host_required) {
                              (mf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " HOST_CACHED" : " (legacy device-local)");
                 readback_logged[bytes] = mt;
             }
+        }
+        if (host_required && logits_cached && prefer_cached) {
+            VkMemoryPropertyFlags mf = memprops.memoryTypes[mt].propertyFlags;
+            std::fprintf(stderr, "  logits_cached: prefer_cached host_required buffer bytes=%llu -> memtype[%u] flags=0x%x heap=%u%s\n",
+                         (unsigned long long)bytes, mt, mf, memprops.memoryTypes[mt].heapIndex,
+                         (mf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? " HOST_CACHED" : " (fallback)");
         }
         VkMemoryAllocateInfo mai{};
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;

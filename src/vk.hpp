@@ -68,6 +68,7 @@ public:
     uint32_t subgroup_max = 0;
     bool profiling = false;
     bool readback_cached = false;   // opt-in IRIS_READBACK_CACHED=1: prefer HOST_CACHED for host_required buffers
+    bool logits_cached = false;     // opt-in IRIS_LOGITS_CACHED=1: prefer HOST_CACHED ONLY for buffers flagged prefer_cached
     std::map<uint64_t, uint32_t> readback_logged; // unique (bytes -> memtype) already logged under readback_cached
     VkQueryPool qpool = VK_NULL_HANDLE;
     uint32_t qpool_cap = 0;
@@ -83,7 +84,8 @@ public:
     void dump_profile(FILE* f = stderr) const;
 
     // Create a buffer. host_required: accessible from CPU (mapped). prefer device-local memory.
-    VkBuf create_buffer(uint64_t bytes, bool host_required);
+    // prefer_cached: only honored under IRIS_LOGITS_CACHED=1 (b_logits/b_argmax readback buffers).
+    VkBuf create_buffer(uint64_t bytes, bool host_required, bool prefer_cached = false);
     void destroy_buffer(VkBuf& b);
     void upload(VkBuf& b, const void* data, uint64_t nbytes, uint64_t offset = 0);
     void download(VkBuf& b, void* dst, uint64_t nbytes, uint64_t offset = 0);

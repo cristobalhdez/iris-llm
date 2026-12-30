@@ -4918,8 +4918,8 @@ void Model::allocate_activations() {
     b_ple = mk((uint64_t)MAX_T * cfg.n_layers * cfg.ple_dim, 4);
     b_ple_gate = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
     b_ple_gate2 = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
-    b_logits = mk((uint64_t)LM_CHUNK * cfg.vocab, 4);
-    b_argmax = mk((uint64_t)LM_CHUNK * 2, 4); // (u32 index, f32 max) per row
+    b_logits = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * cfg.vocab, 4, "b_logits bytes"), true, /*prefer_cached=*/true);
+    b_argmax = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * 2, 4, "b_argmax bytes"), true, /*prefer_cached=*/true); // (u32 index, f32 max) per row
     if (gpu_spec_sample) {
         uint32_t srows = draft ? (uint32_t)draft->block_size + 1u : 9u;
         if (srows < 2u) srows = 2u;
