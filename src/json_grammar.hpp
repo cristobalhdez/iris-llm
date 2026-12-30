@@ -1894,6 +1894,42 @@ struct JsonGrammarGuard {
         return true;
     }
 
+    // Opt-in IRIS_GPU_SPEC_SAMPLE=1: build the allowed-token bitmask [ceil(V/32)]
+    // (bit 1 = allowed, bit 0 = masked to -inf) with the exact same rules as
+    // apply_mask(), without touching a host logits row. Returns false when no
+    // mask should be applied (disabled / unconstrained / deadlocked).
+    bool build_allowed_bits(std::vector<uint32_t>& out, int V) const {
+        if (!enabled() || V <= 0) return false;
+        const int words = (V + 31) / 32;
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        (void)neg_inf;
+        if (mode == Mode::InThought) {
+            out.assign((size_t)words, 0xFFFFFFFFu);
+            for (uint32_t e : vocab->eos_ids) {
+                if ((int)e < V) out[(size_t)e >> 5] &= ~(1u << (e & 31u));
+            }
+            if ((V & 31) != 0) out[(size_t)words - 1] &= ((1u << (V & 31)) - 1u);
+            return true;
+        }
+        if (!is_masking()) return false;
+        const int n = std::min(V, vocab->vocab_size);
+        out.assign((size_t)words, 0u);
+        JsonSchemaMatcherGraphScope scope(graph);
+        int cnt = matcher.compute_allowed_bitset(*vocab, out);
+        if ((int)out.size() < words) out.resize((size_t)words, 0u);
+        else if ((int)out.size() > words) out.resize((size_t)words);
+        if (mode == Mode::WaitingStart && vocab->channel_open_id >= 0 && vocab->channel_open_id < n) {
+            if (!vocab->bit_test(out, vocab->channel_open_id)) {
+                vocab->bit_set(out, vocab->channel_open_id);
+                ++cnt;
+            }
+        }
+        if (cnt <= 0) return false;
+        for (int id = n; id < V; ++id) out[(size_t)id >> 5] &= ~(1u << (id & 31));
+        if ((V & 31) != 0) out[(size_t)words - 1] &= ((1u << (V & 31)) - 1u);
+        return true;
+    }
+
     // Advance guard state after committing/drafting token `tok_id`.
     // Returns true if this token just closed thought and activated JSON mode.
     bool accept(int32_t tok_id) {

@@ -2937,6 +2937,26 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
                 if (d.ids[i] == id) return d.p[i];
             return 0.0f;
         };
+        // Opt-in IRIS_GPU_SPEC_SAMPLE=1 (default OFF, fail-closed): eliminates
+        // the b_logits download + CPU Sampler::dist loop on the sampled DFlash
+        // path. Eligible only with 1 <= top_k <= 512 and repeat_penalty == 1;
+        // any other parameter combo keeps the byte-identical CPU path.
+        const bool use_gpu_spec = model.gpu_spec_eligible(sp.top_k, sp.repeat_penalty)
+            && sp.temp > 0.0f && std::isfinite(sp.temp);
+        if (model.gpu_spec_sample && !use_gpu_spec) {
+            std::fprintf(stderr,
+                         "GPU_SPEC_SAMPLE=1 fail-closed to CPU path (top_k=%d repeat_penalty=%g temp=%g)\n",
+                         sp.top_k, (double)sp.repeat_penalty, (double)sp.temp);
+            std::fflush(stderr);
+        }
+        const uint32_t spec_mask_words = ((uint32_t)V + 31u) / 32u;
+        auto build_gpu_mask = [&](const JsonGrammarGuard* g, std::vector<uint32_t>& out) {
+            out.assign(spec_mask_words, 0xFFFFFFFFu);
+            if (g && g->enabled()) {
+                std::vector<uint32_t> tmp;
+                if (g->build_allowed_bits(tmp, V) && (int)tmp.size() == (int)spec_mask_words) out.swap(tmp);
+            }
+        };
         // Residual normalize(max(0, p - q)) over the union support. Ids only in
         // q's support contribute max(0, 0 - q) == 0, so scanning p's support
         // suffices. q==0 is safe: a sampled id always has q>0, and any
@@ -2979,8 +2999,46 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             std::vector<int32_t> drafts;
             std::vector<SampleDist> qdist;
             std::vector<JsonGrammarGuard> gsnaps;
+            std::vector<uint32_t> gpu_mask;
             if (use_grammar) gsnaps.push_back(*grammar);
-            if (nmax_use > 0) {
+            if (use_gpu_spec) {
+                // Deterministic uniform01 draws: nmax_use draft draws + up to
+                // nmax_use conditional acceptance draws + 1 bonus/residual draw.
+                std::vector<double> ru;
+                ru.reserve((size_t)(2 * nmax_use + 3));
+                for (int i = 0; i < 2 * nmax_use + 3; ++i) ru.push_back(smp.uniform01());
+                model.spec_upload_rng(ru.data(), (int)ru.size());
+                if (nmax_use > 0) {
+                    // Draft logits rows 0..nmax_use-1 in b_logits, stay on GPU.
+                    model.lm_head_chunk(cmd, model.b_draft_out, 1, nmax_use, false, false, false);
+                    if (use_grammar) {
+                        // Snapshot masks depend on the optimistic draft tokens, so
+                        // draft rows are produced sequentially with tiny 4B readbacks.
+                        uint32_t outw[64];
+                        for (int r = 0; r < nmax_use; ++r) {
+                            build_gpu_mask(&gsnaps.back(), gpu_mask);
+                            model.spec_upload_mask(gpu_mask.data(), 1, (int)spec_mask_words);
+                            model.spec_row_stats(cmd, 1, r, 0, (int)spec_mask_words, true, false, sp.top_k);
+                            model.spec_draft_sample(cmd, 1, sp.top_k, sp.temp, sp.top_p, sp.min_p, r, r);
+                            cmd.flush();
+                            model.spec_read_out(outw, 48);
+                            int32_t dr = (int32_t)outw[r * 3 + 0];
+                            drafts.push_back(dr);
+                            JsonGrammarGuard next_g = gsnaps.back();
+                            bool closed_thought = next_g.accept(dr);
+                            gsnaps.push_back(std::move(next_g));
+                            if (closed_thought) break;
+                        }
+                    } else {
+                        model.spec_row_stats(cmd, nmax_use, 0, 0, 1, false, false, sp.top_k);
+                        model.spec_draft_sample(cmd, nmax_use, sp.top_k, sp.temp, sp.top_p, sp.min_p, 0, 0);
+                        cmd.flush();
+                        uint32_t outw[64];
+                        model.spec_read_out(outw, 48);
+                        for (int r = 0; r < nmax_use; ++r) drafts.push_back((int32_t)outw[r * 3 + 0]);
+                    }
+                }
+            } else if (nmax_use > 0) {
                 // Draft rows 1..nmax: q_i dist from draft logits, d_i ~ q_i.
                 auto dlog = model.lm_head_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
                 qdist.reserve(nmax_use);
@@ -3004,11 +3062,50 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             vtoks.push_back(id_last);
             for (int32_t d : drafts) vtoks.push_back(d);
             model.forward(vtoks.data(), m + 1, cur_pos, cmd, false, true, false, kv_slot);
-            // Target verify rows 0..m: p_i dist from target logits.
-            auto vlog = model.lm_head_rows_from(cmd, model.b_y, 0, m + 1, true, true);
             std::vector<int32_t> accepted_drafts;
             int32_t bonus = -1;
             bool boundary_hit = false;
+            if (use_gpu_spec) {
+                // Target verify rows 0..m stay on GPU; softcap fused in row_stats.
+                model.lm_head_chunk(cmd, model.b_y, 0, m + 1, true, true, /*defer_softcap=*/true);
+                if (use_grammar) {
+                    const int mask_rows = m + 1;
+                    std::vector<uint32_t> all_mask((size_t)mask_rows * (size_t)spec_mask_words);
+                    for (int i = 0; i < mask_rows; ++i) {
+                        build_gpu_mask(&gsnaps[(size_t)i], gpu_mask);
+                        std::memcpy(all_mask.data() + (size_t)i * spec_mask_words,
+                                    gpu_mask.data(), (size_t)spec_mask_words * 4ull);
+                    }
+                    model.spec_upload_mask(all_mask.data(), mask_rows, (int)spec_mask_words);
+                    model.spec_row_stats(cmd, mask_rows, 0, 0, (int)spec_mask_words, true, true, sp.top_k);
+                } else {
+                    model.spec_row_stats(cmd, m + 1, 0, 0, 1, false, true, sp.top_k);
+                }
+                if (m > 0) model.spec_upload_drafts(drafts.data(), m);
+                model.spec_verify_sample(cmd, m, sp.top_k, sp.temp, sp.top_p, sp.min_p, nmax_use);
+                cmd.flush();
+                uint32_t outw[64];
+                model.spec_read_out(outw, 52);
+                int gacc = (int)outw[48];
+                if (gacc < 0) gacc = 0;
+                if (gacc > m) gacc = m;
+                bonus = (int32_t)outw[49];
+                if (use_grammar) {
+                    // Cross-boundary <channel|> detection on tiny draft ids: truncate
+                    // commit right at the closing draft and emit it as the bonus.
+                    for (int i = 0; i < gacc; ++i) {
+                        if (!gsnaps[(size_t)i].is_active() && gsnaps[(size_t)i + 1].is_active()) {
+                            gacc = i;
+                            bonus = drafts[(size_t)i];
+                            boundary_hit = true;
+                            break;
+                        }
+                    }
+                }
+                accepted_drafts.assign(drafts.begin(), drafts.begin() + gacc);
+            } else {
+            // Target verify rows 0..m: p_i dist from target logits.
+            auto vlog = model.lm_head_rows_from(cmd, model.b_y, 0, m + 1, true, true);
             for (int i = 0; i < m; ++i) {
                 if (use_grammar) maybe_mask(&vlog[(size_t)i * V], &gsnaps[(size_t)i]);
                 SampleDist pd = smp.dist(&vlog[(size_t)i * V], V, recent);
@@ -3040,6 +3137,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
                 SampleDist pdm = smp.dist(&vlog[(size_t)m * V], V, recent);
                 bonus = smp.sample_from(pdm);
             }
+            } // end !use_gpu_spec verify
             if (use_grammar) {
                 if (boundary_hit) {
                     *grammar = gsnaps[accepted_drafts.size() + 1];
@@ -3113,8 +3211,16 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T);
         const int block_T = (int)model.draft->block_size;
         const bool fast_cycle = env_on_greedy("IRIS_DFLASH_FAST_CYCLE")
-            && !use_grammar
+            && (!use_grammar || (model.gpu_spec_sample && model.b_gram_mask.buf != VK_NULL_HANDLE))
             && model.p_argmax.pipe != VK_NULL_HANDLE && model.dump_dir.empty();
+        const uint32_t gmask_words = ((uint32_t)model.cfg.vocab + 31u) / 32u;
+        auto build_gmask = [&](const JsonGrammarGuard* g, std::vector<uint32_t>& out) {
+            out.assign(gmask_words, 0xFFFFFFFFu);
+            if (g && g->enabled()) {
+                std::vector<uint32_t> tmp;
+                if (g->build_allowed_bits(tmp, model.cfg.vocab) && (int)tmp.size() == (int)gmask_words) out.swap(tmp);
+            }
+        };
         const bool spec_trace = env_on_greedy("IRIS_DFLASH_SPEC_TRACE");
         int cycles = 0, drafted_total = 0, accepted_total = 0;
         double draft_ms = 0.0, verify_ms = 0.0;
@@ -3131,7 +3237,23 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             std::vector<JsonGrammarGuard> gsnaps;
             if (use_grammar) gsnaps.push_back(*grammar);
             if (nmax_use > 0) {
-                if (fast_cycle) {
+                if (fast_cycle && use_grammar) {
+                    // Grammar snapshots evolve per optimistic draft row: mask each
+                    // argmax row on the GPU sequentially with tiny 8B readbacks.
+                    std::vector<uint32_t> gmask;
+                    for (int r = 0; r < nmax_use; ++r) {
+                        build_gmask(&gsnaps.back(), gmask);
+                        model.spec_upload_mask(gmask.data(), 1, (int)gmask_words);
+                        auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1 + r, 1, false, false,
+                                                          0, (int)gmask_words);
+                        int32_t dr = dam.empty() ? -1 : dam[0].id;
+                        drafts.push_back(dr);
+                        JsonGrammarGuard next_g = gsnaps.back();
+                        bool closed_thought = next_g.accept(dr);
+                        gsnaps.push_back(std::move(next_g));
+                        if (closed_thought) break;
+                    }
+                } else if (fast_cycle) {
                     auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
                     for (const auto& a : dam) drafts.push_back(a.id);
                 } else {
@@ -3160,12 +3282,31 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             int32_t bonus = -1;
             bool boundary_hit = false;
             if (fast_cycle) {
-                auto vid = model.argmax_rows_from(cmd, model.b_y, 0, m + 1, true, true);
+                if (use_grammar) {
+                    const int mask_rows = m + 1;
+                    std::vector<uint32_t> all_mask((size_t)mask_rows * (size_t)gmask_words);
+                    std::vector<uint32_t> gmask;
+                    for (int i = 0; i < mask_rows; ++i) {
+                        build_gmask(&gsnaps[(size_t)i], gmask);
+                        std::memcpy(all_mask.data() + (size_t)i * gmask_words,
+                                    gmask.data(), (size_t)gmask_words * 4ull);
+                    }
+                    model.spec_upload_mask(all_mask.data(), mask_rows, (int)gmask_words);
+                }
+                auto vid = use_grammar
+                    ? model.argmax_rows_from(cmd, model.b_y, 0, m + 1, true, true, 0, (int)gmask_words)
+                    : model.argmax_rows_from(cmd, model.b_y, 0, m + 1, true, true);
                 int i = 0;
                 for (; i < m; ++i) {
                     int32_t pred = vid[(size_t)i].id;
-                    if (pred == drafts[i]) accepted_drafts.push_back(drafts[i]);
-                    else { bonus = pred; break; }
+                    if (pred == drafts[i]) {
+                        if (use_grammar && !gsnaps[(size_t)i].is_active() && gsnaps[(size_t)i + 1].is_active()) {
+                            bonus = pred;
+                            boundary_hit = true;
+                            break;
+                        }
+                        accepted_drafts.push_back(drafts[i]);
+                    } else { bonus = pred; break; }
                 }
                 if (bonus < 0) bonus = vid[(size_t)m].id;
             } else {
