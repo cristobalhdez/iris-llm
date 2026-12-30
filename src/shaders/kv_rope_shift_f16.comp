@@ -1,0 +1,88 @@
+#version 450
+// Half-split RoPE phase-shift rotation R(delta) on packed fp16 KV-cache rows.
+// Used by opt-in IRIS_SERVE_FUZZY_PREFIX=1 when reusing a cached token block whose
+// position shifted by signed `delta = dst_pos0 - src_pos0 != 0`.
+// Preserves unrotated NoPE lanes (j >= rope_angles) bit-for-bit without f16->f32->f16
+// conversion, and repacks rotated lanes with exact RNE f32_to_f16 (subnormal cutoff e < -25).
+// One workgroup (256 threads) per (t, h) head row r = t * NH + h.
+// Requires D <= 512 && (D % 2) == 0; rope_angles <= (D >> 1).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer SrcKV16 { uint src_kv16[]; };
+layout(std430, binding = 1) writeonly buffer DstKV16 { uint dst_kv16[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint NH;
+    uint D;
+    uint rope_angles;
+    float base;
+    int delta;
+    uint src_word_off;
+    uint dst_word_off;
+} pc;
+
+shared uint sh16[512];
+
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.T * pc.NH) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D;
+    if (D == 0u || D > 512u || (D & 1u) != 0u) return;
+    uint npairs = D >> 1u;
+
+    if (tid < npairs) {
+        uint w = src_kv16[pc.src_word_off + r * npairs + tid];
+        sh16[2u * tid] = w & 0xFFFFu;
+        sh16[2u * tid + 1u] = w >> 16;
+    }
+    barrier();
+
+    uint ra = min(pc.rope_angles, npairs);
+    if (pc.delta != 0 && ra > 0u) {
+        if (tid < ra) {
+            uint j = tid;
+            uint j2 = npairs + j;
+            float inv = pow(pc.base, -2.0 * float(j) / float(D));
+            float ang = float(pc.delta) * inv;
+            float c = cos(ang);
+            float s = sin(ang);
+            float a = unpackHalf2x16(sh16[j]).x;
+            float b = unpackHalf2x16(sh16[j2]).x;
+            sh16[j] = f32_to_f16(a * c - b * s);
+            sh16[j2] = f32_to_f16(a * s + b * c);
+        }
+        barrier();
+    }
+
+    if (tid < npairs) {
+        dst_kv16[pc.dst_word_off + r * npairs + tid] =
+            sh16[2u * tid] | (sh16[2u * tid + 1u] << 16);
+    }
+}

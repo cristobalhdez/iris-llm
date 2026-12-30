@@ -55,6 +55,7 @@ struct PC_Q4SparseDown { uint32_t IN; uint32_t OUT; uint32_t meta_off_w; uint32_
 struct PC_GateUpGelu { uint32_t T, IN, OUT; float yscale; uint32_t meta_w_off_g, meta_w_off_u, meta_stride_w, tiled; };
 struct PC_F32ToF16 { uint32_t npairs, dst_word_off; };
 struct PC_QkvNormRope { uint32_t T, NH, D; float eps; uint32_t has_w, rope_angles; float base; uint32_t pos0, write_x, write_kv16, dst_word_off; };
+struct PC_KvRopeShift { uint32_t T, NH, D, rope_angles; float base; int32_t delta; uint32_t src_word_off, dst_word_off; };
 struct PC_RmsAddQuantQ4 { uint32_t rows, H; float eps; };
 struct PC_Argmax { uint32_t rows, vocab; };
 
@@ -2046,6 +2047,272 @@ static bool selftest_dflash_capture(VkCtx& ctx, Pipeline& pipe) {
     return bad == 0;
 }
 
+struct FuzzyMatchResult {
+    bool hit = false;
+    int r_end = 0;
+    int s_end = 0;
+    int delta = 0;
+    int saved_tok = 0;
+};
+
+static FuzzyMatchResult find_best_fuzzy_match(const std::vector<int>& old_toks,
+                                              const std::vector<int>& new_toks,
+                                              int lcp, int halo, int tail_min,
+                                              int min_saved, bool allow_nonzero_delta,
+                                              uint32_t max_seq) {
+    FuzzyMatchResult best;
+    const int old_n = (int)old_toks.size();
+    const int P = (int)new_toks.size();
+    if (old_n <= 0 || P <= 0 || (uint64_t)old_n > (uint64_t)max_seq || (uint64_t)P > (uint64_t)max_seq)
+        return best;
+    if (lcp < 0 || lcp > std::min(old_n, P)) return best;
+    if (halo < 0) halo = 0;
+    if (tail_min < 1) tail_min = 1;
+    if (min_saved < 1) min_saved = 1;
+    const int max_s_end = P - tail_min;
+    if (max_s_end - (lcp + halo) < min_saved) return best;
+    if (old_n - (lcp + halo) < min_saved) return best;
+
+    auto consider = [&](int b_old, int b_new, int L) {
+        if (L <= 0 || b_old < lcp || b_new < lcp || b_old > old_n - L || b_new > P - L) return;
+        const int delta = b_new - b_old;
+        if (delta != 0 && !allow_nonzero_delta) return;
+        if (b_new > INT_MAX - halo) return;
+        const int r_end = b_new + halo;
+        const int s_end = std::min(b_new + L, max_s_end);
+        const int saved = s_end - r_end;
+        if (saved < min_saved || s_end >= P) return;
+        const int src_r = r_end - delta;
+        const int src_s = s_end - delta;
+        if (src_r < 0 || src_s > old_n) return;
+        bool better = false;
+        if (!best.hit || saved > best.saved_tok) {
+            better = true;
+        } else if (saved == best.saved_tok) {
+            const int ad_new = std::abs(delta), ad_old = std::abs(best.delta);
+            if (ad_new < ad_old || (ad_new == ad_old && r_end < best.r_end)) better = true;
+        }
+        if (better) {
+            best.hit = true;
+            best.r_end = r_end;
+            best.s_end = s_end;
+            best.delta = delta;
+            best.saved_tok = saved;
+        }
+    };
+
+    // 1) Fast exact common-suffix scan: optimal for any single early/middle edit (Delta==0 or !=0).
+    const int max_suf = std::min(old_n - lcp, P - lcp);
+    int suf = 0;
+    while (suf < max_suf && old_toks[(size_t)(old_n - 1 - suf)] == new_toks[(size_t)(P - 1 - suf)]) ++suf;
+    if (suf > 0) consider(old_n - suf, P - suf, suf);
+
+    // 2) Strictly O(N) anchored 16-gram rolling-hash matcher for templates where both
+    // header/body and tail changed. A hard extension work budget (4*(old_n+P) token
+    // comparisons) plus diagonal coverage tracking guarantees linear worst-case runtime
+    // even on adversarial all-identical prompts under global serving mutexes.
+    static constexpr int kGram = 16;
+    static constexpr int kStride = 32;
+    static constexpr uint32_t kBuckets = 1024u;
+    if (max_s_end - (lcp + halo) > best.saved_tok &&
+        old_n - lcp >= kGram + kStride && P - lcp >= kGram) {
+        static constexpr uint64_t kBase = 0x9E3779B185EBCA87ULL;
+        uint64_t pow_top = 1ULL; // kBase^(kGram - 1) mod 2^64
+        for (int i = 1; i < kGram; ++i) pow_top *= kBase;
+        auto mix_tok = [](int tok) -> uint64_t {
+            return (uint64_t)(uint32_t)tok * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL;
+        };
+        auto bucket_of = [](uint64_t h) -> uint32_t {
+            return (uint32_t)(((h ^ (h >> 30)) * 0x94D049BB133111EBULL) >> 54) & (kBuckets - 1u);
+        };
+
+        int32_t buckets[kBuckets][2];
+        std::memset(buckets, 0xFF, sizeof(buckets)); // -1
+        for (int p = lcp; p <= old_n - kGram; p += kStride) {
+            uint64_t h = 0ULL;
+            for (int k = 0; k < kGram; ++k) h = h * kBase + mix_tok(old_toks[(size_t)(p + k)]);
+            uint32_t b = bucket_of(h);
+            if (buckets[b][0] < 0) buckets[b][0] = p;
+            else if (buckets[b][1] < 0) buckets[b][1] = p;
+        }
+
+        // Direct-mapped diagonal coverage cache + hard linear extension budget.
+        int32_t diag_key[128];
+        int32_t diag_end[128];
+        for (int i = 0; i < 128; ++i) { diag_key[i] = INT32_MIN; diag_end[i] = -1; }
+        const int64_t ext_budget = 4LL * ((int64_t)old_n + (int64_t)P);
+        int64_t ext_work = 0;
+        int best_covered_end = -1;
+
+        uint64_t roll = 0ULL;
+        for (int k = 0; k < kGram; ++k) roll = roll * kBase + mix_tok(new_toks[(size_t)(lcp + k)]);
+        for (int pn = lcp; pn <= P - kGram && ext_work < ext_budget; ++pn) {
+            // If we already found a match covering through best_covered_end with optimal
+            // or near-optimal span on an identical-token run, skip probing inside it.
+            if (pn >= best_covered_end) {
+                uint32_t b = bucket_of(roll);
+                for (int slot_i = 0; slot_i < 2 && ext_work < ext_budget; ++slot_i) {
+                    int po = buckets[b][slot_i];
+                    if (po < 0) break;
+                    int diag = pn - po;
+                    if (diag != 0 && !allow_nonzero_delta) continue;
+                    uint32_t di = ((uint32_t)diag * 2654435761u) & 127u;
+                    if (diag_key[di] == diag && pn < diag_end[di]) continue;
+                    ext_work += kGram;
+                    if (std::memcmp(&old_toks[(size_t)po], &new_toks[(size_t)pn], (size_t)kGram * sizeof(int)) != 0)
+                        continue;
+                    int bo = po, bn = pn;
+                    while (bo > lcp && bn > lcp && ext_work < ext_budget &&
+                           old_toks[(size_t)(bo - 1)] == new_toks[(size_t)(bn - 1)]) {
+                        --bo; --bn; ++ext_work;
+                    }
+                    int co = po + kGram, cn = pn + kGram;
+                    while (co < old_n && cn < P && ext_work < ext_budget &&
+                           old_toks[(size_t)co] == new_toks[(size_t)cn]) {
+                        ++co; ++cn; ++ext_work;
+                    }
+                    diag_key[di] = diag;
+                    diag_end[di] = cn;
+                    const int prev_saved = best.saved_tok;
+                    consider(bo, bn, cn - bn);
+                    if (best.saved_tok > prev_saved && cn - bn >= halo + min_saved) {
+                        // A single match spanning [bn, cn) cannot be strictly beaten by another
+                        // match starting strictly inside [bn, cn) that ends <= cn; advance probe
+                        // floor to cn - min_saved when remaining tail cannot beat current best.
+                        if (cn > best_covered_end && (P - tail_min - cn) <= best.saved_tok)
+                            best_covered_end = cn;
+                    }
+                }
+            }
+            if (pn < P - kGram) {
+                roll -= mix_tok(new_toks[(size_t)pn]) * pow_top;
+                roll = roll * kBase + mix_tok(new_toks[(size_t)(pn + kGram)]);
+            }
+        }
+    }
+    return best;
+}
+
+static bool selftest_kv_rope_shift(VkCtx& ctx, Pipeline& pipe) {
+    auto run_case = [&](uint32_t T, uint32_t NH, uint32_t D, uint32_t ra, float base, int pos0, int delta) -> bool {
+        const size_t n = (size_t)T * NH * D;
+        const size_t words = n / 2;
+        std::vector<float> raw(n);
+        for (size_t i = 0; i < n; ++i)
+            raw[i] = std::sin((float)i * 0.031f + 0.17f) * 1.3f + std::cos((float)i * 0.019f) * 0.4f;
+        std::vector<uint16_t> src16(n), ref16(n);
+        const uint32_t half = D / 2u;
+        for (uint32_t r = 0; r < T * NH; ++r) {
+            int t = (int)(r / NH);
+            int p_old = pos0 + t;
+            for (uint32_t j = 0; j < half; ++j) {
+                float x0 = raw[(size_t)r * D + j];
+                float x1 = raw[(size_t)r * D + half + j];
+                if (j < ra) {
+                    float inv = std::pow(base, -2.0f * (float)j / (float)D);
+                    float a0 = (float)p_old * inv;
+                    float c0 = std::cos(a0), s0 = std::sin(a0);
+                    uint16_t h0 = f32_to_fp16(x0 * c0 - x1 * s0);
+                    uint16_t h1 = f32_to_fp16(x0 * s0 + x1 * c0);
+                    src16[(size_t)r * D + j] = h0;
+                    src16[(size_t)r * D + half + j] = h1;
+                    // Reference: apply R(delta) to quantized fp16 source (exact mathematical contract of shader)
+                    float q0 = fp16_to_f32(h0), q1 = fp16_to_f32(h1);
+                    // Exercise e == -25 subnormal rounding boundary on r==0, j==0 when delta != 0.
+                    if (r == 0u && j == 0u && delta != 0) {
+                        uint16_t sub0 = 0x0001u; // smallest positive fp16 subnormal (2^-24)
+                        uint16_t sub1 = 0x0000u;
+                        src16[(size_t)r * D + j] = sub0;
+                        src16[(size_t)r * D + half + j] = sub1;
+                        q0 = fp16_to_f32(sub0);
+                        q1 = 0.0f;
+                    }
+                    float ad = (float)delta * inv;
+                    float cd = std::cos(ad), sd = std::sin(ad);
+                    ref16[(size_t)r * D + j] = f32_to_fp16(q0 * cd - q1 * sd);
+                    ref16[(size_t)r * D + half + j] = f32_to_fp16(q0 * sd + q1 * cd);
+                } else {
+                    // Use distinct bit patterns on NoPE lanes to verify bit-exact passthrough.
+                    uint16_t nope0 = f32_to_fp16(x0);
+                    uint16_t nope1 = (uint16_t)(0x0001u + ((r * 17u + j) & 0x03FEu)); // subnormal fp16 bits
+                    src16[(size_t)r * D + j] = nope0;
+                    src16[(size_t)r * D + half + j] = nope1;
+                    ref16[(size_t)r * D + j] = nope0;
+                    ref16[(size_t)r * D + half + j] = nope1;
+                }
+            }
+        }
+        struct LocalBufGuard {
+            VkCtx* c;
+            VkBuf* b;
+            ~LocalBufGuard() { if (c && b) c->destroy_buffer(*b); }
+        };
+        const uint32_t src_off = 16u, dst_off = 32u;
+        VkBuf bsrc = ctx.create_buffer((words + src_off) * 4ull, true);
+        LocalBufGuard gsrc{&ctx, &bsrc};
+        VkBuf bdst = ctx.create_buffer((words + dst_off) * 4ull, true);
+        LocalBufGuard gdst{&ctx, &bdst};
+        std::memset(bsrc.mapped, 0, bsrc.bytes);
+        std::memset(bdst.mapped, 0xAA, bdst.bytes);
+        std::memcpy((uint32_t*)bsrc.mapped + src_off, src16.data(), n * 2);
+        {
+            Cmd cmd(ctx);
+            PC_KvRopeShift pc{T, NH, D, ra, base, delta, src_off, dst_off};
+            cmd.dispatch(pipe, {&bsrc, &bdst}, &pc, sizeof(pc), T * NH, 1, 1);
+            cmd.submit_wait();
+        }
+        std::vector<uint16_t> got16(n);
+        ctx.download(bdst, got16.data(), n * 2, (uint64_t)dst_off * 4ull);
+
+        int nope_bad = 0;
+        float max_rot_err = 0.0f;
+        for (uint32_t r = 0; r < T * NH; ++r) {
+            for (uint32_t j = 0; j < half; ++j) {
+                uint16_t g0 = got16[(size_t)r * D + j], g1 = got16[(size_t)r * D + half + j];
+                uint16_t e0 = ref16[(size_t)r * D + j], e1 = ref16[(size_t)r * D + half + j];
+                if (j >= ra) {
+                    if (g0 != e0 || g1 != e1) ++nope_bad;
+                } else {
+                    float d0 = std::fabs(fp16_to_f32(g0) - fp16_to_f32(e0));
+                    float d1 = std::fabs(fp16_to_f32(g1) - fp16_to_f32(e1));
+                    if (d0 > max_rot_err) max_rot_err = d0;
+                    if (d1 > max_rot_err) max_rot_err = d1;
+                }
+            }
+        }
+        return nope_bad == 0 && max_rot_err <= 2e-3f;
+    };
+    bool ok = true;
+    ok = run_case(5u, 2u, 256u, 128u, 10000.0f, 120, 37) && ok;     // sliding layer +delta
+    ok = run_case(4u, 2u, 512u, 64u, 1000000.0f, 600, -19) && ok;   // full layer partial_rotary -delta
+    ok = run_case(3u, 8u, 128u, 64u, 1000000.0f, 400, 113) && ok;   // DFlash draft KV +delta
+    ok = run_case(2u, 2u, 512u, 64u, 1000000.0f, 300, 0) && ok;     // delta==0 exact bit-copy
+    // Also unit-test host O(N) fuzzy matcher on Delta==0, Delta!=0, middle-block, and adversarial repeats.
+    if (ok) {
+        std::vector<int> old_t(2048), new_t(2048);
+        for (int i = 0; i < 2048; ++i) old_t[(size_t)i] = 100 + (i * 13) % 50000;
+        new_t = old_t;
+        for (int i = 100; i < 116; ++i) new_t[(size_t)i] = 99999 + i; // Delta==0 edit [100..116)
+        auto m0 = find_best_fuzzy_match(old_t, new_t, 100, 512, 64, 256, true, 8192);
+        ok = ok && m0.hit && m0.delta == 0 && m0.r_end == 628 && m0.s_end == 1984 && m0.saved_tok == 1356;
+        // Delta != 0 (+20 insertion + tail edit so rolling-hash middle-block path is exercised)
+        std::vector<int> ins_t(old_t.begin(), old_t.begin() + 120);
+        for (int i = 0; i < 20; ++i) ins_t.push_back(88000 + i);
+        ins_t.insert(ins_t.end(), old_t.begin() + 120, old_t.begin() + 1950);
+        for (int i = 0; i < 40; ++i) ins_t.push_back(77000 + i);
+        auto m1 = find_best_fuzzy_match(old_t, ins_t, 120, 512, 64, 256, true, 8192);
+        ok = ok && m1.hit && m1.delta == 20 && m1.r_end == 652 && m1.s_end == 1946 && m1.saved_tok == 1294;
+        // Adversarial all-identical sequence with lcsuf==0 must hit path 2 and stay O(N).
+        std::vector<int> rep_o(8192, 7), rep_n(8192, 7);
+        rep_n[50] = 8;
+        rep_n[8191] = 9;
+        auto m2 = find_best_fuzzy_match(rep_o, rep_n, 50, 512, 64, 256, true, 16384);
+        ok = ok && m2.hit && m2.saved_tok >= 7000;
+    }
+    std::fprintf(stderr, "  kv_rope_shift_f16 + fuzzy_matcher selftest: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 static bool selftest_draft_silu(VkCtx& ctx, Pipeline& pipe) {
     const int T = 2, IN = 64;
     std::vector<float> A((size_t)T * IN), B((size_t)T * IN);
@@ -2254,7 +2521,7 @@ Model::~Model() {
                             &p_add_rmsnorm_quant_q8, &p_add_rmsnorm_quant_q4,
                             &p_add_scale_rmsnorm_quant_q4, &p_add, &p_scale, &p_ple_combine,
                             &p_softcap, &p_rmsnorm_add, &p_rmsnorm_quant_q4,
-                            &p_qkv_norm_rope_kv16, &p_rmsnorm_add_quant_q4,
+                            &p_qkv_norm_rope_kv16, &p_kv_rope_shift_f16, &p_rmsnorm_add_quant_q4,
                             &p_dflash_capture, &p_draft_attn, &p_silu_mul_quant_q8,
                             &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_rope_rows,
                             &p_kv_store_rows, &p_quant_q8, &p_quant_q4_act, &p_fwht_quant_q4_act,
@@ -2287,6 +2554,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     q4_swizzle_auto = false;
     prefill_kv_share_elide = env_on("IRIS_PREFILL_KV_SHARE_ELIDE");
     prefill_dflash_approx_tap36 = env_on("IRIS_PREFILL_DFLASH_APPROX_TAP36");
+    fuzzy_prefix_enabled = env_on("IRIS_SERVE_FUZZY_PREFIX");
     fuse_gate_up_gelu = env_on("IRIS_FUSE_GATE_UP_GELU");
     if (const char* e = std::getenv("IRIS_Q4_BK32_SWIZZLE")) {
         if (e[0] != '\0') {
@@ -2562,6 +2830,16 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     std::fprintf(stderr, "model cfg: layers=%d hidden=%d heads=%d kv=%d dim_s=%d dim_f=%d vocab=%d eps=%g softcap=%g shared_from=%d\n",
                  cfg.n_layers, cfg.hidden, cfg.n_heads, cfg.n_kv, cfg.head_dim_sliding, cfg.head_dim_full,
                  cfg.vocab, cfg.rms_eps, cfg.softcap, cfg.first_shared);
+    fuzzy_prefix_halo = cfg.sliding_window;
+    if (const char* eh = std::getenv("IRIS_SERVE_FUZZY_HALO")) {
+        if (eh[0] != '\0') {
+            char* end = nullptr;
+            long v = std::strtol(eh, &end, 10);
+            if (end != eh && *end == '\0' && v >= 0 && v <= 32768L) fuzzy_prefix_halo = (int)v;
+        }
+    }
+    fuzzy_prefix_tail = std::max(1, env_int_min1("IRIS_SERVE_FUZZY_TAIL", 64));
+    fuzzy_prefix_min_saved = std::max(1, env_int_min1("IRIS_SERVE_FUZZY_MIN_SAVED", 256));
 
     // ---- load weights ----
     size_t total_loaded = 0;
@@ -3149,6 +3427,21 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             p_qkv_norm_rope_kv16 = Pipeline{};
             fuse_qkv_norm_rope = false;
             qkv_norm_rope_ok = false;
+        }
+    }
+    if (fuzzy_prefix_enabled) {
+        try {
+            p_kv_rope_shift_f16 = loadp("kv_rope_shift_f16", 2);
+            kv_rope_shift_ok = selftest_kv_rope_shift(*ctx, p_kv_rope_shift_f16);
+            if (!kv_rope_shift_ok) throw std::runtime_error("kv_rope_shift_f16 selftest failed");
+            if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
+            std::fprintf(stderr, "  IRIS_SERVE_FUZZY_PREFIX=1 active (controlled-approx differential KV reuse: halo=%d tail=%d min_saved=%d rope_shift=ON)\n",
+                         fuzzy_prefix_halo, fuzzy_prefix_tail, fuzzy_prefix_min_saved);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  kv_rope_shift_f16 unavailable (%s); disabling IRIS_SERVE_FUZZY_PREFIX\n", e.what());
+            ctx->destroy_pipeline(p_kv_rope_shift_f16);
+            kv_rope_shift_ok = false;
+            fuzzy_prefix_enabled = false;
         }
     }
     if (fuse_postff_ple) {
@@ -5665,9 +5958,34 @@ Model::PrefixReusePlan Model::prefix_reuse_plan(const std::vector<int>& tokens) 
     // exact prefix) is the only non-divergent case.
     plan.divergence = (lcp < old_n);
     plan.exact_hit = (n == old_n && lcp == n);
-    // Cached history only remains valid for the common prefix [0, lcp).
+    const int exact_computed = (lcp >= n) ? std::min(1, n) : (n - lcp);
+    if (fuzzy_prefix_enabled && !plan.exact_hit && exact_computed > fuzzy_prefix_min_saved) {
+        const bool can_shift = kv_rope_shift_ok && p_kv_rope_shift_f16.pipe != VK_NULL_HANDLE &&
+                               b_mlp.buf != VK_NULL_HANDLE;
+        FuzzyMatchResult fm = find_best_fuzzy_match(kv_token_history, tokens, lcp,
+                                                    fuzzy_prefix_halo, fuzzy_prefix_tail,
+                                                    fuzzy_prefix_min_saved, can_shift, MAX_SEQ);
+        if (fm.hit) {
+            const int fuzzy_computed = (fm.r_end - lcp) + (n - fm.s_end);
+            if (exact_computed - fuzzy_computed >= fuzzy_prefix_min_saved) {
+                plan.fuzzy_hit = true;
+                plan.fuzzy_r_end = fm.r_end;
+                plan.fuzzy_s_end = fm.s_end;
+                plan.fuzzy_delta = fm.delta;
+                plan.fuzzy_saved_tok = fm.saved_tok;
+            }
+        }
+    }
+    // Cached history only remains valid for the common prefix [0, lcp); prefill_with_plan
+    // re-commits Segment 1 [lcp, r_end), reused [r_end, s_end), and Segment 2 [s_end, n).
     kv_token_history.resize((size_t)lcp);
-    if (plan.divergence) {
+    if (plan.fuzzy_hit) {
+        const int keep_hi = std::max(n, plan.fuzzy_s_end - plan.fuzzy_delta);
+        if (keep_hi < old_n) {
+            reset_draft_kv_from(keep_hi, 0);
+            plan.draft_kv_reset = true;
+        }
+    } else if (plan.divergence) {
         // Keep the reused prefix [0, lcp) warm in draft KV; invalidate only the tail.
         reset_draft_kv_from(lcp, 0);
         plan.draft_kv_reset = true;
@@ -5707,12 +6025,14 @@ Model::PrefixSlotPlan Model::prefix_pool_plan(const std::vector<int>& tokens) {
     const int n = (int)tokens.size();
 
     int best_slot = 0, best_lcp = -1;
+    std::vector<int> slot_lcps((size_t)S, 0);
     for (int s = 0; s < S; ++s) {
         const auto& m = prefix_slots_meta[(size_t)s];
         const int old_n = (int)m.tokens.size();
         const int lim = std::min(old_n, n);
         int lcp = 0;
         while (lcp < lim && m.tokens[(size_t)lcp] == tokens[(size_t)lcp]) ++lcp;
+        slot_lcps[(size_t)s] = lcp;
         // Longest common prefix wins; ties go to the LRU slot (smallest
         // last_used; never-used slots carry 0 so they are preferred).
         if (best_lcp < 0 || lcp > best_lcp ||
@@ -5736,19 +6056,81 @@ Model::PrefixSlotPlan Model::prefix_pool_plan(const std::vector<int>& tokens) {
         }
         reuse_pos = 0;
     }
+
+    const int exact_reuse = std::min(reuse_pos, n);
+    const int exact_computed = (exact_reuse >= n) ? std::min(1, n) : (n - exact_reuse);
+    FuzzyMatchResult best_fm{};
+    int best_fm_slot = -1;
+    int best_fm_lcp = 0;
+    int best_fm_computed = exact_computed;
+    if (fuzzy_prefix_enabled && n > 0 && exact_computed > fuzzy_prefix_min_saved) {
+        const bool can_shift = kv_rope_shift_ok && p_kv_rope_shift_f16.pipe != VK_NULL_HANDLE &&
+                               b_mlp.buf != VK_NULL_HANDLE;
+        for (int s = 0; s < S; ++s) {
+            const auto& m = prefix_slots_meta[(size_t)s];
+            if (m.tokens.empty()) continue;
+            const int lcp_s = slot_lcps[(size_t)s];
+            const bool sw_s = (prefix_active_slot >= 0 && s != prefix_active_slot);
+            int tail_min_s = std::max(1, fuzzy_prefix_tail);
+            if (dflash_enabled && draft && draft_kv_slots <= 1 && sw_s)
+                tail_min_s = std::max(tail_min_s, draft->sliding_window);
+            FuzzyMatchResult fm = find_best_fuzzy_match(m.tokens, tokens, lcp_s,
+                                                        fuzzy_prefix_halo, tail_min_s,
+                                                        fuzzy_prefix_min_saved, can_shift, MAX_SEQ);
+            if (!fm.hit) continue;
+            const int f_comp = (fm.r_end - lcp_s) + (n - fm.s_end);
+            if (exact_computed - f_comp < fuzzy_prefix_min_saved) continue;
+            if (best_fm_slot < 0 || f_comp < best_fm_computed ||
+                (f_comp == best_fm_computed &&
+                 m.last_used < prefix_slots_meta[(size_t)best_fm_slot].last_used)) {
+                best_fm = fm;
+                best_fm_slot = s;
+                best_fm_lcp = lcp_s;
+                best_fm_computed = f_comp;
+            }
+        }
+    }
+    if (best_fm_slot >= 0) {
+        slot = best_fm_slot;
+        reuse_pos = best_fm_lcp;
+        plan.fuzzy_hit = true;
+        plan.fuzzy_r_end = best_fm.r_end;
+        plan.fuzzy_s_end = best_fm.s_end;
+        plan.fuzzy_delta = best_fm.delta;
+        plan.fuzzy_saved_tok = best_fm.saved_tok;
+    }
+
     PrefixSlotState& meta = prefix_slots_meta[(size_t)slot];
     plan.slot = slot;
     plan.prev_valid = (int)meta.tokens.size();
     plan.reuse_pos = reuse_pos;
     plan.divergence = (reuse_pos < plan.prev_valid);
-    plan.exact_hit = (n == plan.prev_valid && reuse_pos == n);
+    plan.exact_hit = (!plan.fuzzy_hit && n == plan.prev_valid && reuse_pos == n);
     plan.switched_slot = (prefix_active_slot >= 0 && slot != prefix_active_slot);
-    plan.evicted = (plan.prev_valid > 0 && reuse_pos == 0);
+    plan.evicted = (!plan.fuzzy_hit && plan.prev_valid > 0 && reuse_pos == 0);
     plan.evicted_valid = plan.evicted ? plan.prev_valid : 0;
     // Cached history in the selected slot only remains valid for [0, reuse_pos).
     meta.tokens.resize((size_t)reuse_pos);
     meta.last_used = ++prefix_slot_clock;
-    if (draft_kv_slots > 1) {
+    if (plan.fuzzy_hit) {
+        if (draft_kv_slots > 1) {
+            const int keep_hi = std::max(n, plan.fuzzy_s_end - plan.fuzzy_delta);
+            if (keep_hi < plan.prev_valid) {
+                reset_draft_kv_from(keep_hi, slot);
+                plan.draft_kv_reset = true;
+            }
+        } else if (plan.switched_slot) {
+            reset_draft_kv_state();
+            plan.draft_kv_reset = true;
+            plan.fuzzy_skip_draft_shift = true;
+        } else {
+            const int keep_hi = std::max(n, plan.fuzzy_s_end - plan.fuzzy_delta);
+            if (keep_hi < plan.prev_valid) {
+                reset_draft_kv_from(keep_hi, 0);
+                plan.draft_kv_reset = true;
+            }
+        }
+    } else if (draft_kv_slots > 1) {
         // Per-slot draft KV: keep other slots intact and reset only the diverged tail.
         if (plan.divergence) {
             reset_draft_kv_from(reuse_pos, slot);
@@ -5788,6 +6170,175 @@ void Model::prefix_pool_commit(const int* tokens, int T, int pos0, int slot) {
     // Forward from pos0 overwrites any stale cached rows from pos0 onward.
     hist.resize((size_t)pos0);
     hist.insert(hist.end(), tokens, tokens + T);
+}
+
+void Model::apply_fuzzy_kv_shift(Cmd& cmd, int src_pos0, int dst_pos0, int count, int kv_slot,
+                                 int total_prompt_len, int prev_valid, bool shift_draft) {
+    if (count <= 0) return;
+    if (kv_slot < 0 || kv_slot >= std::max(1, kv_slots))
+        throw std::runtime_error("apply_fuzzy_kv_shift kv_slot out of range");
+    if (src_pos0 < 0 || dst_pos0 < 0 ||
+        (uint64_t)src_pos0 + (uint64_t)count > (uint64_t)MAX_SEQ ||
+        (uint64_t)dst_pos0 + (uint64_t)count > (uint64_t)MAX_SEQ)
+        throw std::runtime_error("apply_fuzzy_kv_shift position range exceeds MAX_SEQ");
+    const int delta = dst_pos0 - src_pos0;
+    if (delta == 0) return;
+    if (!kv_rope_shift_ok || p_kv_rope_shift_f16.pipe == VK_NULL_HANDLE || b_mlp.buf == VK_NULL_HANDLE || b_mlp.bytes == 0)
+        throw std::runtime_error("apply_fuzzy_kv_shift called without ready kv_rope_shift_f16 pipeline/scratch");
+
+    auto shift_pair = [&](VkBuf& bk, VkBuf& bv, uint64_t slot_base_words,
+                          uint32_t nh, uint32_t D, uint32_t ro_angles, float ro_base) {
+        if (D == 0u || (D & 1u) != 0u || D > 512u || nh == 0u)
+            throw std::runtime_error("apply_fuzzy_kv_shift invalid head dimensions");
+        const uint64_t row_words = (uint64_t)nh * (uint64_t)(D >> 1u);
+        const uint64_t row_bytes = row_words * 4ull;
+        if (row_bytes == 0ull || b_mlp.bytes < row_bytes)
+            throw std::runtime_error("apply_fuzzy_kv_shift scratch buffer too small for 1 KV row");
+        const int max_ch = (int)std::min<uint64_t>((uint64_t)count,
+                                                   std::min<uint64_t>(b_mlp.bytes / row_bytes, 4096ull));
+        auto do_chunk = [&](int off, int ch) {
+            const uint64_t src_w = slot_base_words + (uint64_t)(src_pos0 + off) * row_words;
+            const uint64_t dst_w = slot_base_words + (uint64_t)(dst_pos0 + off) * row_words;
+            const uint64_t nbytes = (uint64_t)ch * row_bytes;
+            if (dst_w > (uint64_t)UINT32_MAX)
+                throw std::runtime_error("apply_fuzzy_kv_shift word offset exceeds 32-bit range");
+            // Value cache: position-invariant, overlap-safe staged copy via b_mlp.
+            cmd.copy_buf(bv, b_mlp, src_w * 4ull, 0, nbytes);
+            cmd.copy_buf(b_mlp, bv, 0, dst_w * 4ull, nbytes);
+            // Key cache: stage into b_mlp then apply half-split R(delta) into dst.
+            cmd.copy_buf(bk, b_mlp, src_w * 4ull, 0, nbytes);
+            PC_KvRopeShift pc{(uint32_t)ch, nh, D, ro_angles, ro_base, (int32_t)delta, 0u, (uint32_t)dst_w};
+            cmd.dispatch(p_kv_rope_shift_f16, {&b_mlp, &bk}, &pc, sizeof(pc), (uint32_t)ch * nh, 1, 1);
+        };
+        if (delta > 0) {
+            // Right shift: process chunks from tail to head so overlapping ranges never clobber unread rows.
+            for (int end = count; end > 0; end -= max_ch) {
+                int ch = std::min(max_ch, end);
+                do_chunk(end - ch, ch);
+            }
+        } else {
+            // Left shift: process chunks from head to tail.
+            for (int off = 0; off < count; off += max_ch) {
+                int ch = std::min(max_ch, count - off);
+                do_chunk(off, ch);
+            }
+        }
+    };
+
+    // Controlled-approximation differential KV shift: rotates/moves [src_pos0, src_pos0+count)
+    // across all own-KV layers (including full-attention 5,11,17,23 with partial_rotary NoPE
+    // bit-exact preservation) and per-slot DFlash draft_kv (W=1024). Segment 1 [a, r_end) and
+    // Segment 2 [s_end, P) recompute exact KV for edited/halo/tail spans; quality (KL/top1/tau)
+    // is validated empirically, and IRIS_SERVE_FUZZY_HALO may be raised (e.g. 1024) as needed.
+    for (int l = 0; l < cfg.first_shared; ++l) {
+        if (kv_k[(size_t)l].buf == VK_NULL_HANDLE || kv_v[(size_t)l].buf == VK_NULL_HANDLE) continue;
+        const uint32_t D = (uint32_t)layers[(size_t)l].D;
+        const bool full = (cfg.layer_types[(size_t)l] == 1);
+        const uint32_t ro_angles = full
+            ? std::min<uint32_t>(D / 2u, (uint32_t)(cfg.partial_rotary * D / 2.0f))
+            : (D / 2u);
+        const float ro_base = full ? cfg.rope_theta_full : cfg.rope_theta_sliding;
+        const uint64_t row_words = (uint64_t)cfg.n_kv * (uint64_t)(D >> 1u);
+        const uint64_t slot_base_words = (uint64_t)kv_slot * (uint64_t)MAX_SEQ * row_words;
+        shift_pair(kv_k[(size_t)l], kv_v[(size_t)l], slot_base_words,
+                   (uint32_t)cfg.n_kv, D, ro_angles, ro_base);
+    }
+
+    if (dflash_enabled && draft && !draft_kv_k.empty() && shift_draft) {
+        const int dslot = (draft_kv_slots > 1) ? kv_slot : 0;
+        const size_t dbase = (size_t)dslot * (size_t)draft->n_layers;
+        const uint32_t dD = (uint32_t)draft->head_dim;
+        const uint32_t dnh = (uint32_t)draft->n_kv;
+        const uint32_t dro = dD / 2u;
+        const uint64_t drow_bytes = (uint64_t)dnh * (uint64_t)dD * 2ull;
+        for (int l = 0; l < draft->n_layers; ++l) {
+            size_t idx = dbase + (size_t)l;
+            if (idx >= draft_kv_k.size() || idx >= draft_kv_v.size()) break;
+            shift_pair(draft_kv_k[idx], draft_kv_v[idx], 0ull, dnh, dD, dro, draft->rope_theta);
+        }
+        // When delta < 0 (deletion), host reset_draft_kv_from preserved [P, src_pos0 + count)
+        // until the shift finished; zero that stale tail now on the GPU.
+        const int clear_hi = std::min((int)MAX_SEQ, std::min(prev_valid, src_pos0 + count));
+        if (total_prompt_len >= 0 && clear_hi > total_prompt_len && (drow_bytes % 4ull) == 0ull) {
+            const uint64_t zoff = (uint64_t)total_prompt_len * drow_bytes;
+            const uint64_t zbytes = (uint64_t)(clear_hi - total_prompt_len) * drow_bytes;
+            bool did_fill = false;
+            for (int l = 0; l < draft->n_layers; ++l) {
+                size_t idx = dbase + (size_t)l;
+                if (idx >= draft_kv_k.size() || idx >= draft_kv_v.size()) break;
+                if (zoff + zbytes <= draft_kv_k[idx].bytes) {
+                    vkCmdFillBuffer(cmd.cb, draft_kv_k[idx].buf, zoff, zbytes, 0u);
+                    did_fill = true;
+                }
+                if (zoff + zbytes <= draft_kv_v[idx].bytes) {
+                    vkCmdFillBuffer(cmd.cb, draft_kv_v[idx].buf, zoff, zbytes, 0u);
+                    did_fill = true;
+                }
+            }
+            if (did_fill) cmd.barrier();
+        }
+    }
+}
+
+int Model::prefill_with_plan(const std::vector<int>& ids, const PrefixReusePlan& plan,
+                             Cmd& cmd, int kv_slot) {
+    const int P = (int)ids.size();
+    if (P <= 0) throw std::runtime_error("prefill_with_plan called with empty token sequence");
+    if ((uint64_t)P > (uint64_t)MAX_SEQ)
+        throw std::runtime_error("prefill_with_plan prompt exceeds MAX_SEQ");
+    int lastT = 0;
+    if (!plan.fuzzy_hit) {
+        int compute_from = std::min(plan.reuse_pos, P);
+        if (compute_from >= P) compute_from = P - 1;
+        if (compute_from < 0) compute_from = 0;
+        for (int pos = compute_from; pos < P;) {
+            int T = std::min<int>((int)MAX_T, P - pos);
+            int tail_rows = (pos + T < P) ? 0 : 1;
+            forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot, nullptr, nullptr, tail_rows, P);
+            lastT = T;
+            pos += T;
+        }
+        return lastT;
+    }
+
+    const int a = plan.reuse_pos;
+    const int r_end = plan.fuzzy_r_end;
+    const int s_end = plan.fuzzy_s_end;
+    const int delta = plan.fuzzy_delta;
+    const int saved = s_end - r_end;
+    const int src_pos0 = r_end - delta;
+    if (a < 0 || r_end < a || saved <= 0 || s_end >= P ||
+        src_pos0 < 0 || src_pos0 + saved > plan.prev_valid || plan.prev_valid > (int)MAX_SEQ) {
+        throw std::runtime_error("prefill_with_plan invalid fuzzy plan bounds");
+    }
+
+    // 1) Shift/re-rotate cached KV [r_end - delta, s_end - delta) -> [r_end, s_end) before Segment 1 overwrites.
+    if (delta != 0) {
+        apply_fuzzy_kv_shift(cmd, src_pos0, r_end, saved, kv_slot, P, plan.prev_valid, !plan.fuzzy_skip_draft_shift);
+    }
+
+    // 2) Segment 1: recompute edited span + sliding-window halo [a, r_end) (tail_rows=0 elides shared tail).
+    for (int pos = a; pos < r_end;) {
+        int T = std::min<int>((int)MAX_T, r_end - pos);
+        forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot, nullptr, nullptr, 0, P);
+        pos += T;
+    }
+
+    // 3) Advance KV token history across the reused block [r_end, s_end) so Segment 2 commits contiguously.
+    if (prefix_reuse_enabled) {
+        if (prefix_pool_slots > 1) prefix_pool_commit(ids.data() + r_end, saved, r_end, kv_slot);
+        else if (kv_slot == 0) prefix_commit(ids.data() + r_end, saved, r_end);
+    }
+
+    // 4) Segment 2: recompute trailing suffix/tail [s_end, P) producing final hidden state in b_y[lastT - 1].
+    for (int pos = s_end; pos < P;) {
+        int T = std::min<int>((int)MAX_T, P - pos);
+        int tail_rows = (pos + T < P) ? 0 : 1;
+        forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot, nullptr, nullptr, tail_rows, P);
+        lastT = T;
+        pos += T;
+    }
+    return lastT;
 }
 
 void Model::debug_dump_target_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot) {

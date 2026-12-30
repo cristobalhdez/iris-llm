@@ -830,6 +830,8 @@ struct ServerState {
     std::vector<uint64_t> prefix_slot_misses;
     uint64_t prefix_slot_switches = 0;
     uint64_t prefix_slot_evictions = 0;
+    uint64_t fuzzy_prefix_hits = 0;
+    uint64_t fuzzy_saved_tokens = 0;
     uint64_t requests = 0;
     uint64_t chat_requests = 0;
     // Opt-in IRIS_SERVE_MICROBATCH=1 telemetry/state.
@@ -2743,6 +2745,7 @@ void run_generation_mb(ServerState& st, const std::vector<int>& ids, int max_tok
         std::fprintf(stderr,
                      "SERVE_REQ n=%llu prompt_tokens=%d cached_tokens=%d computed_tokens=%d "
                      "prev_valid=0 reuse_pos=0 divergence=0 draft_kv_reset=0 exact_hit=0 "
+                     "fuzzy_hit=0 fuzzy_saved_tok=0 fuzzy_delta=0 "
                      "completion_tokens=%d prefill_ms=%.3f decode_ms=%.3f total_ms=%.3f mb_batch=%d\n",
                      (unsigned long long)st.requests, gr.prompt_tokens, gr.cached_tokens, gr.computed_tokens,
                      gr.completion_tokens, gr.prefill_ms, gr.decode_ms, gr.total_ms, st.microbatch_max);
@@ -2786,6 +2789,12 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         plan.divergence = pool_plan.divergence;
         plan.exact_hit = pool_plan.exact_hit;
         plan.draft_kv_reset = pool_plan.draft_kv_reset;
+        plan.fuzzy_hit = pool_plan.fuzzy_hit;
+        plan.fuzzy_r_end = pool_plan.fuzzy_r_end;
+        plan.fuzzy_s_end = pool_plan.fuzzy_s_end;
+        plan.fuzzy_delta = pool_plan.fuzzy_delta;
+        plan.fuzzy_saved_tok = pool_plan.fuzzy_saved_tok;
+        plan.fuzzy_skip_draft_shift = pool_plan.fuzzy_skip_draft_shift;
     } else {
         plan = model.prefix_reuse_plan(ids);
     }
@@ -2799,8 +2808,13 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
     }
     if (compute_from < 0) compute_from = 0;
     gr.prompt_tokens = P;
-    gr.cached_tokens = compute_from; // prompt tokens whose KV came from the prefix cache
-    gr.computed_tokens = P - compute_from;
+    if (plan.fuzzy_hit) {
+        gr.cached_tokens = std::max(0, std::min(P - 1, plan.reuse_pos + plan.fuzzy_saved_tok));
+        gr.computed_tokens = P - gr.cached_tokens;
+    } else {
+        gr.cached_tokens = compute_from; // prompt tokens whose KV came from the prefix cache
+        gr.computed_tokens = P - compute_from;
+    }
 
     auto t_pre0 = std::chrono::steady_clock::now();
     Cmd cmd(*st.ctx);
@@ -2828,20 +2842,11 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         && model.p_argmax.pipe != VK_NULL_HANDLE;
     if (env_on_greedy("IRIS_GREEDY_GPU_ARGMAX") && greedy_gpu)
         std::fprintf(stderr, "GREEDY_GPU_ARGMAX=1 active\n");
-    int last_start = compute_from;
     int lastT = 0;
     Model::ArgmaxRow gpu_row{};
     std::vector<float> logits;
     try {
-        for (int pos = compute_from; pos < P;) {
-            int T = std::min<int>((int)model.MAX_T, P - pos);
-            int tail_rows = (pos + T < P) ? 0 : 1;
-            model.forward(ids.data() + pos, T, pos, cmd, true, false, true, kv_slot, nullptr, nullptr, tail_rows, P);
-            last_start = pos;
-            lastT = T;
-            pos += T;
-        }
-        (void)last_start;
+        lastT = model.prefill_with_plan(ids, plan, cmd, kv_slot);
         if (greedy_gpu) gpu_row = model.argmax_rows_from(cmd, model.b_y, lastT - 1, 1, true)[0];
         else logits = model.lm_head_rows(cmd, lastT - 1, 1);
     } catch (...) {
@@ -3301,6 +3306,10 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
 
     if (gr.cached_tokens > 0) ++st.prefix_kv_hits;
     else ++st.prefix_kv_misses;
+    if (plan.fuzzy_hit) {
+        ++st.fuzzy_prefix_hits;
+        st.fuzzy_saved_tokens += (uint64_t)std::max(0, plan.fuzzy_saved_tok);
+    }
     if (!st.prefix_slot_hits.empty() && st.prefix_slot_misses.size() == st.prefix_slot_hits.size()) {
         const int nslots = (int)st.prefix_slot_hits.size();
         const int si = std::max(0, std::min(kv_slot, nslots - 1));
@@ -3329,11 +3338,13 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
     std::fprintf(stderr,
                  "SERVE_REQ n=%llu prompt_tokens=%d cached_tokens=%d computed_tokens=%d "
                  "prev_valid=%d reuse_pos=%d divergence=%d draft_kv_reset=%d exact_hit=%d "
+                 "fuzzy_hit=%d fuzzy_saved_tok=%d fuzzy_delta=%d "
                  "completion_tokens=%d prefill_ms=%.3f decode_ms=%.3f total_ms=%.3f "
                  "slot=%d switch=%d evict=%d\n",
                  (unsigned long long)st.requests, gr.prompt_tokens, gr.cached_tokens, gr.computed_tokens,
                  plan.prev_valid, plan.reuse_pos, (int)plan.divergence, (int)plan.draft_kv_reset,
-                 (int)plan.exact_hit, gr.completion_tokens, gr.prefill_ms, gr.decode_ms, gr.total_ms,
+                 (int)plan.exact_hit, (int)plan.fuzzy_hit, plan.fuzzy_saved_tok, plan.fuzzy_delta,
+                 gr.completion_tokens, gr.prefill_ms, gr.decode_ms, gr.total_ms,
                  kv_slot, (int)pool_plan.switched_slot, (int)pool_plan.evicted);
     std::fflush(stderr);
 }
@@ -3868,7 +3879,7 @@ void handle_client(int fd, ServerState& st, uint64_t conn_seq) {
         double dms, vms;
         bool dflag, mben, mbguard;
         int mbmx, pslots;
-        uint64_t pssw, psev;
+        uint64_t pssw, psev, fzhits, fzsaved;
         std::vector<uint64_t> pshits, psmiss;
         {
             std::lock_guard<std::mutex> lock(st.gen_mutex);
@@ -3879,6 +3890,8 @@ void handle_client(int fd, ServerState& st, uint64_t conn_seq) {
             psmiss = st.prefix_slot_misses;
             pssw = st.prefix_slot_switches;
             psev = st.prefix_slot_evictions;
+            fzhits = st.fuzzy_prefix_hits;
+            fzsaved = st.fuzzy_saved_tokens;
             dflag = st.dflash_flag;
             cycles = st.spec_cycles;
             drafted = st.spec_drafted;
@@ -3911,6 +3924,8 @@ void handle_client(int fd, ServerState& st, uint64_t conn_seq) {
                            ",\"prefix_slot_misses\":" + arr_json(psmiss) +
                            ",\"prefix_slot_switches\":" + std::to_string(pssw) +
                            ",\"prefix_slot_evictions\":" + std::to_string(psev) +
+                           ",\"fuzzy_prefix_hits\":" + std::to_string(fzhits) +
+                           ",\"fuzzy_saved_tokens\":" + std::to_string(fzsaved) +
                            ",\"dflash_enabled\":" + std::string(dflag ? "true" : "false") +
                            ",\"spec_cycles\":" + std::to_string(cycles) +
                            ",\"spec_tau\":" + jnum(tau) +
@@ -4197,6 +4212,17 @@ int main(int argc, char** argv) {
                                  prefix_slots_req, model.kv_slots);
                 }
             }
+            std::fflush(stderr);
+        }
+        if (!serve_microbatch_env && model.fuzzy_prefix_enabled) {
+            std::fprintf(stderr,
+                         "IRIS_SERVE_FUZZY_PREFIX=1 active in serve (halo=%d tail=%d min_saved=%d slots=%d)\n",
+                         model.fuzzy_prefix_halo, model.fuzzy_prefix_tail,
+                         model.fuzzy_prefix_min_saved, model.prefix_pool_slots);
+            std::fflush(stderr);
+        } else if (serve_microbatch_env && env_on_greedy("IRIS_SERVE_FUZZY_PREFIX")) {
+            std::fprintf(stderr,
+                         "IRIS_SERVE_FUZZY_PREFIX=1 ignored: IRIS_SERVE_MICROBATCH=1 active (prefix reuse disabled)\n");
             std::fflush(stderr);
         }
         auto t1 = std::chrono::steady_clock::now();

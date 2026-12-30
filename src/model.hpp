@@ -118,6 +118,11 @@ public:
     bool q4_swizzle_auto = false;  // IRIS_Q4_SWIZZLE=auto: size group_n per IN to fit <=1.5 MiB in 2 MiB L2
     bool prefill_kv_share_elide = false; // IRIS_PREFILL_KV_SHARE_ELIDE=1: exact causal-cone elision in shared-KV layers
     bool prefill_dflash_approx_tap36 = false; // IRIS_PREFILL_DFLASH_APPROX_TAP36=1: H6 target-lossless DFlash proxy tap>first_shared (default OFF)
+    bool fuzzy_prefix_enabled = false; // IRIS_SERVE_FUZZY_PREFIX=1: H8 opt-in controlled-approx 2-segment differential KV reuse (reuses shifted KV in [r_end, s_end) incl. full-attn & draft_kv; default OFF)
+    int fuzzy_prefix_halo = 512;       // IRIS_SERVE_FUZZY_HALO: post-edit recompute halo (default cfg.sliding_window; raise to 1024 for full DFlash window)
+    int fuzzy_prefix_tail = 64;        // IRIS_SERVE_FUZZY_TAIL: minimum trailing tokens recomputed in Segment 2
+    int fuzzy_prefix_min_saved = 256;  // IRIS_SERVE_FUZZY_MIN_SAVED: minimum net saved tokens to trigger fuzzy hit
+    bool kv_rope_shift_ok = false;     // kv_rope_shift_f16 selftest status
     bool fast_draft_norm = false; // IRIS_DFLASH_FAST_DRAFT_NORM: in-place Q/K/V norm (also on under IRIS_FUSE_NORM_ADD)
     bool fast_barriers = false; // IRIS_FAST_BARRIERS: eliminate redundant sibling-dispatch barriers under dump_dir.empty()
     int prefill_flush_stride = 1; // IRIS_PREFILL_FLUSH_STRIDE (default 1 = flush every layer)
@@ -164,6 +169,7 @@ public:
     Pipeline p_rmsnorm_add;
     Pipeline p_rmsnorm_quant_q4;
     Pipeline p_qkv_norm_rope_kv16;
+    Pipeline p_kv_rope_shift_f16;
     Pipeline p_rmsnorm_add_quant_q4;
     Pipeline p_dflash_capture, p_draft_attn, p_silu_mul_quant_q8;
     Pipeline p_gather_cols;
@@ -289,6 +295,12 @@ public:
         bool switched_slot = false; // selected slot != previous request slot
         bool evicted = false;     // LRU victim (non-empty history) replaced on miss
         int evicted_valid = 0;
+        bool fuzzy_hit = false;   // H8 2-segment differential KV reuse active
+        int fuzzy_r_end = 0;      // Segment 1 end: recompute [reuse_pos, fuzzy_r_end)
+        int fuzzy_s_end = 0;      // Reused block end: reuse [fuzzy_r_end, fuzzy_s_end), recompute [fuzzy_s_end, P)
+        int fuzzy_delta = 0;      // Position shift dst_pos - src_pos for reused block
+        int fuzzy_saved_tok = 0;  // fuzzy_s_end - fuzzy_r_end
+        bool fuzzy_skip_draft_shift = false;
     };
     PrefixSlotPlan prefix_pool_plan(const std::vector<int>& tokens);
     void prefix_pool_commit(const int* tokens, int T, int pos0, int slot);
@@ -298,13 +310,28 @@ public:
         bool divergence = false; // token mismatch or cached tail discarded
         bool exact_hit = false;  // whole request already cached (nothing to compute)
         bool draft_kv_reset = false;
+        bool fuzzy_hit = false;  // H8 2-segment differential KV reuse active
+        int fuzzy_r_end = 0;     // Segment 1 end: recompute [reuse_pos, fuzzy_r_end)
+        int fuzzy_s_end = 0;     // Reused block end: reuse [fuzzy_r_end, fuzzy_s_end), recompute [fuzzy_s_end, P)
+        int fuzzy_delta = 0;     // Position shift dst_pos - src_pos for reused block
+        int fuzzy_saved_tok = 0; // fuzzy_s_end - fuzzy_r_end
+        bool fuzzy_skip_draft_shift = false;
     };
     // Computes LCP(tokens, kv_token_history), truncates history to the LCP, and on
-    // any divergence performs a full draft KV reset. Caller must have GPU work
-    // idle (host memset), then prefills target tokens only from plan.reuse_pos on.
+    // any divergence performs a draft KV tail reset (or plans a 2-segment fuzzy hit
+    // when IRIS_SERVE_FUZZY_PREFIX=1). Caller must have GPU work idle.
     PrefixReusePlan prefix_reuse_plan(const std::vector<int>& tokens);
     // Records tokens [pos0, pos0+T) as the valid KV prefix (opt-in path only).
     void prefix_commit(const int* tokens, int T, int pos0);
+    // Shifts and applies RoPE delta R(dst_pos0 - src_pos0) to cached KV rows
+    // [src_pos0, src_pos0 + count) -> [dst_pos0, dst_pos0 + count) in kv_slot.
+    void apply_fuzzy_kv_shift(Cmd& cmd, int src_pos0, int dst_pos0, int count, int kv_slot,
+                              int total_prompt_len, int prev_valid, bool shift_draft);
+    // Executes chunked prefill for `ids` according to `plan` (handles exact-hit,
+    // standard LCP suffix prefill, and H8 2-segment fuzzy prefill + RoPE KV shift).
+    // Leaves final hidden state of token P-1 at row (last_T - 1) of b_y; returns last_T.
+    int prefill_with_plan(const std::vector<int>& ids, const PrefixReusePlan& plan,
+                          Cmd& cmd, int kv_slot = 0);
     void debug_dump_target_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot = 0);
     void debug_dump_draft_kv(Cmd& cmd, const std::string& dir, int64_t positions, int kv_slot = 0);
 

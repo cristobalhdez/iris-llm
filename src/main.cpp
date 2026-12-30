@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
     bool prefix_reuse = false; // --prefix-reuse (default off: existing behavior)
 
     // text / chat mode
-    std::string tokenizer_path, chat_user, prompt_file, raw_prompt;
+    std::string tokenizer_path, chat_user, prompt_file, warm_prompt_file, raw_prompt;
     bool think = true;
     bool raw_mode = false;
     int n_predict = 0;
@@ -193,6 +193,7 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer") tokenizer_path = next("--tokenizer");
             else if (a == "--chat-user") chat_user = next("--chat-user");
             else if (a == "--prompt-file") prompt_file = next("--prompt-file");
+            else if (a == "--warm-prompt-file") warm_prompt_file = next("--warm-prompt-file");
             else if (a == "--raw-prompt") raw_prompt = next("--raw-prompt");
             else if (a == "--think") think = parse_ll_strict(next("--think"), "--think", INT_MIN, INT_MAX) != 0;
             else if (a == "--raw") raw_mode = parse_ll_strict(next("--raw"), "--raw", INT_MIN, INT_MAX) != 0;
@@ -275,24 +276,68 @@ int main(int argc, char** argv) {
             }
             if (P > 100000) { std::fprintf(stderr, "prompt too long\n"); return 2; }
 
+            if (!warm_prompt_file.empty()) {
+                if (!prefix_reuse) {
+                    std::fprintf(stderr, "--warm-prompt-file requires --prefix-reuse\n");
+                    return 2;
+                }
+                std::string warm_file_text = read_text_file(warm_prompt_file);
+                std::string warm_text;
+                if (raw_mode) warm_text = warm_file_text;
+                else {
+                    ChatMessage wcm;
+                    wcm.role = "user";
+                    wcm.content = warm_file_text;
+                    std::vector<ChatMessage> wmsgs;
+                    wmsgs.push_back(std::move(wcm));
+                    warm_text = tok.render_chat(wmsgs, think, true);
+                }
+                std::vector<int32_t> warm_ids = tok.encode(warm_text);
+                const int WP = (int)warm_ids.size();
+                if (WP <= 0 || (uint32_t)WP > model.MAX_SEQ) {
+                    std::fprintf(stderr, "warm prompt token count (%d) invalid for max_seq=%u\n", WP, model.MAX_SEQ);
+                    return 2;
+                }
+                Cmd wcmd(ctx);
+                for (int wpos = 0; wpos < WP; wpos += (int)model.MAX_T) {
+                    int wT = std::min<int>((int)model.MAX_T, WP - wpos);
+                    int wtail = (wpos + wT < WP) ? 0 : 1;
+                    model.forward(warm_ids.data() + wpos, wT, wpos, wcmd, true, false, true, 0, nullptr, nullptr, wtail, WP);
+                }
+                wcmd.submit_wait();
+                std::fprintf(stderr, "WARM_PREFILL_DONE warm_tokens=%d\n", WP);
+            }
+
             auto t0 = std::chrono::steady_clock::now();
             Cmd cmd(ctx);
-            int pos = 0, lastT = 0;
-            for (; pos < P; pos += (int)model.MAX_T) {
-                int T = std::min<int>((int)model.MAX_T, P - pos);
-                int tail_rows = (pos + T < P) ? 0 : 1;
-                model.forward(ids.data() + pos, T, pos, cmd, true, false, true, 0, nullptr, nullptr, tail_rows, P);
-                lastT = T;
+            int lastT = 0;
+            if (prefix_reuse && !warm_prompt_file.empty()) {
+                auto plan = model.prefix_reuse_plan(ids);
+                std::fprintf(stderr,
+                             "TEXT_PREFIX_PLAN prev_valid=%d reuse_pos=%d divergence=%d draft_kv_reset=%d exact_hit=%d "
+                             "fuzzy_hit=%d fuzzy_r_end=%d fuzzy_s_end=%d fuzzy_delta=%d fuzzy_saved_tok=%d\n",
+                             plan.prev_valid, plan.reuse_pos, (int)plan.divergence, (int)plan.draft_kv_reset,
+                             (int)plan.exact_hit, (int)plan.fuzzy_hit, plan.fuzzy_r_end, plan.fuzzy_s_end,
+                             plan.fuzzy_delta, plan.fuzzy_saved_tok);
+                lastT = model.prefill_with_plan(ids, plan, cmd, 0);
+            } else {
+                for (int pos = 0; pos < P; pos += (int)model.MAX_T) {
+                    int T = std::min<int>((int)model.MAX_T, P - pos);
+                    int tail_rows = (pos + T < P) ? 0 : 1;
+                    model.forward(ids.data() + pos, T, pos, cmd, true, false, true, 0, nullptr, nullptr, tail_rows, P);
+                    lastT = T;
+                }
             }
             // IRIS_GREEDY_GPU_ARGMAX=1 (default OFF): zero-logit-readback greedy
             // decode. argmax_rows_from keeps logits on the GPU and runs
             // argmax_rows.comp (first-index strict-< ties, matching the host
             // scan). Disabled when a host logits consumer is active
-            // (IRIS_DUMP_DECODE_LOGITS) or the text-spec harness needs host rows.
+            // (IRIS_DUMP_DECODE_LOGITS / --logits-out) or the text-spec harness needs host rows.
             const bool text_spec_req = env_on("IRIS_DFLASH_SPEC") && !env_on("IRIS_NO_DFLASH_SPEC");
             const bool greedy_gpu = env_on("IRIS_GREEDY_GPU_ARGMAX")
                 && sp.temp <= 0.0f && sp.repeat_penalty == 1.0f
                 && model.p_argmax.pipe != VK_NULL_HANDLE
+                && logits_out.empty()
                 && !env_on("IRIS_DUMP_DECODE_LOGITS") && !text_spec_req;
             int32_t gpu_first_id = 0;
             std::vector<float> logits;
@@ -301,6 +346,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "GREEDY_GPU_ARGMAX=1 active\n");
             } else {
                 logits = model.lm_head_rows(cmd, lastT - 1, 1);
+                if (!logits_out.empty()) write_f32_strict(logits_out, logits);
             }
             auto t1 = std::chrono::steady_clock::now();
 
