@@ -1,0 +1,286 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// IRIS_FUSE_VERIFY_GATE_UP=1: small-T (T<=16) fused Q4 G=128 WMMA gate+up GEMM + GELU multiply +
+// L2-resident last-arriver Q4 activation quantization.
+// Tile BM=16 tokens x BN=32 outputs, WG=128 (4 waves): waves 0..1 compute 32 w.gate rows, waves 2..3
+// compute the matching 32 w.up rows from the shared 16-row A tile in sD. Bit-exact vs unfused
+// matmul_q4_wmma16 (w.gate, w.up) + gelu_mul_quant_q4 (write_yf):
+//   - single shared buffer (16 A + 32 gate B + 32 up B rows, stride 36 u32 = 12,160 B LDS);
+//     prefetched registers, hardware unpackHalf2x16 meta decode.
+//   - epilogue reuses sD for the 16x32 f32 gate tile (2 KB): waves 0..1 store accf*yscale, barrier(),
+//     waves 2..3 apply gelu_table(gv) * uv and write coherent f32 y[t*OUT + o].
+//   - writes coherent f32 b_mlp (write-through to L2), then atomically increments a per-(gm, c)
+//     arrival counter for the 4 WGs covering one G=128 output group (gn = 4c..4c+3).
+//   - the 4th arriving WG (lock-free, no spin-wait) resets the counter and quantizes the L2-hot
+//     128-col output group directly into (QD, QM) using the exact same wave32 reduction, div_rn,
+//     round_even, and f32_to_f16 as quantize_q4_act.comp / gelu_mul_quant_q4.comp.
+// Requires pc.OUT % 128 == 0 and pc.IN % 128 == 0 (enforced by host dispatch guard).
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer WGNib { uvec2 wn2g[]; };
+layout(std430, binding = 1) readonly buffer WGM { uint wmetag[]; };
+layout(std430, binding = 2) readonly buffer WUNib { uvec2 wn2u[]; };
+layout(std430, binding = 3) readonly buffer WUM { uint wmetau[]; };
+layout(std430, binding = 4) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 5) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 6) coherent buffer Y { float y[]; };
+layout(std430, binding = 7) readonly buffer TAB { uint tab[]; };
+layout(std430, binding = 8) writeonly buffer QD { uint qd[]; };
+layout(std430, binding = 9) writeonly buffer QM { uint qm[]; };
+layout(std430, binding = 10) coherent buffer CNT { uint cnt[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+    uint meta_w_off_g;
+    uint meta_w_off_u;
+    uint meta_stride_w;
+    uint tiled;
+} pc;
+
+#include "gelu_table.glsl"
+
+const uint BM = 16u;
+const uint BN = 32u;
+const uint ROWS = 80u; // 16 A rows + 32 gate B rows + 32 up B rows
+const uint ROWV = 36u;
+shared uint sD[ROWS * ROWV]; // 2,880 words = 11,520 B
+shared float sAD[BM];        // 64 B
+shared float sAS[BM];        // 64 B
+shared float sBDg[BN];       // 128 B
+shared float sBMg[BN];       // 128 B
+shared float sBDu[BN];       // 128 B
+shared float sBMu[BN];       // 128 B
+// total shared: 12,160 B
+
+float round_even(float x) {
+    float r = floor(x);
+    float diff = x - r;
+    if (diff > 0.5) return r + 1.0;
+    if (diff == 0.5 && mod(r, 2.0) != 0.0) return r + 1.0;
+    return r;
+}
+float div_rn(float a, float b) { return float(double(a) / double(b)); }
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+// WG=128: tid>>3 = 0..15 -> one pass covers all 16 A rows and 16 B rows; 32-row B tiles need 2 passes.
+#define PREFETCH_REGS(G) { \
+    uint _l8 = tid & 7u; \
+    uint _r0 = tid >> 3u; \
+    uint _tA = gm * BM + _r0; \
+    bool _vaA = _tA < pc.T; \
+    av = _vaA ? xd4[_tA * row_x_u4 + (G) * 8u + _l8] : uvec4(0u); \
+    am = 0u; \
+    if (_l8 == 0u) am = _vaA ? xmeta[_tA * ng + (G)] : 0u; \
+    bmg0 = 0u; bmg1 = 0u; bmu0 = 0u; bmu1 = 0u; \
+    uint _og0 = gn * BN + _r0; \
+    bool _vg0 = _og0 < pc.OUT; \
+    bg0 = _vg0 ? ((pc.tiled != 0u) ? wn2g[(((_og0 >> 6u) * ng + (G)) * 64u + (_og0 & 63u)) * 8u + _l8] : wn2g[_og0 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _vg0) bmg0 = wmetag[pc.meta_w_off_g + _og0 * pc.meta_stride_w + (G)]; \
+    uint _og1 = gn * BN + 16u + _r0; \
+    bool _vg1 = _og1 < pc.OUT; \
+    bg1 = _vg1 ? ((pc.tiled != 0u) ? wn2g[(((_og1 >> 6u) * ng + (G)) * 64u + (_og1 & 63u)) * 8u + _l8] : wn2g[_og1 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _vg1) bmg1 = wmetag[pc.meta_w_off_g + _og1 * pc.meta_stride_w + (G)]; \
+    uint _ou0 = gn * BN + _r0; \
+    bool _vu0 = _ou0 < pc.OUT; \
+    bu0 = _vu0 ? ((pc.tiled != 0u) ? wn2u[(((_ou0 >> 6u) * ng + (G)) * 64u + (_ou0 & 63u)) * 8u + _l8] : wn2u[_ou0 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _vu0) bmu0 = wmetau[pc.meta_w_off_u + _ou0 * pc.meta_stride_w + (G)]; \
+    uint _ou1 = gn * BN + 16u + _r0; \
+    bool _vu1 = _ou1 < pc.OUT; \
+    bu1 = _vu1 ? ((pc.tiled != 0u) ? wn2u[(((_ou1 >> 6u) * ng + (G)) * 64u + (_ou1 & 63u)) * 8u + _l8] : wn2u[_ou1 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _vu1) bmu1 = wmetau[pc.meta_w_off_u + _ou1 * pc.meta_stride_w + (G)]; \
+}
+#define STORE_REGS() { \
+    uint _l8 = tid & 7u; \
+    uint _r0 = tid >> 3u; \
+    sD[_r0 * ROWV + _l8 * 4u + 0u] = av.x; \
+    sD[_r0 * ROWV + _l8 * 4u + 1u] = av.y; \
+    sD[_r0 * ROWV + _l8 * 4u + 2u] = av.z; \
+    sD[_r0 * ROWV + _l8 * 4u + 3u] = av.w; \
+    if (_l8 == 0u) { \
+        sAD[_r0] = unpackHalf2x16(am).x; \
+        int _S = int(am >> 16u); if (_S >= 32768) _S -= 65536; sAS[_r0] = float(_S); \
+    } \
+    uint _stg = BM + _r0; \
+    uint _ag = bg0.x, _bg = bg0.y; \
+    sD[_stg * ROWV + _l8 * 4u + 0u] = _ag & 0x0F0F0F0Fu; \
+    sD[_stg * ROWV + _l8 * 4u + 1u] = (_ag >> 4u) & 0x0F0F0F0Fu; \
+    sD[_stg * ROWV + _l8 * 4u + 2u] = _bg & 0x0F0F0F0Fu; \
+    sD[_stg * ROWV + _l8 * 4u + 3u] = (_bg >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _mg = unpackHalf2x16(bmg0); sBDg[0u + _r0] = _mg.x; sBMg[0u + _r0] = _mg.y; } \
+    uint _stg1 = _stg + 16u; \
+    uint _ag1 = bg1.x, _bg1 = bg1.y; \
+    sD[_stg1 * ROWV + _l8 * 4u + 0u] = _ag1 & 0x0F0F0F0Fu; \
+    sD[_stg1 * ROWV + _l8 * 4u + 1u] = (_ag1 >> 4u) & 0x0F0F0F0Fu; \
+    sD[_stg1 * ROWV + _l8 * 4u + 2u] = _bg1 & 0x0F0F0F0Fu; \
+    sD[_stg1 * ROWV + _l8 * 4u + 3u] = (_bg1 >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _mg1 = unpackHalf2x16(bmg1); sBDg[16u + _r0] = _mg1.x; sBMg[16u + _r0] = _mg1.y; } \
+    uint _stu = BM + BN + _r0; \
+    uint _au = bu0.x, _bu = bu0.y; \
+    sD[_stu * ROWV + _l8 * 4u + 0u] = _au & 0x0F0F0F0Fu; \
+    sD[_stu * ROWV + _l8 * 4u + 1u] = (_au >> 4u) & 0x0F0F0F0Fu; \
+    sD[_stu * ROWV + _l8 * 4u + 2u] = _bu & 0x0F0F0F0Fu; \
+    sD[_stu * ROWV + _l8 * 4u + 3u] = (_bu >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _mu = unpackHalf2x16(bmu0); sBDu[0u + _r0] = _mu.x; sBMu[0u + _r0] = _mu.y; } \
+    uint _stu1 = _stu + 16u; \
+    uint _au1 = bu1.x, _bu1 = bu1.y; \
+    sD[_stu1 * ROWV + _l8 * 4u + 0u] = _au1 & 0x0F0F0F0Fu; \
+    sD[_stu1 * ROWV + _l8 * 4u + 1u] = (_au1 >> 4u) & 0x0F0F0F0Fu; \
+    sD[_stu1 * ROWV + _l8 * 4u + 2u] = _bu1 & 0x0F0F0F0Fu; \
+    sD[_stu1 * ROWV + _l8 * 4u + 3u] = (_bu1 >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _mu1 = unpackHalf2x16(bmu1); sBDu[16u + _r0] = _mu1.x; sBMu[16u + _r0] = _mu1.y; } \
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    uint ng = pc.IN >> 7u;
+    uint row_nib_u2 = pc.IN >> 4u;
+    uint row_x_u4 = pc.IN >> 4u;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    uint is_up = wave >> 1u;   // waves 0..1: w.gate rows, waves 2..3: w.up rows
+    uint wave_n = wave & 1u;   // 16-row half within the 32-row B tile
+    uint brow_base = (is_up != 0u ? (BM + BN) : BM) + wave_n * 16u;
+    float accf[8];
+    [[unroll]] for (int k = 0; k < 8; ++k) accf[k] = 0.0f;
+    uvec4 av; uint am;
+    uvec2 bg0, bg1, bu0, bu1;
+    uint bmg0, bmg1, bmu0, bmu1;
+    PREFETCH_REGS(0u)
+    STORE_REGS()
+    barrier();
+    for (uint g = 0u; g < ng; ++g) {
+        if (g + 1u < ng) PREFETCH_REGS(g + 1u)
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci;
+        ci = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        for (uint ks = 0u; ks < 8u; ++ks) {
+            uint off = ks * 4u;
+            coopMatLoad(fa, sD, off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, sD, brow_base * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ci = coopMatMulAdd(fa, fb, ci);
+        }
+        float adx[8], asx[8];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint rr = 2u * uint(k) + rpar;
+            adx[k] = sAD[rr];
+            asx[k] = sAS[rr];
+        }
+        float sc = (is_up != 0u) ? sBDu[wave_n * 16u + col_local] : sBDg[wave_n * 16u + col_local];
+        float mc = (is_up != 0u) ? sBMu[wave_n * 16u + col_local] : sBMg[wave_n * 16u + col_local];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            accf[k] = fma(float(ci[k]), sc * adx[k], accf[k]);
+            accf[k] = fma(asx[k], mc * adx[k], accf[k]);
+        }
+        barrier();
+        if (g + 1u < ng) { STORE_REGS(); barrier(); }
+    }
+
+    // ---- epilogue: combine gate and up across waves via sD (16 x 32 f32 = 2 KB) ----
+    if (is_up == 0u) {
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint rloc = 2u * uint(k) + rpar;
+            uint oc = wave_n * 16u + col_local;
+            sD[rloc * BN + oc] = floatBitsToUint(accf[k] * pc.yscale);
+        }
+    }
+    barrier();
+    if (is_up != 0u) {
+        uint o = gn * BN + wave_n * 16u + col_local;
+        if (o < pc.OUT) {
+            [[unroll]] for (int k = 0; k < 8; ++k) {
+                uint rloc = 2u * uint(k) + rpar;
+                uint t = gm * BM + rloc;
+                if (t < pc.T) {
+                    float gv = uintBitsToFloat(sD[rloc * BN + (wave_n * 16u + col_local)]);
+                    float uv = accf[k] * pc.yscale;
+                    y[t * pc.OUT + o] = gelu_table(gv) * uv;
+                }
+            }
+        }
+    }
+
+    // Publish all y[] writes from this WG to L2 before incrementing the 4-WG arrival counter.
+    memoryBarrierBuffer();
+    barrier();
+    uint ng_out = pc.OUT >> 7u;
+    uint c = gn >> 2u;
+    if (tid == 0u) {
+        uint cidx = gm * ng_out + c;
+        uint prev = atomicAdd(cnt[cidx], 1u);
+        if (prev == 3u) atomicExchange(cnt[cidx], 0u);
+        sD[0] = prev;
+    }
+    barrier();
+    if (sD[0] != 3u) return;
+    memoryBarrierBuffer();
+
+    // ---- 4th arriving WG: quantize the L2-hot 128-col output group (bit-exact vs quantize_q4_act) ----
+    uint col_base = (c << 7u) + (lane << 2u);
+    for (uint r = wave; r < BM; r += 4u) {
+        uint t = gm * BM + r;
+        if (t < pc.T) {
+            uint base = t * pc.OUT + col_base;
+            vec4 v = vec4(y[base + 0u], y[base + 1u], y[base + 2u], y[base + 3u]);
+            vec4 avv = abs(v);
+            float m4 = max(max(avv.x, avv.y), max(avv.z, avv.w));
+            float amax = subgroupClusteredMax(m4, 32u);
+            float d = 0.0;
+            float id = 0.0;
+            if (amax != 0.0) {
+                d = div_rn(amax, 127.0);
+                id = div_rn(127.0, amax);
+            }
+            int q0 = int(clamp(round_even(v.x * id), -127.0, 127.0));
+            int q1 = int(clamp(round_even(v.y * id), -127.0, 127.0));
+            int q2 = int(clamp(round_even(v.z * id), -127.0, 127.0));
+            int q3 = int(clamp(round_even(v.w * id), -127.0, 127.0));
+            int sl = q0 + q1 + q2 + q3;
+            int Sx = subgroupClusteredAdd(sl, 32u);
+            uint word = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) |
+                        ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+            uint gidx = t * ng_out + c;
+            qd[gidx * 32u + lane] = word;
+            if (lane == 0u) {
+                uint meta = f32_to_f16(d) | ((uint(Sx) & 0xFFFFu) << 16);
+                qm[gidx] = meta;
+            }
+        }
+    }
+}

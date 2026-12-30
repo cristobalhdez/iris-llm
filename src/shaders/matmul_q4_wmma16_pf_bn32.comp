@@ -1,0 +1,165 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// IRIS_FUSE_VERIFY_GATE_UP=1: Q4 affine G=128 small-T WMMA GEMM (verify): tile BM=16 tokens x BN=32 outputs.
+// WG=64 (2 wave32 = 2 N16 waves); single shared buffer stride 36 u32 words; group order sequential fma flush.
+// Prefetched registers: WG=64 -> tid>>3 = 0..7, so A takes 2 passes (rows r0, r0+8) and B takes 4 passes
+// (rows r0 + 0/8/16/24); hardware unpackHalf2x16 decodes the fp16 scale/min meta word.
+// Grid: grid.x=ceil(OUT/32), grid.y=ceil(T/16); requires IN%128==0.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer WNib { uvec2 wn2[]; };
+layout(std430, binding = 1) readonly buffer WM { uint wmeta[]; };
+layout(std430, binding = 2) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 3) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T; uint IN; uint OUT; float yscale; uint meta_w_off; uint meta_stride_w; uint tiled;
+} pc;
+const uint BM = 16u;
+const uint BN = 32u;
+const uint ROWS = 48u; // 16 A rows + 32 B rows
+const uint ROWV = 36u;
+shared uint sD[ROWS * ROWV]; // 6,912 B
+shared float sAD[BM];
+shared float sAS[BM];
+shared float sBS[BN];
+shared float sBM[BN];
+// total shared: 7,296 B
+#define PREFETCH_REGS(G) { \
+    uint _l8 = tid & 7u; \
+    uint _r0 = tid >> 3u; \
+    uint _ta0 = gm * BM + _r0; \
+    bool _va0 = _ta0 < pc.T; \
+    av0 = _va0 ? xd4[_ta0 * row_x_u4 + (G) * 8u + _l8] : uvec4(0u); \
+    am0 = 0u; \
+    if (_l8 == 0u) am0 = _va0 ? xmeta[_ta0 * ng + (G)] : 0u; \
+    uint _ta1 = gm * BM + 8u + _r0; \
+    bool _va1 = _ta1 < pc.T; \
+    av1 = _va1 ? xd4[_ta1 * row_x_u4 + (G) * 8u + _l8] : uvec4(0u); \
+    am1 = 0u; \
+    if (_l8 == 0u) am1 = _va1 ? xmeta[_ta1 * ng + (G)] : 0u; \
+    bm0 = 0u; bm1 = 0u; bm2 = 0u; bm3 = 0u; \
+    uint _o0 = gn * BN + 0u + _r0; \
+    bool _v0 = _o0 < pc.OUT; \
+    bv0 = _v0 ? ((pc.tiled != 0u) ? wn2[(((_o0 >> 6u) * ng + (G)) * 64u + (_o0 & 63u)) * 8u + _l8] : wn2[_o0 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _v0) bm0 = wmeta[pc.meta_w_off + _o0 * pc.meta_stride_w + (G)]; \
+    uint _o1 = gn * BN + 8u + _r0; \
+    bool _v1 = _o1 < pc.OUT; \
+    bv1 = _v1 ? ((pc.tiled != 0u) ? wn2[(((_o1 >> 6u) * ng + (G)) * 64u + (_o1 & 63u)) * 8u + _l8] : wn2[_o1 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _v1) bm1 = wmeta[pc.meta_w_off + _o1 * pc.meta_stride_w + (G)]; \
+    uint _o2 = gn * BN + 16u + _r0; \
+    bool _v2 = _o2 < pc.OUT; \
+    bv2 = _v2 ? ((pc.tiled != 0u) ? wn2[(((_o2 >> 6u) * ng + (G)) * 64u + (_o2 & 63u)) * 8u + _l8] : wn2[_o2 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _v2) bm2 = wmeta[pc.meta_w_off + _o2 * pc.meta_stride_w + (G)]; \
+    uint _o3 = gn * BN + 24u + _r0; \
+    bool _v3 = _o3 < pc.OUT; \
+    bv3 = _v3 ? ((pc.tiled != 0u) ? wn2[(((_o3 >> 6u) * ng + (G)) * 64u + (_o3 & 63u)) * 8u + _l8] : wn2[_o3 * row_nib_u2 + (G) * 8u + _l8]) : uvec2(0u); \
+    if (_l8 == 0u && _v3) bm3 = wmeta[pc.meta_w_off + _o3 * pc.meta_stride_w + (G)]; \
+}
+#define STORE_REGS() { \
+    uint _l8 = tid & 7u; \
+    uint _r0 = tid >> 3u; \
+    sD[_r0 * ROWV + _l8 * 4u + 0u] = av0.x; \
+    sD[_r0 * ROWV + _l8 * 4u + 1u] = av0.y; \
+    sD[_r0 * ROWV + _l8 * 4u + 2u] = av0.z; \
+    sD[_r0 * ROWV + _l8 * 4u + 3u] = av0.w; \
+    if (_l8 == 0u) { \
+        sAD[_r0] = unpackHalf2x16(am0).x; \
+        int _S = int(am0 >> 16u); if (_S >= 32768) _S -= 65536; sAS[_r0] = float(_S); \
+    } \
+    uint _ra1 = _r0 + 8u; \
+    sD[_ra1 * ROWV + _l8 * 4u + 0u] = av1.x; \
+    sD[_ra1 * ROWV + _l8 * 4u + 1u] = av1.y; \
+    sD[_ra1 * ROWV + _l8 * 4u + 2u] = av1.z; \
+    sD[_ra1 * ROWV + _l8 * 4u + 3u] = av1.w; \
+    if (_l8 == 0u) { \
+        sAD[_ra1] = unpackHalf2x16(am1).x; \
+        int _S1 = int(am1 >> 16u); if (_S1 >= 32768) _S1 -= 65536; sAS[_ra1] = float(_S1); \
+    } \
+    uint _st = BM + _r0; \
+    uint _a0 = bv0.x, _b0 = bv0.y; \
+    sD[_st * ROWV + _l8 * 4u + 0u] = _a0 & 0x0F0F0F0Fu; \
+    sD[_st * ROWV + _l8 * 4u + 1u] = (_a0 >> 4u) & 0x0F0F0F0Fu; \
+    sD[_st * ROWV + _l8 * 4u + 2u] = _b0 & 0x0F0F0F0Fu; \
+    sD[_st * ROWV + _l8 * 4u + 3u] = (_b0 >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _m = unpackHalf2x16(bm0); sBS[0u + _r0] = _m.x; sBM[0u + _r0] = _m.y; } \
+    uint _st1 = _st + 8u; \
+    uint _a1 = bv1.x, _b1 = bv1.y; \
+    sD[_st1 * ROWV + _l8 * 4u + 0u] = _a1 & 0x0F0F0F0Fu; \
+    sD[_st1 * ROWV + _l8 * 4u + 1u] = (_a1 >> 4u) & 0x0F0F0F0Fu; \
+    sD[_st1 * ROWV + _l8 * 4u + 2u] = _b1 & 0x0F0F0F0Fu; \
+    sD[_st1 * ROWV + _l8 * 4u + 3u] = (_b1 >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _m1 = unpackHalf2x16(bm1); sBS[8u + _r0] = _m1.x; sBM[8u + _r0] = _m1.y; } \
+    uint _st2 = _st + 16u; \
+    uint _a2 = bv2.x, _b2 = bv2.y; \
+    sD[_st2 * ROWV + _l8 * 4u + 0u] = _a2 & 0x0F0F0F0Fu; \
+    sD[_st2 * ROWV + _l8 * 4u + 1u] = (_a2 >> 4u) & 0x0F0F0F0Fu; \
+    sD[_st2 * ROWV + _l8 * 4u + 2u] = _b2 & 0x0F0F0F0Fu; \
+    sD[_st2 * ROWV + _l8 * 4u + 3u] = (_b2 >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _m2 = unpackHalf2x16(bm2); sBS[16u + _r0] = _m2.x; sBM[16u + _r0] = _m2.y; } \
+    uint _st3 = _st + 24u; \
+    uint _a3 = bv3.x, _b3 = bv3.y; \
+    sD[_st3 * ROWV + _l8 * 4u + 0u] = _a3 & 0x0F0F0F0Fu; \
+    sD[_st3 * ROWV + _l8 * 4u + 1u] = (_a3 >> 4u) & 0x0F0F0F0Fu; \
+    sD[_st3 * ROWV + _l8 * 4u + 2u] = _b3 & 0x0F0F0F0Fu; \
+    sD[_st3 * ROWV + _l8 * 4u + 3u] = (_b3 >> 4u) & 0x0F0F0F0Fu; \
+    if (_l8 == 0u) { vec2 _m3 = unpackHalf2x16(bm3); sBS[24u + _r0] = _m3.x; sBM[24u + _r0] = _m3.y; } \
+}
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    uint ng = pc.IN >> 7u;
+    uint row_nib_u2 = pc.IN >> 4u;
+    uint row_x_u4 = pc.IN >> 4u;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    float accf[8];
+    [[unroll]] for (int k = 0; k < 8; ++k) accf[k] = 0.0f;
+    uvec4 av0, av1; uint am0, am1;
+    uvec2 bv0, bv1, bv2, bv3; uint bm0, bm1, bm2, bm3;
+    PREFETCH_REGS(0u)
+    STORE_REGS()
+    barrier();
+    for (uint g = 0u; g < ng; ++g) {
+        if (g + 1u < ng) PREFETCH_REGS(g + 1u)
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci;
+        ci = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        for (uint ks = 0u; ks < 8u; ++ks) {
+            uint off = ks * 4u;
+            coopMatLoad(fa, sD, off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb, sD, (BM + wave * 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ci = coopMatMulAdd(fa, fb, ci);
+        }
+        float adx[8], asx[8];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint rr = 2u * uint(k) + rpar;
+            adx[k] = sAD[rr];
+            asx[k] = sAS[rr];
+        }
+        float sc = sBS[wave * 16u + col_local];
+        float mc = sBM[wave * 16u + col_local];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            accf[k] = fma(float(ci[k]), sc * adx[k], accf[k]);
+            accf[k] = fma(asx[k], mc * adx[k], accf[k]);
+        }
+        barrier();
+        if (g + 1u < ng) { STORE_REGS(); barrier(); }
+    }
+    uint o = gn * BN + wave * 16u + col_local;
+    if (o < pc.OUT) {
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint rloc = 2u * uint(k) + rpar;
+            uint t = gm * BM + rloc;
+            if (t < pc.T) y[t * pc.OUT + o] = accf[k] * pc.yscale;
+        }
+    }
+}
