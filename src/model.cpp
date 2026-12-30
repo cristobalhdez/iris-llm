@@ -6342,8 +6342,12 @@ bool Model::selftest_spec_sample() {
         }
     };
     // Run p_softcap shader on `rows` raw rows (stride V) -> ref rows (softcapped).
-    auto softcap_ref = [&](const std::vector<float>& raw, int rows, int V, std::vector<float>& out) -> bool {
-        if (cfg.softcap <= 0.0f) { out = raw; return true; }
+    // Must honor the per-case `softcap` flag exactly like the GPU path's
+    // `sc = (softcap && cfg.softcap > 0) ? cfg.softcap : 0`; otherwise cases
+    // with softcap=false would be compared against a softcapped reference.
+    auto softcap_ref = [&](const std::vector<float>& raw, int rows, int V, bool softcap,
+                           std::vector<float>& out) -> bool {
+        if (!softcap || cfg.softcap <= 0.0f) { out = raw; return true; }
         ctx->upload(btmp, raw.data(), (uint64_t)rows * (uint64_t)V * 4ull);
         {
             Cmd c(*ctx);
@@ -6427,7 +6431,7 @@ bool Model::selftest_spec_sample() {
         // CPU reference logits: softcap first (via p_softcap GPU for bit-exactness),
         // then grammar mask + NaN -> -inf.
         std::vector<float> ref_raw;
-        if (!softcap_ref(raw, 1, V, ref_raw)) { ok = false; fail(c, "softcap_ref"); break; }
+        if (!softcap_ref(raw, 1, V, c.softcap, ref_raw)) { ok = false; fail(c, "softcap_ref"); break; }
         if (c.use_mask) apply_mask_ref(ref_raw, mbits, V);
         else {
             const float ninf = -std::numeric_limits<float>::infinity();
@@ -6536,8 +6540,8 @@ bool Model::selftest_spec_sample() {
         // CPU p0/p1
         std::vector<float> ref0((size_t)V), ref1((size_t)V);
         {
-            if (!softcap_ref(tgt_raw0, 1, V, ref0)) { ok = false; fail(c, "softcap_ref p0"); break; }
-            if (!softcap_ref(tgt_raw1, 1, V, ref1)) { ok = false; fail(c, "softcap_ref p1"); break; }
+            if (!softcap_ref(tgt_raw0, 1, V, c.softcap, ref0)) { ok = false; fail(c, "softcap_ref p0"); break; }
+            if (!softcap_ref(tgt_raw1, 1, V, c.softcap, ref1)) { ok = false; fail(c, "softcap_ref p1"); break; }
             if (c.use_mask) { apply_mask_ref(ref0, mbits, V); apply_mask_ref(ref1, mbits, V); }
             else {
                 const float ninf = -std::numeric_limits<float>::infinity();
@@ -6610,7 +6614,7 @@ bool Model::selftest_spec_sample() {
         raw[12345] = 9.0f;
         raw[200000] = 8.5f;
         std::vector<float> ref_raw;
-        if (!softcap_ref(raw, 1, V, ref_raw)) return false;
+        if (!softcap_ref(raw, 1, V, c.softcap, ref_raw)) return false;
         {
             const float ninf = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < V; ++i) if (std::isnan(ref_raw[(size_t)i])) ref_raw[(size_t)i] = ninf;
