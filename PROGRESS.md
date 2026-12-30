@@ -2,6 +2,20 @@
 
 > **CURRENT STATUS (Rev14.13, latest)**: D3a greedy DFlash speculative loop complete and critic-signed-off: decode-exact verify attention + scalar verify routing makes T-batch verify vs T1 sequential bit-exact (pregate maxdiff0/KV0 both Q4/Q8 T2/5/8); single-process 5×128 greedy equivalence 100% identity; forced rollback target/draft KV bitwise exact; pmin reference + determinism3 PASS. D3b perf landing1: draft q8 WMMA + bit-exact batched f32 kernel; D3a gates ALL PASS; chat gen24 spec 23.3 vs baseline19.4 t/s; 5x128 median faster (5.43 vs5.78s) but low-tau story/json slower; OOB T129/MAX_T512 PASS; Q8 WMMA16 draft kernel landed (draft ~16ms/cycle; pregate/gates/OOB PASS; chat 25.1 vs19.2 t/s; story still verify-bound); 3-run table/text-mode/next verify optimizations pending. Earlier Rev14: D0/D0b/D0c WMMA variants, D1 converter/loader/taps/encoder/inject, D2 draft block oracle; Phase Q offline frontier logs/phaseq/REPORT.md (outlier-channel/G32/FWHT roadmap). See docs/PERF_PLAN.md Rev14.12 for latest; text below is historical.
 
+## Decode R1 + R3 + R4 + R5 + R6 (`+54–56%` Sampled, `+52.6%` @ 4k, `+6.9%` Greedy, `R2` Dropped) (2026-12-30)
+- **Merged onto `main` after independent Command Code (`deepseek/deepseek-v4.1-flash`) static review (`VERDICT: PASS` on all 5 branches, 0 P0/P1) and clean-window GPU verification on `gfx1103` (`nemotron-q4mix-s2.iris` + `dflash-q8.iris`, `:18081`, `max_tokens=200`, `--max-seq 4096`):**
+  - **R6 (`IRIS_LOGITS_CACHED=1`) — LANDED (default OFF):** scopes `HOST_CACHED` (`memtype[5]`) strictly to `b_logits` and `b_argmax` while keeping weights, KV caches, and activations in `DEVICE_LOCAL` (`memtype[4]`). Eliminates the greedy regression of `IRIS_READBACK_CACHED=1` (`37.01 → 40.61 t/s` alone) and improves sampled `code_s` (`29.07 → 39.33 t/s`, **`+35.3%`**).
+  - **R1 (`IRIS_GPU_SPEC_SAMPLE=1`) — LANDED (default OFF):** `spec sample selftest rows_tested=40 PASS` after Fix #2 (`8f3677a`, CPU reference `softcap_ref` bug). Shaves `−1.6..−2.8 ms/cycle` off `R3+R4+R6`.
+  - **R3 (`IRIS_FUSE_VERIFY_GATE_UP=1`) — LANDED (default OFF):** `bitdiff=0` (`y=0 qd=0 qm=0 cnt=0`), `−1.1..−1.3 ms/cycle` across all prompts.
+  - **R4 (`IRIS_BATCH_VERIFY_ATTN=1`) — LANDED (default OFF):** `bitdiff=0 maxerr=0`, `−3.3 ms/cycle` short ctx, **`−10.9 ms/cycle` at `P=4060`** (`40.48 → 44.17 t/s` at identical `τ=4.29`).
+  - **R5 (`IRIS_DFLASH_ADAPTIVE_NMAX=1`) — LANDED (default OFF):** CPU unit test `2343/0`; lifted `prose_s` `τ` (`2.62 → 2.82`) and `code_s` stacked to **`44.86 t/s`**.
+  - **R2 (`IRIS_Q8_VERIFY_FAST=1`) — DROPPED / NOT MERGED:** passed `bitdiff=0` selftest, **but regressed `+71.9 ms/cycle` (`35.96 → 19.27 t/s`, `−46.4%`)** on `gfx1103`; left on branch `feat/decode-r2-q8-verify-fast` for reference only.
+- **Clean-window A/B (`logs/audits/decode_opt/final_results/results.json`):**
+  - `code_s` (`P=45`, `t=0.6`): `29.07 t/s` (`102.56 ms/cyc`) → **`44.86 t/s` (`69.51 ms/cyc`, `+54.3%`)**
+  - `prose_s` (`P=36`, `t=0.6`): `25.35 t/s` (`102.35 ms/cyc`) → **`39.51 t/s` (`69.21 ms/cyc`, `+55.9%`)**
+  - `code_g` (`P=45`, `t=0`): `40.78 t/s` (`72.01 ms/cyc`) → **`43.59 t/s` (`67.36 ms/cyc`, `+6.9%`)**
+  - `long3k_s` (`P=4060`, `t=0.6`): `28.94 t/s` (`122.38 ms/cyc`) → **`44.17 t/s` (`80.61 ms/cyc`, `R3+R4+R6`, `τ=4.29`)**; `R1+R3+R4+R6` **`77.79 ms/cyc` (`−44.59 ms/cyc`)**.
+
 ## Decode R1: Opt-In `IRIS_GPU_SPEC_SAMPLE=1` Fused GPU Softcap + Speculative Rejection Sampler (default OFF, build-verified only; GPU selftest/A-B pending clean window)
 - **Implemented on `feat/decode-r1-gpu-spec-sample` (not GPU-run yet because `athena-llm.service` on `:8081` holds the 780M UMA host):**
   - New shaders `src/shaders/spec_row_stats.comp` (7-pass fused softcap + grammar mask + NaN->-inf, 64 WGs/row exact top-K<=512 extraction with deterministic lowest-index tie collection) and `src/shaders/spec_reject_sample.comp` (single-WG bitonic sort + exact `Sampler::dist`/`sample_from`/`sample_residual` math with double `dexp` normalization, draft + verify/bonus modes).
