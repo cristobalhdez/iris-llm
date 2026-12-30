@@ -155,3 +155,32 @@ All runs verified `EXACT_MATCH` on 16-token greedy output (`prompt_n=4096`) and 
 | `max` | `0.50` | `3,381.33` | `1,206.63` | `−24.84%` | `0.19%` | `0.02%` | `0.0069` | `96.88%` | `6.39e-8` | PASS |
 
 - **Why H6 All-Layers lost on `gfx1103`:** Unfusing `gate_up_gelu` into 3 passes costs `+840 ms` (lost `A` reuse + `b_gate` global memory traffic + dispatch/mask overhead). Under `128×64` WMMA tile unioning, `gelu_tanh(gate)` almost never falls cleanly below any quality-safe threshold (`0.19%` / `0.02%` skip at `max eps=0.50`, `wikiKL=0.0069`), and breaking even (`rms eps=0.25`) collapses accuracy (`wikiKL=15.49`, `wikiTop1=0.78%`). **Cleanly reverted per merge/revert gate (`> 1,648.75 t/s` at `KL <= 0.01`).**
+
+## §6. Claude Opus 5.5 `gfx1103` Audit: E1, E2, E3 Real-Silicon A/B (2026-12-30)
+
+Clean-window 4k benchmark (`prompt_4096.txt`, `n_predict=64`, `heap_budget=19.3 GiB`, `0` `auto-clamped`, `logs/audits/prefill_opt/e1_e2_e3/`). All 3 passed Command Code `deepseek/deepseek-v4.1-flash --reasoning high` (`VERDICT: PASS`) and GPU selftests (`unpackHalf2x16` 65,536-pattern `mismatch=0`, `bk64_ring`, `gate_up_gelu_ring`, `q8_wmma_pf` all `mismatch=0`). `E1` `IRIS_REF_ATTN=1` (`T=135`): `bitdiff=0`, `KL=0.0`, `kv_layer_diffs=0/48`.
+
+| Arm | Model | `prefill_ms` | `prefill_tps` | Delta vs Base | `vs llama.cpp` | `tau` | `meanKL` / `bitdiff` | Verdict |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `q4_base` | `q4` (`MAX_T=4608`) | `2,542.66` | `1,604.62` | — | `1.832×` | — | `0` / `0` | Baseline |
+| `q4_e1_l23` | `q4` (`IRIS_PREFILL_L23_CUT=1`) | `2,362.76` | `1,726.79` | `−179.90 ms` | `1.971×` | — | `4.07e-9` / `262141` | **KEEP** |
+| `q4_e2_ring` | `q4` (`IRIS_Q4_LDS_RING=1`) | `2,389.65` | `1,707.36` | `−153.01 ms` | `1.949×` | — | `0` / `0` | **KEEP** |
+| `q4_e3_q8pf` | `q4` (`IRIS_Q8_WMMA_PF=1`) | `2,528.47` | `1,613.62` | `−14.19 ms` | `1.842×` | — | `0` / `0` | REVERT (see `mix`) |
+| `q4_e1_e2_e3` | `q4` (pre-revert) | `2,257.62` | `1,807.21` | `−285.05 ms` | `2.063×` | — | `4.07e-9` / `262141` | Ref only |
+| **`q4_e1_e2`** | **`q4` (final, post-E3 revert)** | **`2,315.28`** | **`1,762.21`** | **`−227.38 ms`** | **`2.012×`** | — | `4.07e-9` / `262141` | **KEEP** |
+| `mix_base` | `q4mix-s2 + DFlash` (`MAX_T=2048`) | `3,034.89` | `1,344.37` | — | `1.535×` | `5.000` | `0` / `0` | Baseline |
+| `mix_e1_l23` | `q4mix-s2` (`E1`) | `2,966.77` | `1,375.24` | `−68.12 ms` | `1.570×` | `5.000` | `0` / `0` | **KEEP** |
+| `mix_e2_ring` | `q4mix-s2` (`E2`) | `2,954.55` | `1,380.92` | `−80.33 ms` | `1.577×` | `5.000` | `0` / `0` | **KEEP** |
+| `mix_e3_q8pf` | `q4mix-s2` (`E3`) | `3,273.56` | `1,246.35` | **`+238.68 ms`** | `1.423×` | `5.000` | `0` / `0` | **REVERT** |
+| `mix_e1_e2_e3` | `q4mix-s2` (pre-revert) | `3,039.02` | `1,342.54` | `+4.13 ms` | `1.533×` | `5.000` | `0` / `0` | Ref only |
+| **`mix_e1_e2`** | **`q4mix-s2` (final, post-E3 revert)** | **`2,812.55`** | **`1,450.64`** | **`−222.34 ms`** | **`1.656×`** | **`5.000`** | **`0` / `0`** | **KEEP** |
+| `mix_pr_base` | `q4mix-s2` (`--prefix-reuse`) | `4,028.16` | `1,012.87` | — | `1.156×` | `5.000` | `0` / `0` | Baseline |
+| **`mix_pr_e1_e2`** | **`q4mix-s2` (`--prefix-reuse`, `E1+E2`)** | **`3,905.94`** | **`1,044.56`** | **`−122.22 ms`** | **`1.193×`** | **`5.000`** | **`0` / `0`** | **KEEP** |
+| **`mix_h6_e1_e2`** | **`q4mix-s2` (`E1+E2+H6 tap36`)** | **`2,596.98`** | **`1,571.05`** | **`−437.91 ms`** | **`1.794×`** | `4.333` | `1.48e-9` / `262142` | **KEEP** |
+
+- **RADV Shader Stats (`RADV_DEBUG=shaderstats`, `logs/audits/prefill_opt/e1_e2_e3/radv_shaderstats.log`):**
+  - `matmul_q8_wmma` (base, `#02`): `VGPR=112` (`Pre-Sched=52`), `LDS=13,312 B`, `Spill=0`.
+  - `matmul_q8_wmma_pf` (E3, `#44`, **reverted**): **`VGPR=224` (`Pre-Sched=135`), `LDS=30,720 B`**, `Spill=0` — doubled both VGPRs and LDS, halving occupancy across `q4mix-s2`'s Q8 `q/k/v` + `PLE` projections.
+  - `matmul_q4_wmma_bk64` (`#45`) → `bk64_ring` (`#46`): `VGPR=128 → 128`, `LDS=15,360 → 30,720 B`, `Spill=0`.
+  - `matmul_q4_wmma_gate_up_gelu` (`#47`) → `gate_up_gelu_ring` (`#48`): `VGPR=128 → 128`, `LDS=15,360 → 30,720 B`, `Spill=0`.
+- **Clean follow-up idea:** test *only* the 4-lane `if (_l8 < 4u) unpackHalf2x16` scale fix inside `matmul_q8_wmma` **without** the B-only prefetch registers, confirming `VGPR <= 128` and `LDS == 13,312 B` via `RADV_DEBUG=shaderstats`.

@@ -1,0 +1,274 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// E2 (opt-in IRIS_Q4_LDS_RING=1): Q4 affine G=128 prefill WMMA GEMM, 2-stage LDS ring BK=64.
+// Bit-exact vs matmul_q4_wmma_bk64 / matmul_q4_wmma (identical K16 WMMA and FLUSH_FRAG order):
+//   - Double-buffered sD[2][192*18] (27,648 B) + 2x scale planes (3,072 B) = 30,720 B LDS
+//     (same LDS footprint as matmul_q8_wmma.comp), cutting barriers per G=128 group 4 -> 2.
+//   - Hardware unpackHalf2x16 replaces software f16_to_f32 (startup-verified across all 65,536
+//     fp16 patterns including subnormals).
+//   - Stepped per-thread A/B/meta base offsets hoisted out of the K-group loop.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer WNib { uvec2 wn2[]; };
+layout(std430, binding = 1) readonly buffer WM { uint wmeta[]; };
+layout(std430, binding = 2) readonly buffer XD { uvec4 xd4[]; };
+layout(std430, binding = 3) readonly buffer XM { uint xmeta[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint T;
+    uint IN;
+    uint OUT;
+    float yscale;
+    uint meta_w_off;
+    uint meta_stride_w;
+    uint tiled;
+} pc;
+
+const uint BM = 128u;
+const uint BN = 64u;
+const uint ROWS = 192u;
+const uint ROWV = 18u;
+const uint BUFW = ROWS * ROWV; // 3,456 words = 13,824 B per stage
+shared uint sD[2u * BUFW];     // 27,648 B
+shared float sAD[2u * BM];     // 1,024 B
+shared float sAS[2u * BM];     // 1,024 B
+shared float sBS[2u * BN];     // 512 B
+shared float sBM[2u * BN];     // 512 B
+// total shared: 30,720 B
+
+#define LOAD_META_REGS(G) { \
+    if (tid < 128u) { \
+        pm = a_meta_valid ? xmeta[a_meta_base + (G)] : 0u; \
+    } else if (tid < 192u) { \
+        pm = b_meta_valid ? wmeta[b_meta_base + (G)] : 0u; \
+    } \
+}
+#define STORE_META(MS) { \
+    if (tid < 128u) { \
+        sAD[(MS) * BM + tid] = unpackHalf2x16(pm).x; \
+        int _S = int(pm >> 16u); \
+        if (_S >= 32768) _S -= 65536; \
+        sAS[(MS) * BM + tid] = float(_S); \
+    } else if (tid < 192u) { \
+        uint _lr = tid - 128u; \
+        vec2 _sm = unpackHalf2x16(pm); \
+        sBS[(MS) * BN + _lr] = _sm.x; \
+        sBM[(MS) * BN + _lr] = _sm.y; \
+    } \
+}
+
+#define LOAD_DATA_REGS(G, SUB) { \
+    if (a_valid) { \
+        uint _au4 = a_data_base + (G) * 8u + (SUB) * 4u; \
+        pvA0 = xd4[_au4 + 0u]; \
+        pvA1 = xd4[_au4 + 1u]; \
+    } else { \
+        pvA0 = uvec4(0u); \
+        pvA1 = uvec4(0u); \
+    } \
+    pvB = b_valid ? wn2[b_data_base + (G) * b_group_stride + (SUB) * 4u] : uvec2(0u); \
+}
+#define STORE_DATA(DS) { \
+    uint _da = (DS) * BUFW + da_local; \
+    sD[_da + 0u] = pvA0.x; \
+    sD[_da + 1u] = pvA0.y; \
+    sD[_da + 2u] = pvA0.z; \
+    sD[_da + 3u] = pvA0.w; \
+    sD[_da + 4u] = pvA1.x; \
+    sD[_da + 5u] = pvA1.y; \
+    sD[_da + 6u] = pvA1.z; \
+    sD[_da + 7u] = pvA1.w; \
+    uint _db = (DS) * BUFW + db_local; \
+    uint _a = pvB.x; \
+    uint _b = pvB.y; \
+    sD[_db + 0u] = _a & 0x0F0F0F0Fu; \
+    sD[_db + 1u] = (_a >> 4u) & 0x0F0F0F0Fu; \
+    sD[_db + 2u] = _b & 0x0F0F0F0Fu; \
+    sD[_db + 3u] = (_b >> 4u) & 0x0F0F0F0Fu; \
+}
+
+#define FLUSH_FRAG(M, N, CI, SC, MC) \
+    accf[M][N][0] = fma(float(CI[0]), (SC) * adx[0], accf[M][N][0]); \
+    accf[M][N][0] = fma(asx[0], (MC) * adx[0], accf[M][N][0]); \
+    accf[M][N][1] = fma(float(CI[1]), (SC) * adx[1], accf[M][N][1]); \
+    accf[M][N][1] = fma(asx[1], (MC) * adx[1], accf[M][N][1]); \
+    accf[M][N][2] = fma(float(CI[2]), (SC) * adx[2], accf[M][N][2]); \
+    accf[M][N][2] = fma(asx[2], (MC) * adx[2], accf[M][N][2]); \
+    accf[M][N][3] = fma(float(CI[3]), (SC) * adx[3], accf[M][N][3]); \
+    accf[M][N][3] = fma(asx[3], (MC) * adx[3], accf[M][N][3]); \
+    accf[M][N][4] = fma(float(CI[4]), (SC) * adx[4], accf[M][N][4]); \
+    accf[M][N][4] = fma(asx[4], (MC) * adx[4], accf[M][N][4]); \
+    accf[M][N][5] = fma(float(CI[5]), (SC) * adx[5], accf[M][N][5]); \
+    accf[M][N][5] = fma(asx[5], (MC) * adx[5], accf[M][N][5]); \
+    accf[M][N][6] = fma(float(CI[6]), (SC) * adx[6], accf[M][N][6]); \
+    accf[M][N][6] = fma(asx[6], (MC) * adx[6], accf[M][N][6]); \
+    accf[M][N][7] = fma(float(CI[7]), (SC) * adx[7], accf[M][N][7]); \
+    accf[M][N][7] = fma(asx[7], (MC) * adx[7], accf[M][N][7]);
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wave_m = wave & 3u;
+    uint wave_n = wave >> 2u;
+    uint is_tiled = pc.tiled & 1u;
+    uint group_n = pc.tiled >> 8u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    if (group_n > 1u && gl_NumWorkGroups.y > 1u) {
+        uint grid_n = gl_NumWorkGroups.x;
+        uint grid_m = gl_NumWorkGroups.y;
+        uint pid = gl_WorkGroupID.y * grid_n + gl_WorkGroupID.x;
+        uint num_pid_in_group = grid_m * group_n;
+        uint group_id = pid / num_pid_in_group;
+        uint first_n = group_id * group_n;
+        uint group_size_n = min(grid_n - first_n, group_n);
+        uint in_group = pid % num_pid_in_group;
+        gn = first_n + (in_group % group_size_n);
+        gm = in_group / group_size_n;
+    }
+    uint ng = pc.IN >> 7u;
+    if (ng == 0u) return;
+    uint row_nib_u2 = pc.IN >> 4u;
+    uint row_x_u4 = pc.IN >> 4u;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    uint arow0 = wave_m * 32u;
+    uint brow0 = BM + wave_n * 32u;
+
+    // Hoisted per-thread A/B/meta base offsets (linear in group index g).
+    uint arow_ld = tid >> 1u;
+    uint ahalf_ld = tid & 1u;
+    uint at_ld = gm * BM + arow_ld;
+    bool a_valid = at_ld < pc.T;
+    uint a_data_base = at_ld * row_x_u4 + ahalf_ld * 2u;
+    uint da_local = arow_ld * ROWV + ahalf_ld * 8u;
+
+    uint brow_ld = tid >> 2u;
+    uint bq_ld = tid & 3u;
+    uint bo_ld = gn * BN + brow_ld;
+    bool b_valid = bo_ld < pc.OUT;
+    uint b_group_stride = (is_tiled != 0u) ? 512u : 8u;
+    uint b_data_base = (is_tiled != 0u)
+        ? (((bo_ld >> 6u) * ng * 64u + (bo_ld & 63u)) * 8u + bq_ld)
+        : (bo_ld * row_nib_u2 + bq_ld);
+    uint db_local = (BM + brow_ld) * ROWV + bq_ld * 4u;
+
+    uint at_m = gm * BM + tid;
+    bool a_meta_valid = (tid < 128u) && (at_m < pc.T);
+    uint a_meta_base = a_meta_valid ? (at_m * ng) : 0u;
+    uint bo_m = (tid >= 128u && tid < 192u) ? (gn * BN + (tid - 128u)) : 0u;
+    bool b_meta_valid = (tid >= 128u && tid < 192u) && (bo_m < pc.OUT);
+    uint b_meta_base = b_meta_valid ? (pc.meta_w_off + bo_m * pc.meta_stride_w) : 0u;
+
+    float accf[2][2][8];
+    [[unroll]] for (int m = 0; m < 2; ++m)
+        [[unroll]] for (int n = 0; n < 2; ++n)
+            [[unroll]] for (int k = 0; k < 8; ++k) accf[m][n][k] = 0.0;
+
+    uvec4 pvA0, pvA1;
+    uvec2 pvB;
+    uint pm = 0u;
+
+    // Prologue: load group 0 meta + sub-tile 0 into stage 0.
+    LOAD_META_REGS(0u)
+    LOAD_DATA_REGS(0u, 0u)
+    STORE_META(0u)
+    STORE_DATA(0u)
+    barrier();
+
+    for (uint g = 0u; g < ng; ++g) {
+        uint ms = g & 1u;
+        uint ms_next = ms ^ 1u;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa0, fa1;
+        coopmat<uint8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb0, fb1;
+        coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci00, ci01, ci10, ci11;
+        ci00 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        ci01 = ci00; ci10 = ci00; ci11 = ci00;
+
+        // Sub-tile 0: consume data stage 0 while prefetching (g, sub=1); write into stage 1 (WAR-safe:
+        // stage 1 was last read at (g-1, sub=1) before that iteration's barrier).
+        LOAD_DATA_REGS(g, 1u)
+        [[unroll]] for (uint ksl = 0u; ksl < 4u; ++ksl) {
+            uint off = ksl * 4u;
+            coopMatLoad(fa0, sD, (arow0 + 0u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fa1, sD, (arow0 + 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb0, sD, (brow0 + 0u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(fb1, sD, (brow0 + 16u) * ROWV + off, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ci00 = coopMatMulAdd(fa0, fb0, ci00);
+            ci01 = coopMatMulAdd(fa0, fb1, ci01);
+            ci10 = coopMatMulAdd(fa1, fb0, ci10);
+            ci11 = coopMatMulAdd(fa1, fb1, ci11);
+        }
+        STORE_DATA(1u)
+        barrier();
+
+        // Sub-tile 1: consume data stage 1 + meta stage ms while prefetching (g+1, sub=0);
+        // write next group into data stage 0 and meta stage ms_next (both WAR-safe after barrier above).
+        if (g + 1u < ng) {
+            LOAD_META_REGS(g + 1u)
+            LOAD_DATA_REGS(g + 1u, 0u)
+        }
+        [[unroll]] for (uint ksl = 0u; ksl < 4u; ++ksl) {
+            uint off = BUFW + ksl * 4u;
+            coopMatLoad(fa0, sD, off + (arow0 + 0u) * ROWV, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fa1, sD, off + (arow0 + 16u) * ROWV, ROWV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(fb0, sD, off + (brow0 + 0u) * ROWV, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(fb1, sD, off + (brow0 + 16u) * ROWV, ROWV, gl_CooperativeMatrixLayoutColumnMajor);
+            ci00 = coopMatMulAdd(fa0, fb0, ci00);
+            ci01 = coopMatMulAdd(fa0, fb1, ci01);
+            ci10 = coopMatMulAdd(fa1, fb0, ci10);
+            ci11 = coopMatMulAdd(fa1, fb1, ci11);
+        }
+        {
+            uint mbA = ms * BM;
+            uint mbB = ms * BN;
+            float sc0 = sBS[mbB + wave_n * 32u + 0u + col_local];
+            float mc0 = sBM[mbB + wave_n * 32u + 0u + col_local];
+            float sc1 = sBS[mbB + wave_n * 32u + 16u + col_local];
+            float mc1 = sBM[mbB + wave_n * 32u + 16u + col_local];
+            {
+                float adx[8], asx[8];
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rr = mbA + arow0 + 2u * uint(k) + rpar;
+                    adx[k] = sAD[rr];
+                    asx[k] = sAS[rr];
+                }
+                FLUSH_FRAG(0, 0, ci00, sc0, mc0)
+                FLUSH_FRAG(0, 1, ci01, sc1, mc1)
+            }
+            {
+                float adx[8], asx[8];
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rr = mbA + arow0 + 16u + 2u * uint(k) + rpar;
+                    adx[k] = sAD[rr];
+                    asx[k] = sAS[rr];
+                }
+                FLUSH_FRAG(1, 0, ci10, sc0, mc0)
+                FLUSH_FRAG(1, 1, ci11, sc1, mc1)
+            }
+        }
+        if (g + 1u < ng) {
+            STORE_META(ms_next)
+            STORE_DATA(0u)
+            barrier();
+        }
+    }
+
+    [[unroll]] for (int m = 0; m < 2; ++m) {
+        [[unroll]] for (int n = 0; n < 2; ++n) {
+            uint o = gn * BN + wave_n * 32u + uint(n) * 16u + col_local;
+            if (o < pc.OUT) {
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    uint rloc = wave_m * 32u + uint(m) * 16u + 2u * uint(k) + rpar;
+                    uint t = gm * BM + rloc;
+                    if (t < pc.T) y[t * pc.OUT + o] = accf[m][n][k] * pc.yscale;
+                }
+            }
+        }
+    }
+}

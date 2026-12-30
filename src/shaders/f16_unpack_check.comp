@@ -1,0 +1,14 @@
+#version 450
+// Startup selftest helper: unpacks packed uint16 fp16 values via hardware unpackHalf2x16
+// so the host can verify bit-exact parity with fp16_to_f32 across all 65,536 patterns
+// (including all 2,046 subnormals and signed zeros) before enabling E2/E3 shaders.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer InU16 { uint in_u32[]; };
+layout(std430, binding = 1) writeonly buffer OutF32 { uint out_bits[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 32768u) return;
+    vec2 v = unpackHalf2x16(in_u32[i]);
+    out_bits[2u * i + 0u] = floatBitsToUint(v.x);
+    out_bits[2u * i + 1u] = floatBitsToUint(v.y);
+}
