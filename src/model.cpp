@@ -26,6 +26,8 @@ struct PC_Softmax { uint32_t rows, n, NH, pos0, sliding; };
 struct PC_AttnValue { uint32_t T, NH, NKV, D, seq_kv, pos0, sliding; uint32_t kv_row_off; };
 struct PC_DecAttn { uint32_t pos0, seq_kv, sliding, splits, NKV, NH; float scale; uint32_t q_t; uint32_t kv_row_off; };
 struct PC_DecCombine { uint32_t splits, NH, D, out_t; };
+struct PC_DecAttnTbatch { uint32_t pos0, seq_kv, sliding, splits_max, NKV, NH, T; float scale; uint32_t kv_row_off; };
+struct PC_DecCombineTbatch { uint32_t splits_max, NH, D, pos0, seq_kv, sliding, T; };
 struct PC_FA2 { uint32_t T, seq_kv, pos0, sliding, ntiles, score_stride; float scale; uint32_t kv_row_off; };
 struct PC_FA2Online { uint32_t T, seq_kv, pos0, sliding, ntiles; float scale; uint32_t kv_row_off; };
 struct PC_Gelu { uint32_t n; };
@@ -1856,6 +1858,106 @@ static bool selftest_decode_attn(VkCtx& ctx, Pipeline& p256, Pipeline& p512, Pip
     return ok;
 }
 
+static bool selftest_decode_attn_tbatch(VkCtx& ctx, Pipeline& p256b, Pipeline& p512b, Pipeline& pcomb_b,
+                                        Pipeline& p256, Pipeline& p512, Pipeline& pcomb) {
+    auto run_case = [&](int D, uint32_t T, uint32_t pos0, uint32_t sliding, uint32_t seq_override = 0u) -> bool {
+        const uint32_t NKV = 2u, NH = 8u;
+        const uint32_t seq = (seq_override != 0u) ? seq_override : (pos0 + T);
+        std::vector<float> Q((size_t)T * NH * D);
+        for (uint32_t t = 0u; t < T; ++t)
+            for (uint32_t h = 0u; h < NH; ++h)
+                for (int d = 0; d < D; ++d)
+                    Q[((size_t)t * NH + h) * D + d] =
+                        std::sin((float)(h * D + d) * 0.017f + 0.3f + 0.11f * (float)t) * 0.5f;
+        std::vector<uint16_t> Kh((size_t)seq * NKV * D), Vh((size_t)seq * NKV * D);
+        for (size_t i = 0; i < Kh.size(); ++i) {
+            float ramp = 1.0f + 0.05f * (float)(i / 512u); // moves the running max across splits
+            Kh[i] = f32_to_fp16(std::sin((float)i * 0.011f + 0.7f) * 0.4f * ramp);
+            Vh[i] = f32_to_fp16(std::cos((float)i * 0.013f - 0.2f) * 0.3f);
+        }
+        // Exact legacy per-token split bounds.
+        std::vector<uint32_t> sp(T);
+        uint32_t splits_max = 1u;
+        for (uint32_t t = 0u; t < T; ++t) {
+            uint32_t pos_t = pos0 + t;
+            uint32_t lo = (sliding != 0u && pos_t + 1u > sliding) ? (pos_t + 1u - sliding) : 0u;
+            uint32_t end = std::min<uint32_t>(pos_t + 1u, seq);
+            uint32_t len = (end > lo) ? (end - lo) : 0u;
+            uint32_t splits = std::min<uint32_t>(64u, std::max<uint32_t>(1u, (len + 31u) / 32u));
+            if (len > 0u && splits > len) splits = len;
+            sp[t] = splits;
+            if (splits > splits_max) splits_max = splits;
+        }
+        VkBuf bq = ctx.create_buffer(Q.size() * 4, true);
+        VkBuf bk = ctx.create_buffer(Kh.size() * 2, true);
+        VkBuf bv = ctx.create_buffer(Vh.size() * 2, true);
+        VkBuf bpo_leg = ctx.create_buffer((size_t)64 * NH * D * 4, true);
+        VkBuf bpml_leg = ctx.create_buffer((size_t)64 * NH * 2 * 4, true);
+        VkBuf bo_leg = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        VkBuf bpo_b = ctx.create_buffer((size_t)T * splits_max * NH * D * 4, true);
+        VkBuf bpml_b = ctx.create_buffer((size_t)T * splits_max * NH * 2 * 4, true);
+        VkBuf bo_b = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        ctx.upload(bq, Q.data(), Q.size() * 4);
+        ctx.upload(bk, Kh.data(), Kh.size() * 2);
+        ctx.upload(bv, Vh.data(), Vh.size() * 2);
+        {
+            Cmd cmd(ctx);
+            Pipeline& pda = (D == 512) ? p512 : p256;
+            for (uint32_t t = 0u; t < T; ++t) {
+                PC_DecAttn pd{pos0 + t, seq, sliding, sp[t], NKV, NH, 1.0f, t, 0u};
+                cmd.dispatch(pda, {&bq, &bk, &bv, &bpo_leg, &bpml_leg}, &pd, sizeof(pd), sp[t] * NKV, 1u, 1u);
+                PC_DecCombine pc{sp[t], NH, (uint32_t)D, t};
+                cmd.dispatch(pcomb, {&bpo_leg, &bpml_leg, &bo_leg}, &pc, sizeof(pc), NH, 1u, 1u);
+            }
+            const uint32_t BT = (D == 512) ? 2u : 4u;
+            const uint32_t nchunks = (T + 2u * BT - 1u) / (2u * BT);
+            Pipeline& pdab = (D == 512) ? p512b : p256b;
+            PC_DecAttnTbatch pdb{pos0, seq, sliding, splits_max, NKV, NH, T, 1.0f, 0u};
+            cmd.dispatch(pdab, {&bq, &bk, &bv, &bpo_b, &bpml_b}, &pdb, sizeof(pdb),
+                         splits_max * NKV, nchunks, 1u);
+            PC_DecCombineTbatch pcb{splits_max, NH, (uint32_t)D, pos0, seq, sliding, T};
+            cmd.dispatch(pcomb_b, {&bpo_b, &bpml_b, &bo_b}, &pcb, sizeof(pcb), NH, T, 1u);
+            cmd.submit_wait();
+        }
+        std::vector<float> g1(Q.size()), g2(Q.size());
+        ctx.download(bo_leg, g1.data(), g1.size() * 4);
+        ctx.download(bo_b, g2.data(), g2.size() * 4);
+        size_t bitdiff = 0;
+        float maxerr = 0.0f;
+        bool has_nan = false;
+        for (size_t i = 0; i < g1.size(); ++i) {
+            if (!std::isfinite(g1[i]) || !std::isfinite(g2[i])) has_nan = true;
+            uint32_t a, b;
+            std::memcpy(&a, &g1[i], 4);
+            std::memcpy(&b, &g2[i], 4);
+            if (a != b) {
+                ++bitdiff;
+                float e = std::fabs(g1[i] - g2[i]);
+                if (e > maxerr) maxerr = e;
+            }
+        }
+        bool ok = !has_nan && bitdiff == 0;
+        std::fprintf(stderr,
+                     "  decode_attn_tbatch selftest (D=%d T=%u pos0=%u sliding=%u seq=%u splits_max=%u): %s (bitdiff=%zu/%zu maxerr=%g)\n",
+                     D, T, pos0, sliding, seq, splits_max, ok ? "PASS" : "FAIL", bitdiff, g1.size(), maxerr);
+        ctx.destroy_buffer(bq); ctx.destroy_buffer(bk); ctx.destroy_buffer(bv);
+        ctx.destroy_buffer(bpo_leg); ctx.destroy_buffer(bpml_leg); ctx.destroy_buffer(bo_leg);
+        ctx.destroy_buffer(bpo_b); ctx.destroy_buffer(bpml_b); ctx.destroy_buffer(bo_b);
+        return ok;
+    };
+    bool ok = run_case(256, 2u, 37u, 17u);          // sliding window, T=2
+    ok = run_case(512, 2u, 63u, 0u) && ok;           // full attention, T=2
+    ok = run_case(256, 5u, 30u, 0u) && ok;           // split boundary crossing 1->2 (len 31..35)
+    ok = run_case(512, 5u, 62u, 0u) && ok;           // split boundary crossing 2->3 (len 63..67)
+    ok = run_case(256, 8u, 510u, 512u) && ok;        // sliding window edge, T=8, both token halves
+    ok = run_case(512, 8u, 510u, 512u) && ok;        // sliding window edge, T=8, D=512 2 chunks
+    ok = run_case(512, 8u, 1020u, 0u) && ok;         // big pos: splits 32->33 across chunks
+    ok = run_case(256, 5u, 30u, 512u, 30u) && ok;    // seq clamp: tokens past seq
+    ok = run_case(256, 3u, 10u, 5u, 6u) && ok;       // empty klen for every token (legacy empty partials)
+    ok = run_case(512, 3u, 10u, 5u, 6u) && ok;
+    return ok;
+}
+
 static bool selftest_fa2_online_v2(VkCtx& ctx, Pipeline& p256_v1, Pipeline& p512_v1,
                                    Pipeline& p256_v2, Pipeline& p512_v2) {
     auto run_case = [&](int D, uint32_t T, uint32_t pos0, uint32_t sliding, uint32_t seq) -> bool {
@@ -2623,6 +2725,89 @@ static bool selftest_draft_attn(VkCtx& ctx, Pipeline& pipe) {
     return ok;
 }
 
+static bool selftest_draft_attn_v2(VkCtx& ctx, Pipeline& p_v1, Pipeline& p_v2) {
+    auto run_case = [&](int T, int pos0, int swa, int ctx_min) -> bool {
+        const int NH = 32, NKV = 8, D = 128;
+        const int ctxlen = pos0;
+        const float scale = 0.08838834764831845f;
+        std::vector<float> Q((size_t)T * NH * D), Kn((size_t)T * NKV * D), Vn((size_t)T * NKV * D);
+        for (size_t i = 0; i < Q.size(); ++i) Q[i] = std::sin((float)i * 0.013f + 0.2f) * 0.4f;
+        for (size_t i = 0; i < Kn.size(); ++i) {
+            Kn[i] = std::cos((float)i * 0.017f) * 0.3f;
+            Vn[i] = std::sin((float)i * 0.019f + 0.5f) * 0.3f;
+        }
+        const size_t kvrows = (size_t)std::max(1, ctxlen);
+        std::vector<uint16_t> Kc(kvrows * NKV * D), Vc(kvrows * NKV * D);
+        for (size_t i = 0; i < Kc.size(); ++i) {
+            Kc[i] = f32_to_fp16(std::sin((float)i * 0.007f) * 0.4f);
+            Vc[i] = f32_to_fp16(std::cos((float)i * 0.009f) * 0.4f);
+        }
+        // Poison unpopulated rows [0, ctx_min) with fp16 NaN: neither kernel may read them.
+        for (int p = 0; p < std::min(ctx_min, ctxlen); ++p)
+            for (int i = 0; i < NKV * D; ++i) {
+                Kc[(size_t)p * NKV * D + (size_t)i] = 0x7E00u;
+                Vc[(size_t)p * NKV * D + (size_t)i] = 0x7E00u;
+            }
+        VkBuf bq = ctx.create_buffer(Q.size() * 4, true);
+        VkBuf bkn = ctx.create_buffer(Kn.size() * 4, true);
+        VkBuf bvn = ctx.create_buffer(Vn.size() * 4, true);
+        VkBuf bkc = ctx.create_buffer(Kc.size() * 2, true);
+        VkBuf bvc = ctx.create_buffer(Vc.size() * 2, true);
+        VkBuf bo1 = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        VkBuf bo2 = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        std::memcpy(bq.mapped, Q.data(), Q.size() * 4);
+        std::memcpy(bkn.mapped, Kn.data(), Kn.size() * 4);
+        std::memcpy(bvn.mapped, Vn.data(), Vn.size() * 4);
+        std::memcpy(bkc.mapped, Kc.data(), Kc.size() * 2);
+        std::memcpy(bvc.mapped, Vc.data(), Vc.size() * 2);
+        {
+            Cmd cmd(ctx);
+            PC_DraftAttn pc{(uint32_t)T, (uint32_t)NH, (uint32_t)NKV, (uint32_t)ctxlen,
+                            (uint32_t)pos0, (uint32_t)swa, scale, (uint32_t)ctx_min};
+            cmd.dispatch(p_v1, {&bq, &bkc, &bvc, &bkn, &bvn, &bo1}, &pc, sizeof(pc),
+                         (uint32_t)((T * NH + 7) / 8), 1, 1);
+            const uint32_t ntiles = (uint32_t)((T + 3) / 4);
+            cmd.dispatch(p_v2, {&bq, &bkc, &bvc, &bkn, &bvn, &bo2}, &pc, sizeof(pc),
+                         ntiles * (uint32_t)NKV, 1, 1);
+            cmd.submit_wait();
+        }
+        std::vector<float> g1(Q.size()), g2(Q.size());
+        ctx.download(bo1, g1.data(), g1.size() * 4);
+        ctx.download(bo2, g2.data(), g2.size() * 4);
+        size_t bitdiff = 0;
+        float maxerr = 0.0f;
+        bool has_nan = false;
+        for (size_t i = 0; i < g1.size(); ++i) {
+            if (!std::isfinite(g1[i]) || !std::isfinite(g2[i])) has_nan = true;
+            uint32_t a, b;
+            std::memcpy(&a, &g1[i], 4);
+            std::memcpy(&b, &g2[i], 4);
+            if (a != b) {
+                ++bitdiff;
+                float e = std::fabs(g1[i] - g2[i]);
+                if (e > maxerr) maxerr = e;
+            }
+        }
+        bool ok = !has_nan && bitdiff == 0;
+        std::fprintf(stderr,
+                     "  draft_attn_d128_v2 selftest (T=%d pos0=%d swa=%d ctx_min=%d): %s (bitdiff=%zu/%zu maxerr=%g)\n",
+                     T, pos0, swa, ctx_min, ok ? "PASS" : "FAIL", bitdiff, g1.size(), maxerr);
+        ctx.destroy_buffer(bq); ctx.destroy_buffer(bkn); ctx.destroy_buffer(bvn);
+        ctx.destroy_buffer(bkc); ctx.destroy_buffer(bvc);
+        ctx.destroy_buffer(bo1); ctx.destroy_buffer(bo2);
+        return ok;
+    };
+    bool ok = run_case(2, 8, 1024, 0);       // basic T=2
+    ok = run_case(5, 70, 1024, 0) && ok;     // T=5 (tail tile partial)
+    ok = run_case(8, 1022, 512, 0) && ok;    // SWA edge: p_lo varies within/across tiles
+    ok = run_case(8, 70, 25, 48) && ok;      // ctx_min > p_lo + poisoned [0,48)
+    ok = run_case(8, 70, 1024, 70) && ok;    // all-context-empty (noise-only)
+    ok = run_case(1, 0, 1024, 0) && ok;      // pos0 == 0, T=1
+    ok = run_case(5, 0, 1024, 0) && ok;      // pos0 == 0, T=5
+    ok = run_case(3, 1023, 512, 0) && ok;    // tail T=3 at SWA edge
+    return ok;
+}
+
 Model::~Model() {
     if (ctx && ctx->dev != VK_NULL_HANDLE) vkDeviceWaitIdle(ctx->dev);
     std::fprintf(stderr, "q4 counters run=%s tiled_scalar=%llu tiled_base=%llu tiled_pf=%llu tiled_bm128=%llu tiled_embed=%llu rowmajor_scalar=%llu rowmajor_base=%llu rowmajor_pf=%llu rowmajor_tbatch=%llu rowmajor_bn128=%llu rowmajor_bm128=%llu rowmajor_embed=%llu tiled_bm64=%llu rowmajor_bm64=%llu counters_version=2 tiled_bm64_bn128=%llu tiled_bm128_bk32=%llu rowmajor_bm128_bk32=%llu tiled_bm128_bk64=%llu rowmajor_bm128_bk64=%llu\n",
@@ -2680,6 +2865,7 @@ Model::~Model() {
                             &p_matmul_f32_wmma_f16, &p_matmul_f32_tbatch, &p_rmsnorm, &p_embed,
                             &p_embed_q4, &p_rope, &p_attn_scores, &p_softmax, &p_attn_value,
                             &p_dec_attn_d256, &p_dec_attn_d512, &p_dec_attn_combine,
+                            &p_dec_attn_tbatch_d256, &p_dec_attn_tbatch_d512, &p_dec_attn_combine_tbatch,
                             &p_fa2_d256, &p_fa2_d512, &p_fa2_d256_online, &p_fa2_d512_online,
                             &p_fa2_d256_online_v2, &p_fa2_d512_online_v2,
                             &p_fa2_d256_online_v3, &p_fa2_d512_online_v3,
@@ -2690,7 +2876,7 @@ Model::~Model() {
                             &p_add_scale_rmsnorm_quant_q4, &p_add, &p_scale, &p_ple_combine,
                             &p_softcap, &p_rmsnorm_add, &p_rmsnorm_quant_q4,
                             &p_qkv_norm_rope_kv16, &p_kv_rope_shift_f16, &p_rmsnorm_add_quant_q4,
-                            &p_dflash_capture, &p_draft_attn, &p_silu_mul_quant_q8,
+                            &p_dflash_capture, &p_draft_attn, &p_draft_attn_d128_v2, &p_silu_mul_quant_q8,
                             &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_rope_rows,
                             &p_kv_store_rows, &p_quant_q8, &p_quant_q4_act, &p_fwht_quant_q4_act,
                             &p_fwht_rt, &p_matmul_q3, &p_matmul_q4, &p_matmul_q4_sparse_up,
@@ -2709,6 +2895,7 @@ Model::~Model() {
 void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     ref_attn = std::getenv("IRIS_REF_ATTN") != nullptr;
     ref_dec_attn = std::getenv("IRIS_REF_DECODE_ATTN") != nullptr;
+    batch_verify_attn = env_on("IRIS_BATCH_VERIFY_ATTN");
     fa2_online = env_on("IRIS_FA2_ONLINE");
     fa2_online_v2 = env_on("IRIS_FA2_ONLINE_V2");
     fa2_online_v3 = env_on("IRIS_FA2_ONLINE_V3");
@@ -3404,6 +3591,14 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_d512 unavailable (%s)\n", e.what()); p_dec_attn_d512 = Pipeline{}; }
     try { p_dec_attn_combine = loadp("decode_attn_combine", 3); }
     catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_combine unavailable (%s)\n", e.what()); p_dec_attn_combine = Pipeline{}; }
+    if (batch_verify_attn) {
+        try { p_dec_attn_tbatch_d256 = loadp("decode_attn_tbatch_d256", 5, 32, true); }
+        catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_tbatch_d256 unavailable (%s)\n", e.what()); p_dec_attn_tbatch_d256 = Pipeline{}; }
+        try { p_dec_attn_tbatch_d512 = loadp("decode_attn_tbatch_d512", 5, 32, true); }
+        catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_tbatch_d512 unavailable (%s)\n", e.what()); p_dec_attn_tbatch_d512 = Pipeline{}; }
+        try { p_dec_attn_combine_tbatch = loadp("decode_attn_combine_tbatch", 3); }
+        catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_combine_tbatch unavailable (%s)\n", e.what()); p_dec_attn_combine_tbatch = Pipeline{}; }
+    }
     p_fa2_d256 = loadp("fa2_d256", 5, 32, true);
     p_fa2_d512 = loadp("fa2_d512", 5, 32, true);
     if ((fa2_online || fa2_online_v2 || fa2_online_v3 || fa2_online_v4 || fa2_online_v5) && !ref_attn && !ref_dec_attn) {
@@ -3509,6 +3704,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         std::fprintf(stderr, "  draft pipelines unavailable (%s)\n", e.what());
         p_draft_attn = Pipeline{};
         p_silu_mul_quant_q8 = Pipeline{};
+    }
+    if (batch_verify_attn) {
+        try { p_draft_attn_d128_v2 = loadp("draft_attn_d128_v2", 6, 32, true); }
+        catch (const std::exception& e) { std::fprintf(stderr, "  draft_attn_d128_v2 unavailable (%s)\n", e.what()); p_draft_attn_d128_v2 = Pipeline{}; }
     }
     try {
         p_quant_q4_act = loadp("quantize_q4_act", 3, 32, true);
@@ -3662,7 +3861,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             p_matmul_q4_wmma_bk32 = Pipeline{};
         }
     }
-    if (q4_lds_ring || q8_wmma_fast_scale || fuse_gate_up_l2_quant) {
+    if (q4_lds_ring || q8_wmma_fast_scale || fuse_gate_up_l2_quant || batch_verify_attn) {
         try {
             f16_unpack_hw_ok = selftest_f16_unpack(*ctx, shader_dir + "/f16_unpack_check.spv");
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
@@ -4054,6 +4253,39 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         dec_attn_ok = selftest_decode_attn(*ctx, p_dec_attn_d256, p_dec_attn_d512, p_dec_attn_combine);
         if (!dec_attn_ok) std::fprintf(stderr, "  decode attention selftest failed; using exact decode attention fallback\n");
     }
+    if (batch_verify_attn) {
+        if (dec_attn_ok && f16_unpack_hw_ok && p_dec_attn_tbatch_d256.pipe != VK_NULL_HANDLE &&
+            p_dec_attn_tbatch_d512.pipe != VK_NULL_HANDLE && p_dec_attn_combine_tbatch.pipe != VK_NULL_HANDLE) {
+            bool ok_bt = selftest_decode_attn_tbatch(*ctx, p_dec_attn_tbatch_d256, p_dec_attn_tbatch_d512,
+                                                     p_dec_attn_combine_tbatch, p_dec_attn_d256, p_dec_attn_d512,
+                                                     p_dec_attn_combine);
+            batch_verify_attn_ok = ok_bt;
+            std::fprintf(stderr, "  decode_attn_tbatch selftest %s (bit-exact vs serial decode_attn + combine)\n",
+                         ok_bt ? "PASS" : "FAIL");
+            if (!ok_bt) std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN batched verify selftest failed; keeping serial verify path\n");
+        } else {
+            std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN batched verify unavailable (dec_attn=%d f16_unpack=%d tbatch_d256=%d tbatch_d512=%d comb_tbatch=%d)\n",
+                         dec_attn_ok ? 1 : 0, f16_unpack_hw_ok ? 1 : 0,
+                         p_dec_attn_tbatch_d256.pipe != VK_NULL_HANDLE ? 1 : 0,
+                         p_dec_attn_tbatch_d512.pipe != VK_NULL_HANDLE ? 1 : 0,
+                         p_dec_attn_combine_tbatch.pipe != VK_NULL_HANDLE ? 1 : 0);
+        }
+        if (p_draft_attn.pipe != VK_NULL_HANDLE && p_draft_attn_d128_v2.pipe != VK_NULL_HANDLE && f16_unpack_hw_ok) {
+            bool ok_dv2 = selftest_draft_attn_v2(*ctx, p_draft_attn, p_draft_attn_d128_v2);
+            draft_attn_v2_ok = ok_dv2;
+            std::fprintf(stderr, "  draft_attn_d128_v2 selftest %s (bit-exact vs draft_attn_d128)\n",
+                         ok_dv2 ? "PASS" : "FAIL");
+            if (!ok_dv2) std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN draft_attn_d128_v2 selftest failed; keeping draft_attn_d128\n");
+        } else {
+            std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN draft_attn_d128_v2 unavailable (draft_attn=%d v2=%d f16_unpack=%d)\n",
+                         p_draft_attn.pipe != VK_NULL_HANDLE ? 1 : 0,
+                         p_draft_attn_d128_v2.pipe != VK_NULL_HANDLE ? 1 : 0,
+                         f16_unpack_hw_ok ? 1 : 0);
+        }
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
+        std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN=1 active (batched split-K verify attn=%s, draft_attn_d128_v2=%s)\n",
+                     batch_verify_attn_ok ? "ON" : "off", draft_attn_v2_ok ? "ON" : "off");
+    }
 
     if (p_gather_cols.pipe != VK_NULL_HANDLE) {
         if (!selftest_gather_cols(*ctx, p_gather_cols)) throw std::runtime_error("gather_cols selftest failed");
@@ -4184,8 +4416,9 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             B += (unsigned __int128)fa2_rows * cfg.n_heads * MAX_SEQ * c4;                // b_fa2_scores
             uint32_t dmax = (uint32_t)cfg.head_dim_full;
             if ((uint32_t)cfg.head_dim_sliding > dmax) dmax = (uint32_t)cfg.head_dim_sliding;
-            B += (unsigned __int128)64 * cfg.n_heads * dmax * c4;                         // b_dec_o
-            B += (unsigned __int128)64 * cfg.n_heads * 2 * c4;                            // b_dec_ml
+            const uint32_t dec_alloc_splits = batch_verify_attn ? (8u * 64u) : 64u;
+            B += (unsigned __int128)dec_alloc_splits * cfg.n_heads * dmax * c4;           // b_dec_o
+            B += (unsigned __int128)dec_alloc_splits * cfg.n_heads * 2 * c4;              // b_dec_ml
             B += (unsigned __int128)65536u * 2;                                           // b_gelu_table
             for (int i = 0; i < cfg.first_shared; ++i) {                                  // kv_k + kv_v (f16)
                 uint64_t elems = (uint64_t)MAX_SEQ * (uint64_t)kv_slots * cfg.n_kv * layers[i].D;
@@ -4398,8 +4631,9 @@ void Model::allocate_activations() {
                                            (!fa2_online || (phase_gate_alloc && dflash_enabled));
         uint64_t fa2_score_rows = fa2_two_pass_possible ? (uint64_t)MAX_T : 1ull;
         b_fa2_scores = ctx->create_buffer(fa2_score_rows * cfg.n_heads * MAX_SEQ * 4, true);
-        b_dec_o = ctx->create_buffer((uint64_t)64 * cfg.n_heads * dmax * 4, true);
-        b_dec_ml = ctx->create_buffer((uint64_t)64 * cfg.n_heads * 2 * 4, true);
+        const uint64_t dec_splits = batch_verify_attn ? (8ull * 64ull) : 64ull;
+        b_dec_o = ctx->create_buffer(dec_splits * cfg.n_heads * dmax * 4, true);
+        b_dec_ml = ctx->create_buffer(dec_splits * cfg.n_heads * 2 * 4, true);
     }
     {
         b_gelu_table = ctx->create_buffer(65536u * 2, true);
@@ -5283,6 +5517,37 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             PC_DecCombine pc{splits, (uint32_t)cfg.n_heads, D, 0u};
             cmd.dispatch(p_dec_attn_combine, {&b_dec_o, &b_dec_ml, &b_attn}, &pc, sizeof(pc),
                          (uint32_t)cfg.n_heads, 1, 1);
+        } else if (want_vda && cur_T >= 2 && dec_cap && batch_verify_attn && batch_verify_attn_ok &&
+                   f16_unpack_hw_ok && cur_T <= 8 &&
+                   p_dec_attn_combine_tbatch.pipe != VK_NULL_HANDLE &&
+                   ((full ? p_dec_attn_tbatch_d512.pipe : p_dec_attn_tbatch_d256.pipe) != VK_NULL_HANDLE)) {
+            // IRIS_BATCH_VERIFY_ATTN=1: single-KV-read batched split-K verify attention.
+            // Each token keeps its EXACT legacy split bounds; combine_tbatch recomputes
+            // each token's splits_t so split-boundary crossings stay bit-identical.
+            const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
+            const uint32_t T_u = (uint32_t)cur_T;
+            uint32_t splits_max = 1u;
+            for (uint32_t t = 0u; t < T_u; ++t) {
+                uint32_t pos_t = (uint32_t)cur_pos0 + t;
+                uint32_t kvlo = 0u;
+                if (slid != 0u && pos_t + 1u > slid) kvlo = pos_t + 1u - slid;
+                uint32_t kend = std::min<uint32_t>(pos_t + 1u, seq);
+                uint32_t klen = (kend > kvlo) ? (kend - kvlo) : 0u;
+                uint32_t splits = std::min<uint32_t>(64u, std::max<uint32_t>(1u, (klen + 31u) / 32u));
+                if (klen > 0u && splits > klen) splits = klen;
+                if (splits > splits_max) splits_max = splits;
+            }
+            const uint32_t BT = full ? 2u : 4u;
+            const uint32_t nchunks = (T_u + 2u * BT - 1u) / (2u * BT);
+            PC_DecAttnTbatch pd{(uint32_t)cur_pos0, seq, slid, splits_max, (uint32_t)cfg.n_kv,
+                                (uint32_t)cfg.n_heads, T_u, 1.0f, kv_row_off_slot};
+            Pipeline& pdab = full ? p_dec_attn_tbatch_d512 : p_dec_attn_tbatch_d256;
+            cmd.dispatch(pdab, {&b_q, &kv_k[src], &kv_v[src], &b_dec_o, &b_dec_ml}, &pd, sizeof(pd),
+                         splits_max * (uint32_t)cfg.n_kv, nchunks, 1);
+            PC_DecCombineTbatch pcb{splits_max, (uint32_t)cfg.n_heads, D, (uint32_t)cur_pos0,
+                                    seq, slid, T_u};
+            cmd.dispatch(p_dec_attn_combine_tbatch, {&b_dec_o, &b_dec_ml, &b_attn}, &pcb, sizeof(pcb),
+                         (uint32_t)cfg.n_heads, T_u, 1);
         } else if (want_vda && cur_T >= 2 && dec_cap) {
             const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
             Pipeline& pda = full ? p_dec_attn_d512 : p_dec_attn_d256;
@@ -5906,8 +6171,17 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
                 }
             }
             PC_DraftAttn pa{(uint32_t)T, NH, NKV, MAX_SEQ, (uint32_t)pos0, swa, kq_scale, ctx_min};
-            cmd.dispatch(p_draft_attn, {qout, &draft_kv_k[dbase + (size_t)l], &draft_kv_v[dbase + (size_t)l], kout, &b_draft_vnoise, &b_draft_attn},
-                         &pa, sizeof(pa), (uint32_t)((T * NH + 7) / 8), 1, 1);
+            const bool use_draft_v2 = batch_verify_attn && draft_attn_v2_ok && f16_unpack_hw_ok &&
+                                      T >= 1 && T <= 8 && NH == 32u && NKV == 8u && HD == 128u &&
+                                      p_draft_attn_d128_v2.pipe != VK_NULL_HANDLE;
+            if (use_draft_v2) {
+                const uint32_t ntiles = ((uint32_t)T + 3u) / 4u;
+                cmd.dispatch(p_draft_attn_d128_v2, {qout, &draft_kv_k[dbase + (size_t)l], &draft_kv_v[dbase + (size_t)l], kout, &b_draft_vnoise, &b_draft_attn},
+                             &pa, sizeof(pa), ntiles * NKV, 1, 1);
+            } else {
+                cmd.dispatch(p_draft_attn, {qout, &draft_kv_k[dbase + (size_t)l], &draft_kv_v[dbase + (size_t)l], kout, &b_draft_vnoise, &b_draft_attn},
+                             &pa, sizeof(pa), (uint32_t)((T * NH + 7) / 8), 1, 1);
+            }
             if (l == 0) dump_buf(b_draft_attn, (size_t)T * NH * HD, "draft_attn0");
         }
         quant_q8(b_draft_attn, (uint32_t)T, NH * HD);
