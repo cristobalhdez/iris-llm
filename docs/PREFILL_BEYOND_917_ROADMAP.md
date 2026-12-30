@@ -114,4 +114,44 @@ All runs verified `EXACT_MATCH` on 16-token greedy output (`prompt_n=4096`) and 
 2. **H5-full (`FA2 Online V5`, `acbbbdb`) — LANDED:** `WG=512` (`Br=64 / 16 tokens/WG`, `2×` KV DRAM reuse, `NPF=4/2`, `bitdiff=0`). Cut `fa2_d512` in half (**`246.5 → 122.6 ms`, `2.01×` faster!**) and `fa2_d256` (`89.7 → 83.0 ms`), pushing `nemotron-q4.iris` 4k to **`1,648.75 t/s` (`2,484.3 ms`, `1.882×` `llama.cpp`!)** and `q4mix-s2 + DFlash` to **`1,327.45 t/s` (`1.99×` vs `:8081` `MAX_T=512`, identical `tau=3.706`)**.
 3. **H6 (`IRIS_PREFILL_DFLASH_APPROX_TAP36=1`) — LANDED:** Target-lossless (`0` KL, `EXACT_MATCH` on all 64 tokens) DFlash tap-36 proxy from layer 24 (`prefix_reuse`-safe!). Pushes `q4mix-s2 + DFlash` to **`1,501.19 t/s`** CLI and **`1,457.73 t/s`** with `--prefix-reuse` (vs `1,022.55 t/s` without H6 = **`+42.6%` faster prefill**, `−1,196 ms` saved; trades draft `tau` `3.706 → 3.000`, net `−849 ms` faster end-to-end on 4k + 64 tok).
 4. **H7 (`fa2_d512_online_v5_prune`, `thresh=9.0`) — TESTED & REVERTED:** Passed Command Code review, but 64-row union pruning (`OR` over 16 tokens × 4 GQA heads) rarely prunes full blocks at 4k, adding `+14.6 ms` (`122.6 → 137.2 ms`) vs pure `FA2 V5` and causing a token diff on `mix_h1_pleq8_v5_h6_h7`; reverted to keep `main` lean.
-5. **Remaining frontier after `1,648.75 t/s`:** `matmul_q4_wmma_gate_up_gelu` (`993.7 ms`) + `matmul_q4_wmma_bk64` (`858.9 ms`) now represent **`74.6%` of total prefill** at `~65.7%` of measured `COOP8_32` peak (`7,788 GMAC/s`); breaking past `1,700–2,000+ t/s` requires either **production `:8081` stack activation** (`iris.conf`) or **H8 fuzzy sliding-window prefix reuse** / **H6-all-layers (`0..23`) block-sparse FFN**.
+5. **Remaining frontier after `1,648.75 t/s`:** `matmul_q4_wmma_gate_up_gelu` (`993.7 ms`) + `matmul_q4_wmma_bk64` (`858.9 ms`) now represent **`74.6%` of total prefill** at `~65.7%` of measured `COOP8_32` peak (`7,788 GMAC/s`).
+
+---
+
+## 5. H8 (`IRIS_SERVE_FUZZY_PREFIX=1`) & H6 All-Layers (`IRIS_PREFILL_SPARSE_MLP=1`) Clean-Window Evaluation (`2026-12-29`)
+
+### H8 — Differential Fuzzy Prefix-KV Reuse (`149848d`, **KEEP** — `VERDICT: PASS`)
+- Implemented opt-in 2-segment differential prefill (`Model::prefill_with_plan`) + `kv_rope_shift_f16.comp` (half-split $R(\Delta)$, bit-exact NoPE preservation, overlap-safe chunked shift through `b_mlp`, bounded `O(N)` rolling-hash matcher, per-slot `draft_kv` support).
+- **Clean-window CLI results (`nemotron-q4mix-s2.iris + DFlash`, `kv_slots=1`, `heap_budget=19.3 GiB`):**
+
+| Case | Halo | Prompt | Cold `prefill_ms` | Fuzzy `prefill_ms` | Speedup | `Δ` | Saved tok | `KL` | `top1` | `τ` (cold→fuzzy) | `exact32` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `a1_early_d0_h512` | `512` | `4k` | `4,066.0` | **`757.6`** | **`5.37×`** | `0` | `3,410` | `9.43e-8` | `100%` | `5.000→5.000` | PASS |
+| `a1_early_d0_h1024` | `1024` | `4k` | `4,066.0` | `1,246.7` | `3.26×` | `0` | `2,898` | `1.49e-7` | `100%` | `5.000→5.000` | PASS |
+| `a2_mid_d0_h512` | `512` | `4k` | `4,179.2` | **`784.1`** | **`5.33×`** | `0` | `2,180` | `3.31e-7` | `100%` | `5.000→5.000` | PASS |
+| `b1_ins_dp_h512` | `512` | `4k` | `4,196.8` | **`777.1`** | **`5.40×`** | `+39` | `3,416` | `3.25e-7` | `100%` | `5.000→5.000` | PASS |
+| `b1_ins_dp_h1024` | `1024` | `4k` | `4,196.8` | `1,244.4` | `3.37×` | `+39` | `2,904` | `1.96e-7` | `100%` | `5.000→5.000` | PASS |
+| `b2_del_dm_h512` | `512` | `4k` | `4,050.7` | **`701.4`** | **`5.78×`** | `-38` | `3,378` | `4.06e-7` | `100%` | `5.000→5.000` | PASS |
+| `c_athena_tpl_h512` | `512` | `2.6k` | `2,590.3` | **`949.4`** | **`2.73×`** | `-256` | `1,643` | `0.1108` | `100%` | `3.200→3.556` | PASS |
+
+- **Live `iris-serve` (`kv_slots=4 + DFlash + IRIS_SERVE_FUZZY_PREFIX=1`, `:18081`):** `fuzzy_prefix_hits=6`, `fuzzy_saved_tokens=15,646`, `spec_tau=4.150`, `0` errors.
+
+### H6 All-Layers (`IRIS_PREFILL_SPARSE_MLP=1`, **TESTED & REVERTED** — `VERDICT: PASS` prior to revert)
+- Tested a `BM=128 × BN=64 × BK=64` 3-phase pipeline (`gate_mask → up_sparse → bk64_sparse`, `15.0–15.3 KB` LDS = `4 WGs/WGP`, `findLSB` group compaction) with `NaN`-poison selftest and atomic skip stats.
+- **Dense baseline (`nemotron-q4.iris`, 4k):** `2,541.45 ms` (**`1,605.39 t/s`**, `heap_budget=19.3 GiB`).
+
+| Mode | `eps` | 4k `ms` | 4k `t/s` | vs Dense | `up_skip` | `down_g_skip` | `wiki0 KL` | `wiki0 top1` | `4k KL` | `exact32` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `rms` | `0.00` | `3,383.61` | `1,205.81` | `−24.89%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `rms` | `0.02` | `3,384.55` | `1,205.48` | `−24.91%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `rms` | `0.05` | `3,385.38` | `1,205.18` | `−24.93%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `rms` | `0.08` | `3,395.88` | `1,201.46` | `−25.16%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `rms` | `0.12` | `3,359.90` | `1,214.32` | `−24.36%` | `4.37%` | `1.33%` | `0.5902` | `73.24%` | `1.30e-5` | PASS |
+| `rms` | `0.18` | `2,894.11` | `1,409.76` | `−12.19%` | `33.55%` | `25.07%` | `8.1826` | `5.08%` | `7.7662` | FAIL |
+| `rms` | `0.25` | `2,494.02` | `1,635.91` | `+1.90%` | `54.69%` | `46.96%` | `15.4885` | `0.78%` | `18.7616` | FAIL |
+| `max` | `0.05` | `3,400.08` | `1,199.97` | `−25.25%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `max` | `0.15` | `3,386.26` | `1,204.87` | `−24.95%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `max` | `0.30` | `3,382.17` | `1,206.33` | `−24.86%` | `0.00%` | `0.00%` | `0` | `100.00%` | `0` | PASS |
+| `max` | `0.50` | `3,381.33` | `1,206.63` | `−24.84%` | `0.19%` | `0.02%` | `0.0069` | `96.88%` | `6.39e-8` | PASS |
+
+- **Why H6 All-Layers lost on `gfx1103`:** Unfusing `gate_up_gelu` into 3 passes costs `+840 ms` (lost `A` reuse + `b_gate` global memory traffic + dispatch/mask overhead). Under `128×64` WMMA tile unioning, `gelu_tanh(gate)` almost never falls cleanly below any quality-safe threshold (`0.19%` / `0.02%` skip at `max eps=0.50`, `wikiKL=0.0069`), and breaking even (`rms eps=0.25`) collapses accuracy (`wikiKL=15.49`, `wikiTop1=0.78%`). **Cleanly reverted per merge/revert gate (`> 1,648.75 t/s` at `KL <= 0.01`).**

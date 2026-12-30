@@ -2,7 +2,18 @@
 
 > **CURRENT STATUS (Rev14.13, latest)**: D3a greedy DFlash speculative loop complete and critic-signed-off: decode-exact verify attention + scalar verify routing makes T-batch verify vs T1 sequential bit-exact (pregate maxdiff0/KV0 both Q4/Q8 T2/5/8); single-process 5×128 greedy equivalence 100% identity; forced rollback target/draft KV bitwise exact; pmin reference + determinism3 PASS. D3b perf landing1: draft q8 WMMA + bit-exact batched f32 kernel; D3a gates ALL PASS; chat gen24 spec 23.3 vs baseline19.4 t/s; 5x128 median faster (5.43 vs5.78s) but low-tau story/json slower; OOB T129/MAX_T512 PASS; Q8 WMMA16 draft kernel landed (draft ~16ms/cycle; pregate/gates/OOB PASS; chat 25.1 vs19.2 t/s; story still verify-bound); 3-run table/text-mode/next verify optimizations pending. Earlier Rev14: D0/D0b/D0c WMMA variants, D1 converter/loader/taps/encoder/inject, D2 draft block oracle; Phase Q offline frontier logs/phaseq/REPORT.md (outlier-channel/G32/FWHT roadmap). See docs/PERF_PLAN.md Rev14.12 for latest; text below is historical.
 
-## Prefill Breakthrough Beyond 917 t/s → **1,648.75 t/s** (`1.882×` `llama.cpp`, 2026-12-29)
+## Prefill Breakthrough Beyond 917 t/s → **1,648.75 t/s** (`1.882×` `llama.cpp`) & **H8 Fuzzy Prefix (`5.78×`)** (2026-12-29)
+- **H8 (`IRIS_SERVE_FUZZY_PREFIX=1`, `149848d`) — LANDED (`VERDICT: PASS` by Command Code `deepseek/deepseek-v4.1-flash` high):**
+  - Opt-in controlled-approx 2-segment differential KV reuse via `kv_rope_shift_f16.comp` (exact half-split $R(\Delta)$ + bit-exact NoPE preservation, overlap-safe chunked shift via `b_mlp`, bounded `O(N)` rolling-hash matcher, per-slot `draft_kv` support).
+  - **Clean-window CLI suite (`nemotron-q4mix-s2.iris + DFlash`, `kv_slots=1`, 100% `top1`, 100% `exact32`):**
+    - `a1_early_d0_h512`: `4,066.0 → 757.6 ms` (**`5.37×`**), `Δ=0`, `saved=3,410`, `KL=9.43e-8`, `τ=5.000→5.000`.
+    - `a1_early_d0_h1024`: `4,066.0 → 1,246.7 ms` (**`3.26×`**), `Δ=0`, `saved=2,898`, `KL=1.49e-7`, `τ=5.000→5.000`.
+    - `a2_mid_d0_h512`: `4,179.2 → 784.1 ms` (**`5.33×`**), `Δ=0`, `saved=2,180`, `KL=3.31e-7`, `τ=5.000→5.000`.
+    - `b1_ins_dp_h512`: `4,196.8 → 777.1 ms` (**`5.40×`**), `Δ=+39`, `saved=3,416`, `KL=3.25e-7`, `τ=5.000→5.000`.
+    - `b1_ins_dp_h1024`: `4,196.8 → 1,244.4 ms` (**`3.37×`**), `Δ=+39`, `saved=2,904`, `KL=1.96e-7`, `τ=5.000→5.000`.
+    - `b2_del_dm_h512`: `4,050.7 → 701.4 ms` (**`5.78×`**), `Δ=-38`, `saved=3,378`, `KL=4.06e-7`, `τ=5.000→5.000`.
+    - `c_athena_tpl_h512`: `2,590.3 → 949.4 ms` (**`2.73×`**), `Δ=-256`, `saved=1,643`, `KL=0.1108`, `top1=100%`, `τ=3.200→3.556`, `exact32=True`.
+  - **Live `iris-serve` (`kv_slots=4 + DFlash + IRIS_SERVE_FUZZY_PREFIX=1` on `:18081`):** `fuzzy_prefix_hits=6`, `fuzzy_saved_tokens=15,646`, `spec_tau=4.150`.
 - **Clean-window 4k benchmark (`heap_budget=19.30 GiB`, zero auto-clamp, 100% `EXACT_MATCH`, see [docs/PREFILL_BEYOND_917_ROADMAP.md](./docs/PREFILL_BEYOND_917_ROADMAP.md)):**
   - **`nemotron-q4.iris` 4k (`MAX_T=4608`):** `914.80 t/s` (`4,477.7 ms`) → **`1,541.60 t/s`** (`H1`, `e8634d6`) → **`1,559.90 t/s`** (`+ H1-PLE`, `5b69bac`) → **`1,624.39 t/s`** (`+ FA2 Online V5`, `acbbbdb`, `bitdiff=0`, `fa2_d512` **`246.5 → 122.6 ms`, `2.01×` faster!**) → **`1,648.75 t/s` (`2,484.3 ms`, `1.882×` `llama.cpp` `875.9 t/s`!)** (`+ IRIS_PLE_PROJ_Q8=1`, `−75.5 MiB` VRAM, `EXACT_MATCH`).
   - **`nemotron-q4mix-s2.iris` + DFlash 4k (`n_predict=64`, production model):**
@@ -15,6 +26,7 @@
   - `H3` (`matmul_q4_wmma_gate_up_gelu_quant_q4`, `BM=64×BN=128`): doubled group barriers (`8` vs `4`) & halved `B` reuse → **−17.5%**; reverted.
   - `H4` (`matmul_q8_wmma_bk64`, `BK=64`): doubled barriers & lost 8-thread coalesced Q8 loads vs `BK=128` → **−4.2%**; reverted.
   - `H7` (`fa2_d512_online_v5_prune`, `thresh=9.0`): 64-row union gate (`OR` across 16 tokens × 4 heads) rarely prunes full blocks at 4k, costing `+14.6 ms` (`122.6 → 137.2 ms`) vs pure `FA2 V5` + minor output diff; reverted.
+  - `H6 All-Layers` (`IRIS_PREFILL_SPARSE_MLP=1`, 3-phase `gate_mask → up_sparse → bk64_sparse`, `VERDICT: PASS` by Command Code): dense `q4` baseline `2,541.45 ms` (`1,605.39 t/s`). Breaking even requires `54.7%` `up_skip` / `47.0%` `down_g_skip` (`rms eps=0.25`: `1,635.91 t/s`, `+1.90%`) where **`wikiKL=15.49`, `wikiTop1=0.78%`**. At the only `KL <= 0.01` point (`max eps=0.50`: `wikiKL=0.0069`, `wikiTop1=96.88%`), tile sparsity is only `0.19%`/`0.02%` and prefill regresses to `1,206.63 t/s` (**−24.84%**); cleanly reverted.
 
 ## Bug Audits & Hardening Waves 1–4 (`main` @ `8e56870`, 2026-12-28)
 - **Live on `<PROD_LLM_SERVICE>` (`:8081`):** running **`8e56870`** (Waves 1–4 ALL live; `load_ms=37122.3`, `heap_used_ours=11.34 GiB / 18.56 GiB`, `kv_slots=4`, `IRIS_SERVE_JSON_GRAMMAR=1 build_ms=11.2`, **`0` `SERVE_ERROR`, `0` `WARN`**).
