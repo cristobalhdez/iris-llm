@@ -6,6 +6,7 @@
 #include "itok.hpp"
 #include "sampler.hpp"
 #include "json_grammar.hpp"
+#include "dflash_adaptive.hpp"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -2318,7 +2320,9 @@ static bool env_on_greedy(const char* name) {
     return e && e[0] != '\0' && e[0] != '0';
 }
 
-static int parse_dflash_spec_nmax(int block_size, int max_t) {
+// out_val (optional) receives the resolved/clamped value even when the env var
+// is set to an invalid string (which falls back to the default 4, as warned).
+static int parse_dflash_spec_nmax(int block_size, int max_t, int* out_val = nullptr) {
     int nmax = 4;
     if (const char* e = std::getenv("IRIS_DFLASH_SPEC_NMAX")) {
         if (e[0] != '\0') {
@@ -2335,6 +2339,7 @@ static int parse_dflash_spec_nmax(int block_size, int max_t) {
     int cap = std::min(block_size - 1, std::max(0, max_t - 1));
     if (nmax < 0) nmax = 0;
     if (nmax > cap) nmax = cap;
+    if (out_val) *out_val = nmax;
     return nmax;
 }
 
@@ -2876,6 +2881,24 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         for (int v = 1; v < model.cfg.vocab; ++v) if (row[v] > bv) { bv = row[v]; best = v; }
         return best;
     };
+    // Same first-index strict-'>' argmax scan, also returning the greedy logit
+    // margin top1 - top2 (0 on an exact tie). Used only by the opt-in adaptive
+    // greedy DFlash gate so argmax_rows/GPU fast_cycle paths stay untouched.
+    auto host_argmax_margin = [&](const float* row, float* margin_out) -> int32_t {
+        int best = 0;
+        float max1 = row[0];
+        float max2 = -std::numeric_limits<float>::infinity();
+        for (int v = 1; v < model.cfg.vocab; ++v) {
+            const float x = row[v];
+            if (x > max1) { max2 = max1; max1 = x; best = v; }
+            else if (x > max2) { max2 = x; }
+        }
+        if (margin_out) {
+            const float m = max1 - max2;
+            *margin_out = std::isfinite(m) && m > 0.0f ? m : 0.0f;
+        }
+        return best;
+    };
     bool stopped = false;
     Utf8StreamBuffer utf8_buf;
     auto cancelled = [&]() { return cancel && cancel->load(); };
@@ -2903,6 +2926,25 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
     };
     if (spec_req) {
         gr.dflash_enabled = true;
+        // IRIS_DFLASH_ADAPTIVE_NMAX=1 (default OFF): confidence-gated dynamic
+        // speculative length m in {0, 1..7} from draft-side q_max (sampled) /
+        // logit margin (greedy) plus a rolling 8-cycle EMA pre-lm_head cap
+        // nmax_ema in {2, 4, 7}. When OFF nothing below allocates or runs and
+        // every legacy path is byte-for-byte unchanged.
+        const bool adaptive_nmax = env_on_greedy("IRIS_DFLASH_ADAPTIVE_NMAX");
+        iris_dflash_adaptive::ConfThresholds conf_th{};
+        if (adaptive_nmax) {
+            if (const char* e = std::getenv("IRIS_DFLASH_CONF_MIN")) {
+                if (!iris_dflash_adaptive::parse_conf_thresholds(e, conf_th)) {
+                    std::fprintf(stderr,
+                                 "WARN: IRIS_DFLASH_CONF_MIN='%s' invalid "
+                                 "(want theta_step,theta_chain,theta_bail in (0,1]); "
+                                 "using defaults 0.20,0.08,0.12\n", e);
+                    std::fflush(stderr);
+                    conf_th = iris_dflash_adaptive::ConfThresholds{};
+                }
+            }
+        }
         if (sp.temp > 0.0f) {
         // ---- Wave14-A: lossless Leviathan/Chen rejection-sampled DFlash ----
         // Target p_i and draft q_i are the same truncated softmax family
@@ -2926,8 +2968,19 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         emit_tok(id_last);
         if (g_stop) { gr.finish_reason = "stop"; stopped = true; }
 
-        int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T);
+        int spec_nmax_val = 4;
+        int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T, &spec_nmax_val);
         const int block_T = (int)model.draft->block_size;
+        const int block_cap = std::min(block_T - 1, std::max(0, (int)model.MAX_T - 1));
+        const char* spec_nmax_env = std::getenv("IRIS_DFLASH_SPEC_NMAX");
+        const bool spec_nmax_set = spec_nmax_env && spec_nmax_env[0] != '\0';
+        // Adaptive ceiling: an explicit IRIS_DFLASH_SPEC_NMAX caps nmax_ema when
+        // set; otherwise the adaptive ceiling is the full block cap (block_T-1,
+        // MAX_T-1). Never exceeds MAX_SEQ - cur_pos - 1 (room clamp below).
+        const int nmax_ceiling = adaptive_nmax
+            ? (spec_nmax_set ? spec_nmax_val : block_cap)
+            : nmax;
+        iris_dflash_adaptive::NmaxEma ema_ctrl;
         const bool spec_trace = env_on_greedy("IRIS_DFLASH_SPEC_TRACE");
         int cycles = 0, drafted_total = 0, accepted_total = 0;
         double draft_ms = 0.0, verify_ms = 0.0;
@@ -2936,6 +2989,12 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             for (size_t i = 0; i < d.ids.size(); ++i)
                 if (d.ids[i] == id) return d.p[i];
             return 0.0f;
+        };
+        // q_max = max probability in the draft's truncated distribution q_r.
+        auto dist_qmax = [](const SampleDist& d) -> float {
+            float mx = 0.0f;
+            for (float pv : d.p) if (pv > mx) mx = pv;
+            return mx;
         };
         // Residual normalize(max(0, p - q)) over the union support. Ids only in
         // q's support contribute max(0, 0 - q) == 0, so scanning p's support
@@ -2973,20 +3032,45 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             if (cur_pos + block_T > (int)model.MAX_SEQ) break;
             auto c0 = std::chrono::steady_clock::now();
             int nmax_use = nmax;
+            int nmax_ema = 0;
+            bool ema_probe = false;
+            double ema_at_dec = 0.0;
             int room = (int)model.MAX_SEQ - cur_pos - 1;
+            if (adaptive_nmax) {
+                // Pre-lm_head rolling 8-cycle EMA cap (nmax_ema in {2,4,7}).
+                ema_at_dec = ema_ctrl.ema();
+                nmax_ema = ema_ctrl.cap_for_cycle(nmax_ceiling);
+                ema_probe = ema_ctrl.probe_this_cycle();
+                nmax_use = nmax_ema;
+            }
             if (nmax_use > room) nmax_use = room > 0 ? room : 0;
             model.draft_block_forward_nolh(cmd, id_last, block_T, cur_pos, kv_slot);
             std::vector<int32_t> drafts;
             std::vector<SampleDist> qdist;
             std::vector<JsonGrammarGuard> gsnaps;
             if (use_grammar) gsnaps.push_back(*grammar);
+            // Post-draft-lm_head confidence gate: uses ONLY draft qmax rows and
+            // runs BEFORE the target forward; breaks at the first miss (strict
+            // draft prefix, target-lossless = same as a smaller nmax).
+            bool gate_bail = false;
+            float conf0 = 0.0f;
+            iris_dflash_adaptive::GateStepper gate(conf_th);
             if (nmax_use > 0) {
                 // Draft rows 1..nmax: q_i dist from draft logits, d_i ~ q_i.
                 auto dlog = model.lm_head_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
                 qdist.reserve(nmax_use);
                 for (int r = 0; r < nmax_use; ++r) {
                     if (use_grammar) maybe_mask(&dlog[(size_t)r * V], &gsnaps.back());
-                    qdist.push_back(smp.dist(&dlog[(size_t)r * V], V, recent));
+                    SampleDist qr = smp.dist(&dlog[(size_t)r * V], V, recent);
+                    if (adaptive_nmax) {
+                        // q_max = max_p(q_r). Hook for Decode R1 merge: feed R1's
+                        // spec_out[r*3 + 2] q_max here (identical gating rule;
+                        // R1 can early-bail after row 0 when qmax0 < theta_bail).
+                        const float qm = dist_qmax(qr);
+                        if (r == 0) conf0 = qm;
+                        if (!gate.step(qm)) { gate_bail = gate.bail(); break; }
+                    }
+                    qdist.push_back(std::move(qr));
                     int32_t dr = smp.sample_from(qdist.back());
                     drafts.push_back(dr);
                     if (use_grammar) {
@@ -3056,10 +3140,19 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             cycles++;
             drafted_total += m;
             accepted_total += (int)accepted_drafts.size();
+            if (adaptive_nmax)
+                ema_ctrl.note_cycle(nmax_ema, (int)accepted_drafts.size());
             if (spec_trace) {
-                std::fprintf(stderr,
-                             "SERVE_SEL_TRACE cycle=%d accepted=%d drafted=%d nmax_use=%d c_draft_ms=%.3f c_verify_ms=%.3f sampled=1\n",
-                             cycles - 1, (int)accepted_drafts.size(), m, nmax_use, cd, cv);
+                if (adaptive_nmax) {
+                    std::fprintf(stderr,
+                                 "SERVE_SEL_TRACE cycle=%d accepted=%d drafted=%d nmax_use=%d nmax_ema=%d ema=%.3f probe=%d bail=%d conf0=%.3f c_draft_ms=%.3f c_verify_ms=%.3f sampled=1\n",
+                                 cycles - 1, (int)accepted_drafts.size(), m, nmax_use, nmax_ema, ema_at_dec,
+                                 ema_probe ? 1 : 0, gate_bail ? 1 : 0, conf0, cd, cv);
+                } else {
+                    std::fprintf(stderr,
+                                 "SERVE_SEL_TRACE cycle=%d accepted=%d drafted=%d nmax_use=%d c_draft_ms=%.3f c_verify_ms=%.3f sampled=1\n",
+                                 cycles - 1, (int)accepted_drafts.size(), m, nmax_use, cd, cv);
+                }
                 std::fflush(stderr);
             }
             // Stream each accepted token, then the bonus token.
@@ -3110,11 +3203,23 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         emit_tok(id_last);
         if (g_stop) { gr.finish_reason = "stop"; stopped = true; }
 
-        int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T);
+        int spec_nmax_val = 4;
+        int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T, &spec_nmax_val);
         const int block_T = (int)model.draft->block_size;
         const bool fast_cycle = env_on_greedy("IRIS_DFLASH_FAST_CYCLE")
             && !use_grammar
             && model.p_argmax.pipe != VK_NULL_HANDLE && model.dump_dir.empty();
+        // Adaptive greedy needs the CPU draft logit rows to measure the greedy
+        // margin (top1 - top2); fast_cycle keeps its GPU argmax_rows path and
+        // stays fixed-nmax until a GPU margin hook (R1/R5 merge) lands.
+        const bool adaptive_greedy = adaptive_nmax && !fast_cycle;
+        const int block_cap = std::min(block_T - 1, std::max(0, (int)model.MAX_T - 1));
+        const char* spec_nmax_env = std::getenv("IRIS_DFLASH_SPEC_NMAX");
+        const bool spec_nmax_set = spec_nmax_env && spec_nmax_env[0] != '\0';
+        const int nmax_ceiling = adaptive_greedy
+            ? (spec_nmax_set ? spec_nmax_val : block_cap)
+            : nmax;
+        iris_dflash_adaptive::NmaxEma ema_ctrl_g;
         const bool spec_trace = env_on_greedy("IRIS_DFLASH_SPEC_TRACE");
         int cycles = 0, drafted_total = 0, accepted_total = 0;
         double draft_ms = 0.0, verify_ms = 0.0;
@@ -3124,21 +3229,47 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             if (cur_pos + block_T > (int)model.MAX_SEQ) break;
             auto c0 = std::chrono::steady_clock::now();
             int nmax_use = nmax;
+            int nmax_ema = 0;
+            bool ema_probe = false;
+            double ema_at_dec = 0.0;
             int room = (int)model.MAX_SEQ - cur_pos - 1;
+            if (adaptive_greedy) {
+                ema_at_dec = ema_ctrl_g.ema();
+                nmax_ema = ema_ctrl_g.cap_for_cycle(nmax_ceiling);
+                ema_probe = ema_ctrl_g.probe_this_cycle();
+                nmax_use = nmax_ema;
+            }
             if (nmax_use > room) nmax_use = room > 0 ? room : 0;
             model.draft_block_forward_nolh(cmd, id_last, block_T, cur_pos, kv_slot);
             std::vector<int32_t> drafts;
             std::vector<JsonGrammarGuard> gsnaps;
             if (use_grammar) gsnaps.push_back(*grammar);
+            bool gate_bail = false;
+            float conf0 = 0.0f;
             if (nmax_use > 0) {
                 if (fast_cycle) {
                     auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
                     for (const auto& a : dam) drafts.push_back(a.id);
                 } else {
                     auto dlog = model.lm_head_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
+                    iris_dflash_adaptive::GateStepper gate(conf_th);
                     for (int r = 0; r < nmax_use; ++r) {
                         if (use_grammar) maybe_mask(&dlog[(size_t)r * model.cfg.vocab], &gsnaps.back());
-                        int32_t dr = host_argmax(&dlog[(size_t)r * model.cfg.vocab]);
+                        int32_t dr;
+                        if (adaptive_greedy) {
+                            // Greedy confidence: margin top1 - top2 mapped to a
+                            // probability-peak-equivalent value in [0,1). Gate
+                            // breaks at the first miss before the target forward;
+                            // strict prefix truncation keeps greedy output
+                            // bit-identical to the fixed-nmax loop.
+                            float margin = 0.0f;
+                            dr = host_argmax_margin(&dlog[(size_t)r * model.cfg.vocab], &margin);
+                            const float conf = iris_dflash_adaptive::margin_to_conf(margin);
+                            if (r == 0) conf0 = conf;
+                            if (!gate.step(conf)) { gate_bail = gate.bail(); break; }
+                        } else {
+                            dr = host_argmax(&dlog[(size_t)r * model.cfg.vocab]);
+                        }
                         drafts.push_back(dr);
                         if (use_grammar) {
                             JsonGrammarGuard next_g = gsnaps.back();
@@ -3204,10 +3335,19 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             cycles++;
             drafted_total += m;
             accepted_total += (int)accepted_drafts.size();
+            if (adaptive_greedy)
+                ema_ctrl_g.note_cycle(nmax_ema, (int)accepted_drafts.size());
             if (spec_trace) {
-                std::fprintf(stderr,
-                             "SERVE_SEL_TRACE cycle=%d accepted=%d drafted=%d nmax_use=%d c_draft_ms=%.3f c_verify_ms=%.3f\n",
-                             cycles - 1, (int)accepted_drafts.size(), m, nmax_use, cd, cv);
+                if (adaptive_greedy) {
+                    std::fprintf(stderr,
+                                 "SERVE_SEL_TRACE cycle=%d accepted=%d drafted=%d nmax_use=%d nmax_ema=%d ema=%.3f probe=%d bail=%d conf0=%.3f c_draft_ms=%.3f c_verify_ms=%.3f\n",
+                                 cycles - 1, (int)accepted_drafts.size(), m, nmax_use, nmax_ema, ema_at_dec,
+                                 ema_probe ? 1 : 0, gate_bail ? 1 : 0, conf0, cd, cv);
+                } else {
+                    std::fprintf(stderr,
+                                 "SERVE_SEL_TRACE cycle=%d accepted=%d drafted=%d nmax_use=%d c_draft_ms=%.3f c_verify_ms=%.3f\n",
+                                 cycles - 1, (int)accepted_drafts.size(), m, nmax_use, cd, cv);
+                }
                 std::fflush(stderr);
             }
             // Stream each accepted token, then the bonus token.
@@ -4169,6 +4309,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "IRIS_DFLASH_SAMPLED=1 active (temp>0 requests use lossless "
                      "Leviathan/Chen rejection sampling; repeat_penalty!=1 still falls back)\n");
+        std::fflush(stderr);
+    }
+    if (env_on_greedy("IRIS_DFLASH_ADAPTIVE_NMAX")) {
+        std::fprintf(stderr,
+                     "IRIS_DFLASH_ADAPTIVE_NMAX=1 active (draft-side confidence gate m in {0,1..7}, "
+                     "8-cycle EMA pre-lm_head cap nmax_ema in {2,4,7}, target-lossless; "
+                     "IRIS_DFLASH_CONF_MIN=step,chain,bail defaults 0.20,0.08,0.12)\n");
+        if (env_on_greedy("IRIS_DFLASH_FAST_CYCLE"))
+            std::fprintf(stderr,
+                         "IRIS_DFLASH_ADAPTIVE_NMAX=1 note: IRIS_DFLASH_FAST_CYCLE=1 keeps greedy "
+                         "fast-cycle at fixed nmax (GPU argmax_rows untouched; adaptive greedy gate "
+                         "disabled for fast-cycle greedy only)\n");
         std::fflush(stderr);
     }
     sockaddr_in addr{};
