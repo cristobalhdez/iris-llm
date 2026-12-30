@@ -18,6 +18,7 @@ Baseline: `llama.cpp` Vulkan/RADV running `UD-Q4_K_XL` (commit `9c003a9`).
 | **Prefill 4k (Lossless Q4)** (`H1 + H1-PLE + FA2 V5 + PLE Q8`) | `875.89 t/s` | **`1,648.75 t/s`** | **`1.882×`** (`bitdiff=0` causal-cone elision + `2×` FA2 KV reuse) |
 | **Prefill 4k (Prod + DFlash, `H6`)** (`q4mix-s2`, `MAX_T=2048` + `H1 + V5 + H6`) | `875.89 t/s` | **`1,501.19 t/s`** | **`1.714×`** (`1,457.7 t/s` w/ `--prefix-reuse`, `0` target KL, `EXACT_MATCH`) |
 | **Prefill 4k (Prod + DFlash, exact taps)** (`q4mix-s2`, `MAX_T=2048` + `H1 + V5`) | `875.89 t/s` | **`1,327.45 t/s`** | **`1.516×`** (`1.99×` vs `MAX_T=512`, `tau=3.706` unchanged) |
+| **Prefill 4k (Fuzzy Prefix, `H8`)** (`q4mix-s2 + DFlash`, edited prompt) | — | **`701–949 ms`** | **`2.73×–5.78×`** vs cold (`KL=9.4e-8..4.1e-7` single edit; `0.111` template; `100%` `top1`/`exact32`) |
 | **Prefill 4k (42 dense layers)** (`IRIS_FAST=1 IRIS_FA2_ONLINE_V4=1 ...`) | `875.89 t/s` | **`917.87 t/s`** | **`1.048×`** |
 | **Base Decode P128** (`w.down_T` v2 sparse, `u05_d05`) | `21.59 t/s` | **`27.06 t/s`** | **`1.253×`** (`72.8%` `w.down_T` skip) |
 | **Base Decode P128** (dense exact, `16A+16B`) | `21.59 t/s` | **`24.03 t/s`** | **`1.113×`** (`bitdiff=0`) |
@@ -35,10 +36,10 @@ Full historical logs, clean-window ablations, and the prefill roofline roadmap l
 ## What's Inside
 
 - **Zero external inference frameworks** — own C++20 runtime (`src/vk.cpp`, `src/model.cpp`, `src/draft.cpp`), own tokenizer (`src/itok.cpp`), own minimal strict JSON parser (`src/json.hpp`), and own custom `.iris` v1/v2 weight format (`src/iris_format.hpp`, `src/quantize.cpp`).
-- **81 Vulkan compute shaders** (`src/shaders/*.comp`, `*.glsl`) compiled with `glslc` and validated with `spirv-val` during CMake build — including cooperative-matrix WMMA Q4/Q8 kernels, FlashAttention-2 online v2–v5 (`Br=64 / 16 tokens/WG`, `2×` KV reuse), FWHT-128 rotated Q3 (`Q3_AFFINE_G128`), and sparse gate-predicated `w.up` / column-transposed `w.down_T` MLP kernels.
+- **82 Vulkan compute shaders** (`src/shaders/*.comp` + 9 `*.glsl` includes) compiled with `glslc` and validated with `spirv-val` during CMake build — including cooperative-matrix WMMA Q4/Q8 kernels, FlashAttention-2 online v2–v5 (`Br=64 / 16 tokens/WG`, `2×` KV reuse), half-split RoPE KV phase-shift (`kv_rope_shift_f16.comp`), FWHT-128 rotated Q3 (`Q3_AFFINE_G128`), and sparse gate-predicated `w.up` / column-transposed `w.down_T` MLP kernels.
 - **DFlash speculative decoding** — both greedy and lossless Leviathan/Chen sampled rejection (`IRIS_DFLASH_SAMPLED=1`), per-slot draft KV cache, and tail-only reset on prefix divergence.
 - **Byte-exact JSON Schema constrained decoding** (`src/json_grammar.hpp`, opt-in `IRIS_SERVE_JSON_GRAMMAR=1`) — RFC 8259 automaton running in `~0.15–0.24 ms/tok` on `V=262,144`, leaving `<|channel>thought ... <channel|>` unconstrained, supporting DFlash dual-masking & rollback.
-- **OpenAI-compatible HTTP server** (`src/serve.cpp`) — `/health`, `/v1/models`, `/v1/chat/completions`, SSE streaming with validated UTF-8 buffering, `tools` / `tool_calls`, `reasoning_content`, `response_format=json_schema|json_object`, LRU multi-slot prefix-KV pool (`IRIS_SERVE_PREFIX_SLOTS=N`), and continuous micro-batching (`IRIS_SERVE_MICROBATCH=1`).
+- **OpenAI-compatible HTTP server** (`src/serve.cpp`) — `/health`, `/v1/models`, `/v1/chat/completions`, SSE streaming with validated UTF-8 buffering, `tools` / `tool_calls`, `reasoning_content`, `response_format=json_schema|json_object`, LRU multi-slot prefix-KV pool (`IRIS_SERVE_PREFIX_SLOTS=N`), differential fuzzy prefix-KV reuse (`IRIS_SERVE_FUZZY_PREFIX=1`), and continuous micro-batching (`IRIS_SERVE_MICROBATCH=1`).
 - **Hardened across 4 full audit waves** — independent audits + critic reviews covering HTTP parsing, engine core, Vulkan runtime/shaders, tokenizer, sampler, and quantizer (`VERDICT: PASS`, `0` warnings in `iris-serve`).
 
 ---
@@ -59,7 +60,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ```
 
-This builds and validates all 79 shaders (`iris-shaders`) plus:
+This builds and validates all 82 compute shaders (`iris-shaders`) plus:
 - `build/iris-serve` — OpenAI-compatible HTTP server
 - `build/iris-run` — CLI inference & benchmark binary
 - `build/iris-quantize` — safetensors → `.iris` converter/quantizer (`q4mix`, `q4mix-s2`, `q4mix-s3`, `--fwht-q3-mlp`)
@@ -133,6 +134,7 @@ curl -s http://127.0.0.1:18081/health
 | `IRIS_SERVE_DFLASH=1` | Enable DFlash speculative decoding in `iris-serve` |
 | `IRIS_DFLASH_SAMPLED=1` | Lossless Leviathan/Chen rejection sampling for `temp > 0` |
 | `IRIS_SERVE_PREFIX_SLOTS=N` | Multi-slot LRU prefix-KV cache pool (`1..8`) |
+| `IRIS_SERVE_FUZZY_PREFIX=1` | H8 differential 2-segment KV reuse (`2.73×–5.78×` on edited/template prompts; knobs `IRIS_SERVE_FUZZY_HALO=512`, `TAIL=64`, `MIN_SAVED=256`) |
 | `IRIS_SERVE_JSON_GRAMMAR=1` | Byte-exact RFC 8259 JSON Schema constrained decoding |
 | `IRIS_SERVE_MICROBATCH=1` | Continuous micro-batched decode (mutually exclusive with DFlash & prefix pool) |
 
@@ -161,7 +163,7 @@ src/
   sampler.hpp             NaN/Inf-safe top-k/top-p/min-p/repeat_penalty sampler
   json.hpp                Minimal strict RFC 8259 JSON parser (O(N) duplicate-key handling)
   main.cpp                iris-run CLI entry point
-  shaders/                79 Vulkan compute shaders (*.comp, *.glsl)
+  shaders/                82 Vulkan compute shaders (*.comp) + 9 *.glsl includes
 scripts/                  Gate scripts, KL/quality evaluators, and benchmark runners
 docs/                     Architecture notes, profiles, roadmaps, and readiness reports
 ```
