@@ -4294,7 +4294,22 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         }
         std::fprintf(stderr, "  spec_row_stats + spec_reject_sample selftest %s; IRIS_GPU_SPEC_SAMPLE=1 %s\n",
                      ok ? "PASS" : "FAIL", ok ? "active" : "DISABLED (fail-closed to CPU path)");
-        if (!ok) gpu_spec_sample = false;
+        if (!ok) {
+            gpu_spec_sample = false;
+            // P2 #9: release the opt-in spec buffers (~spec_rows*vocab stats
+            // words + mask) and pipelines immediately on selftest failure
+            // instead of retaining them until Model destruction. The selftest
+            // always submit_wait()s its local Cmds, so nothing is in flight.
+            ctx->destroy_pipeline(p_spec_row_stats);
+            ctx->destroy_pipeline(p_spec_reject);
+            ctx->destroy_buffer(b_spec_stats);
+            ctx->destroy_buffer(b_spec_out);
+            ctx->destroy_buffer(b_spec_rng);
+            ctx->destroy_buffer(b_spec_in);
+            ctx->destroy_buffer(b_gram_mask);
+            spec_rows = 0u;
+            spec_layout = SpecLayout{};
+        }
     }
     if (fuse_gate_up_gelu) {
         if (p_matmul_q4_wmma_gate_up_gelu.pipe != VK_NULL_HANDLE &&
@@ -5762,11 +5777,13 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
         throw std::runtime_error("draft_inject_features requires Q8-aligned widths");
     if ((dt % 2u) != 0u || ((uint64_t)pos0 * (uint64_t)dt / 2ull) > std::numeric_limits<uint32_t>::max())
         throw std::runtime_error("draft_inject_features KV offset invalid");
-    // 1) quantize + fc projection directly from b_dflash_feats when feat_row0 == 0
-    // (no aliasing/overwrite hazard: nothing writes b_dflash_feats before the
-    // quantizer reads it), otherwise stage the selected rows in b_draft_fcin.
+    // 1) quantize + fc projection. Opt-in IRIS_GPU_SPEC_SAMPLE=1 only: when
+    // feat_row0 == 0 read b_dflash_feats directly (no aliasing/overwrite hazard:
+    // nothing writes b_dflash_feats before the quantizer reads it). With the
+    // flag off the unconditional staging copy into b_draft_fcin is kept so the
+    // default command stream is byte-identical to main.
     VkBuf* fqsrc = &b_draft_fcin;
-    if (feat_row0 == 0) {
+    if (gpu_spec_sample && feat_row0 == 0) {
         fqsrc = &b_dflash_feats;
     } else {
         uint64_t fbytes = (uint64_t)T * fcin * 4ull;
@@ -6137,9 +6154,14 @@ void Model::spec_row_stats(Cmd& cmd, int rows, int logits_row0, int mask_row0, i
 void Model::spec_draft_sample(Cmd& cmd, int rows, int top_k, float temp, float top_p, float min_p,
                               int rng_start, int out_row0) {
     if (!gpu_spec_sample) throw std::runtime_error("spec_draft_sample called with GPU_SPEC_SAMPLE disabled");
-    if (rows <= 0 || (uint32_t)rows > spec_rows || out_row0 < 0 || 3 * (out_row0 + rows) > 48)
+    // P2 #4: also bound out_row0 + rows against the stats q-region rows
+    // (o_qids/o_qp/o_qlen have spec_rows entries before o_tie/o_keys) using
+    // overflow-safe 64-bit arithmetic.
+    if (rows <= 0 || (uint32_t)rows > spec_rows || out_row0 < 0 ||
+        3ull * ((uint64_t)out_row0 + (uint64_t)rows) > 48ull ||
+        (uint64_t)out_row0 + (uint64_t)rows > (uint64_t)spec_rows)
         throw std::runtime_error("spec_draft_sample rows/out_row0 out of range");
-    if (rng_start < 0 || rng_start + rows > 64)
+    if (rng_start < 0 || (uint64_t)rng_start + (uint64_t)rows > 64ull)
         throw std::runtime_error("spec_draft_sample rng_start out of range");
     if (top_k <= 0 || top_k > 512 || top_k > cfg.vocab)
         throw std::runtime_error("spec_draft_sample top_k out of supported range");
@@ -6151,9 +6173,12 @@ void Model::spec_draft_sample(Cmd& cmd, int rows, int top_k, float temp, float t
 void Model::spec_verify_sample(Cmd& cmd, int m, int top_k, float temp, float top_p, float min_p,
                                int rng_start) {
     if (!gpu_spec_sample) throw std::runtime_error("spec_verify_sample called with GPU_SPEC_SAMPLE disabled");
-    if (m < 0 || (uint32_t)(m + 1) > spec_rows || m > 16)
+    if (m < 0 || m > 16 || (uint64_t)m + 1ull > (uint64_t)spec_rows)
         throw std::runtime_error("spec_verify_sample m out of range");
-    if (rng_start < 0 || rng_start >= 64)
+    // P2 #3: rejection coins use rng_start + [0..m] plus the residual/bonus
+    // draw (<= rng_start + m + 1); guard the max coin index with the
+    // overflow-safe rng_start + m + 2 <= 64 check.
+    if (m < 0 || rng_start < 0 || (uint64_t)rng_start + (uint64_t)m + 2ull > 64ull)
         throw std::runtime_error("spec_verify_sample rng_start out of range");
     if (top_k <= 0 || top_k > 512 || top_k > cfg.vocab)
         throw std::runtime_error("spec_verify_sample top_k out of supported range");
@@ -6209,8 +6234,8 @@ bool Model::selftest_spec_sample() {
     const int Vfull = cfg.vocab;
     const int Vsmall = std::min(Vfull, 8192);
     if (Vsmall < 64) {
-        std::fprintf(stderr, "  spec sample selftest skipped (vocab too small: %d)\n", Vsmall);
-        return true;
+        std::fprintf(stderr, "  spec sample selftest FAIL (vocab too small: %d); failing closed\n", Vsmall);
+        return false;
     }
     const int max_v = Vfull;
     const uint32_t mask_words_small = ((uint32_t)Vsmall + 31u) / 32u;
@@ -6656,11 +6681,15 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
     const uint64_t logits_bytes = (uint64_t)cn * (uint64_t)cfg.vocab * 4ull;
     if (logits_bytes > b_logits.bytes)
         throw std::runtime_error("lm_head_chunk logits buffer too small");
-    // copy hidden rows [start .. start+cn] into b_tmp (skip when start==0: all
+    // copy hidden rows [start .. start+cn] into b_tmp. Opt-in
+    // IRIS_GPU_SPEC_SAMPLE=1 only: skip the staging copy when start==0 (all
     // callers pass b_y / b_draft_out which the quantizer can read directly and
-    // nothing in this routine overwrites src before quantization).
-    if (start != 0) cmd.copy_buf(src, b_tmp, src_off, 0, copy_bytes);
-    VkBuf& qsrc = (start != 0) ? b_tmp : src;
+    // nothing in this routine overwrites src before quantization). With the
+    // flag off the unconditional copy keeps the default command stream
+    // byte-identical to main.
+    const bool elide_copy = gpu_spec_sample && start == 0;
+    if (!elide_copy) cmd.copy_buf(src, b_tmp, src_off, 0, copy_bytes);
+    VkBuf& qsrc = elide_copy ? src : b_tmp;
     if (edt == (uint32_t)DType::Q4_AFFINE_G128) {
         if (!q4_ok) throw std::runtime_error("Q4 lm_head requested but Q4 kernels not ready");
         if ((cfg.hidden % 128) != 0 || (cfg.hidden / 128) > 80)

@@ -2939,14 +2939,23 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         };
         // Opt-in IRIS_GPU_SPEC_SAMPLE=1 (default OFF, fail-closed): eliminates
         // the b_logits download + CPU Sampler::dist loop on the sampled DFlash
-        // path. Eligible only with 1 <= top_k <= 512 and repeat_penalty == 1;
-        // any other parameter combo keeps the byte-identical CPU path.
-        const bool use_gpu_spec = model.gpu_spec_eligible(sp.top_k, sp.repeat_penalty)
+        // path. Eligible only with 1 <= top_k <= 512, repeat_penalty == 1 and a
+        // finite temp > 0; any other parameter combo keeps the byte-identical
+        // CPU path. P2 #5: also fail closed if nmax exceeds GPU sampler
+        // capacity (b_logits/LM_CHUNK draft rows <= 15, target verify rows
+        // m+1 <= spec_rows, and 2*nmax_use+3 <= 64 RNG doubles) instead of
+        // throwing mid-generation.
+        const int spec_rng_max_nmax = (64 - 3) / 2;
+        const int spec_rows_max_nmax = (model.spec_rows > 0u) ? (int)model.spec_rows - 1 : -1;
+        const int gpu_spec_max_nmax = std::min<int>(15, std::min<int>(spec_rng_max_nmax, spec_rows_max_nmax));
+        const bool gpu_spec_capacity_ok = nmax >= 0 && nmax <= gpu_spec_max_nmax;
+        const bool use_gpu_spec = gpu_spec_capacity_ok &&
+            model.gpu_spec_eligible(sp.top_k, sp.repeat_penalty)
             && sp.temp > 0.0f && std::isfinite(sp.temp);
         if (model.gpu_spec_sample && !use_gpu_spec) {
             std::fprintf(stderr,
-                         "GPU_SPEC_SAMPLE=1 fail-closed to CPU path (top_k=%d repeat_penalty=%g temp=%g)\n",
-                         sp.top_k, (double)sp.repeat_penalty, (double)sp.temp);
+                         "GPU_SPEC_SAMPLE=1 fail-closed to CPU path (top_k=%d repeat_penalty=%g temp=%g nmax=%d cap=%d)\n",
+                         sp.top_k, (double)sp.repeat_penalty, (double)sp.temp, nmax, gpu_spec_max_nmax);
             std::fflush(stderr);
         }
         const uint32_t spec_mask_words = ((uint32_t)V + 31u) / 32u;
@@ -3210,17 +3219,14 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
 
         int nmax = parse_dflash_spec_nmax((int)model.draft->block_size, (int)model.MAX_T);
         const int block_T = (int)model.draft->block_size;
+        // P1 #2: greedy fast_cycle is disabled whenever a JSON grammar is active.
+        // The grammar path keeps the single-pass lm_head_rows_from(..., nmax_use)
+        // route (one lm_head weight pass per cycle); masked per-row argmax via
+        // argmax_rows_from(..., cn=1) in a loop would re-stream the full embed
+        // matrix nmax_use times per cycle.
         const bool fast_cycle = env_on_greedy("IRIS_DFLASH_FAST_CYCLE")
-            && (!use_grammar || (model.gpu_spec_sample && model.b_gram_mask.buf != VK_NULL_HANDLE))
+            && !use_grammar
             && model.p_argmax.pipe != VK_NULL_HANDLE && model.dump_dir.empty();
-        const uint32_t gmask_words = ((uint32_t)model.cfg.vocab + 31u) / 32u;
-        auto build_gmask = [&](const JsonGrammarGuard* g, std::vector<uint32_t>& out) {
-            out.assign(gmask_words, 0xFFFFFFFFu);
-            if (g && g->enabled()) {
-                std::vector<uint32_t> tmp;
-                if (g->build_allowed_bits(tmp, model.cfg.vocab) && (int)tmp.size() == (int)gmask_words) out.swap(tmp);
-            }
-        };
         const bool spec_trace = env_on_greedy("IRIS_DFLASH_SPEC_TRACE");
         int cycles = 0, drafted_total = 0, accepted_total = 0;
         double draft_ms = 0.0, verify_ms = 0.0;
@@ -3237,23 +3243,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             std::vector<JsonGrammarGuard> gsnaps;
             if (use_grammar) gsnaps.push_back(*grammar);
             if (nmax_use > 0) {
-                if (fast_cycle && use_grammar) {
-                    // Grammar snapshots evolve per optimistic draft row: mask each
-                    // argmax row on the GPU sequentially with tiny 8B readbacks.
-                    std::vector<uint32_t> gmask;
-                    for (int r = 0; r < nmax_use; ++r) {
-                        build_gmask(&gsnaps.back(), gmask);
-                        model.spec_upload_mask(gmask.data(), 1, (int)gmask_words);
-                        auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1 + r, 1, false, false,
-                                                          0, (int)gmask_words);
-                        int32_t dr = dam.empty() ? -1 : dam[0].id;
-                        drafts.push_back(dr);
-                        JsonGrammarGuard next_g = gsnaps.back();
-                        bool closed_thought = next_g.accept(dr);
-                        gsnaps.push_back(std::move(next_g));
-                        if (closed_thought) break;
-                    }
-                } else if (fast_cycle) {
+                if (fast_cycle) {
                     auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
                     for (const auto& a : dam) drafts.push_back(a.id);
                 } else {
@@ -3282,20 +3272,8 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             int32_t bonus = -1;
             bool boundary_hit = false;
             if (fast_cycle) {
-                if (use_grammar) {
-                    const int mask_rows = m + 1;
-                    std::vector<uint32_t> all_mask((size_t)mask_rows * (size_t)gmask_words);
-                    std::vector<uint32_t> gmask;
-                    for (int i = 0; i < mask_rows; ++i) {
-                        build_gmask(&gsnaps[(size_t)i], gmask);
-                        std::memcpy(all_mask.data() + (size_t)i * gmask_words,
-                                    gmask.data(), (size_t)gmask_words * 4ull);
-                    }
-                    model.spec_upload_mask(all_mask.data(), mask_rows, (int)gmask_words);
-                }
-                auto vid = use_grammar
-                    ? model.argmax_rows_from(cmd, model.b_y, 0, m + 1, true, true, 0, (int)gmask_words)
-                    : model.argmax_rows_from(cmd, model.b_y, 0, m + 1, true, true);
+                // fast_cycle implies !use_grammar here (see the P1 #2 gate above).
+                auto vid = model.argmax_rows_from(cmd, model.b_y, 0, m + 1, true, true);
                 int i = 0;
                 for (; i < m; ++i) {
                     int32_t pred = vid[(size_t)i].id;

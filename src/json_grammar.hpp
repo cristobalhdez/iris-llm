@@ -1895,14 +1895,23 @@ struct JsonGrammarGuard {
     }
 
     // Opt-in IRIS_GPU_SPEC_SAMPLE=1: build the allowed-token bitmask [ceil(V/32)]
-    // (bit 1 = allowed, bit 0 = masked to -inf) with the exact same rules as
+    // (bit 1 = allowed, bit 0 = masked to -inf) following the same mask rules as
     // apply_mask(), without touching a host logits row. Returns false when no
     // mask should be applied (disabled / unconstrained / deadlocked).
+    // Difference vs apply_mask(): host apply_mask() also bails out (returns
+    // false, leaving the row unmasked) when no allowed token in [0, n) has a
+    // finite logit (its any_finite guard, e.g. an all -inf/NaN allowed set).
+    // This host bitmask builder has no logits row to inspect, so it cannot
+    // evaluate any_finite: in that degenerate case it still returns true and
+    // the GPU masks every disallowed bit to -inf while allowed bits keep their
+    // -inf/NaN values (row_stats then maps NaN -> -inf), yielding a
+    // deterministic all--inf/lowest-index fallback instead of CPU's unmasked
+    // fallback. Whenever at least one allowed token has a finite logit (the
+    // normal path), both paths apply the identical disallowed -> -inf mask,
+    // including ids >= n cleared when V > vocab_size.
     bool build_allowed_bits(std::vector<uint32_t>& out, int V) const {
         if (!enabled() || V <= 0) return false;
         const int words = (V + 31) / 32;
-        const float neg_inf = -std::numeric_limits<float>::infinity();
-        (void)neg_inf;
         if (mode == Mode::InThought) {
             out.assign((size_t)words, 0xFFFFFFFFu);
             for (uint32_t e : vocab->eos_ids) {
