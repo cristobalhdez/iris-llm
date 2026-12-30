@@ -1,0 +1,250 @@
+#version 450
+// Opt-in IRIS_GPU_SPEC_SAMPLE=1: fused row stats + exact top-K<=512 extraction.
+//
+// One single shader with 7 passes (selected by pc.pass):
+//   0 = transform: softcap (fused, same tanh as softcap.comp for finite range,
+//       saturating for huge |x| to avoid tanh overflow NaN) + grammar mask
+//       (bit==0 -> -inf) + NaN -> -inf, cell -> order-preserving uint32 key.
+//   1..4 = radix histogram (8 bits/pass, 1 WG/row, shared 256-bin histogram)
+//       selecting the exact K-th largest ordered key and tracking the number of
+//       threshold ties needed (tie-breaking by lowest index).
+//   5 = tie count per contiguous chunk (64 WGs/row)
+//   6 = collect exactly top_k candidates: keys > threshold via atomic slot,
+//       threshold ties in deterministic index order via chunk prefix + in-block
+//       scan. Candidate pair layout: (ordered_key, token_id) at row*KMAX*2.
+//
+// Stats buffer word layout (offsets supplied in PC; state is always at word 0):
+//   state[row*8 + 0] prefix key (high bytes chosen so far)
+//   state[row*8 + 1] remaining rank within current prefix bucket
+//   state[row*8 + 2] exact threshold key
+//   state[row*8 + 3] count_gt = top_k - tie_needed
+//   state[row*8 + 4] tie_needed (ties at threshold to take, lowest indices)
+//   state[row*8 + 5] atomic collected_gt counter
+//   state[row*8 + 6..7] reserved
+//   [o_cand + row*1024 + 2*j + 0/1] = key / id (j < top_k)
+//   [o_tie + row*wgs + chunk] = per-chunk threshold tie count
+//   [o_keys + row*vocab + i] = ordered key
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, set = 0, binding = 1) buffer Stats { uint stats[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Mask { uint mask[]; };
+
+layout(push_constant) uniform PC {
+    uint pass;        // 0 transform, 1..4 hist byte 0..3, 5 tiecnt, 6 collect
+    uint rows;
+    uint vocab;
+    uint top_k;       // 1..512 (host fails closed otherwise)
+    uint wgs;         // workgroups per row for transform/tie/collect (64)
+    float softcap;    // <= 0 disables softcap
+    uint flags;       // bit0 = grammar mask enabled
+    uint mask_words;  // ceil(vocab/32)
+    uint mask_row0;   // mask row offset
+    uint logits_row0; // logits row offset
+    uint o_cand;
+    uint o_tie;
+    uint o_keys;
+} pc;
+
+const uint KMAX = 512u;
+
+shared uint s_hist[256];
+shared uint s_red[256];
+shared uint s_scan[256];
+shared uint s_off;
+
+float tanh_safe(float x) {
+    // softcap.comp uses GLSL tanh(); keep bit-identical inside the safe range
+    // where exp(2x) cannot overflow, and saturate to +/-1 outside (tanh(20)
+    // already rounds to 1.0f in fp32).
+    if (x > 20.0f) return 1.0f;
+    if (x < -20.0f) return -1.0f;
+    return tanh(x);
+}
+
+uint float_key(float v) {
+    uint b = floatBitsToUint(v);
+    // Canonicalize -0.0 to +0.0 so numeric ties order by id deterministically.
+    if ((b & 0x7FFFFFFFu) == 0u) b = 0u;
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+
+    if (pc.pass == 0u) {
+        // ---------------- transform: logits -> ordered keys ----------------
+        const uint row = gl_WorkGroupID.y;
+        const uint chunk = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        if (chunk == 0u && lid == 0u) {
+            uint sb = row * 8u;
+            stats[sb + 0u] = 0u;
+            stats[sb + 1u] = pc.top_k;
+            stats[sb + 2u] = 0u;
+            stats[sb + 3u] = 0u;
+            stats[sb + 4u] = 0u;
+            stats[sb + 5u] = 0u;
+            stats[sb + 6u] = 0u;
+            stats[sb + 7u] = 0u;
+        }
+        const uint V = pc.vocab;
+        const uint chunk_len = (V + pc.wgs - 1u) / pc.wgs;
+        const uint start = chunk * chunk_len;
+        const uint end = min(V, start + chunk_len);
+        const bool use_mask = (pc.flags & 1u) != 0u;
+        const uint lrow = pc.logits_row0 + row;
+        const uint mrow = pc.mask_row0 + row;
+        const uint lbe = lrow * V;
+        const uint mbe = mrow * pc.mask_words;
+        for (uint i = start + lid; i < end; i += 256u) {
+            float v = logits[lbe + i];
+            if (pc.softcap > 0.0f) {
+                float x = v / pc.softcap;
+                v = pc.softcap * tanh_safe(x);
+            }
+            if (use_mask) {
+                uint bit = (mask[mbe + (i >> 5u)] >> (i & 31u)) & 1u;
+                if (bit == 0u) v = -uintBitsToFloat(0x7F800000u); // -inf
+            }
+            if (isnan(v)) v = -uintBitsToFloat(0x7F800000u);
+            stats[pc.o_keys + row * V + i] = float_key(v);
+        }
+        return;
+    }
+
+    if (pc.pass >= 1u && pc.pass <= 4u) {
+        // ---------------- radix selection (1 WG per row) ----------------
+        const uint row = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        const uint j = pc.pass - 1u; // 0 = bits 31..24 ... 3 = bits 7..0
+        const uint shift = 24u - 8u * j;
+        const uint V = pc.vocab;
+        const uint kbase = pc.o_keys + row * V;
+        const uint sb = row * 8u;
+        const uint prefix = stats[sb + 0u];
+        const uint highmask = (j == 0u) ? 0u : (~0u << (32u - 8u * j));
+
+        s_hist[lid] = 0u;
+        barrier();
+        for (uint i = lid; i < V; i += 256u) {
+            uint key = stats[kbase + i];
+            if (j != 0u && ((key & highmask) != (prefix & highmask))) continue;
+            uint bin = (key >> shift) & 0xFFu;
+            atomicAdd(s_hist[bin], 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+            uint rem = stats[sb + 1u];
+            uint chosen = 0u;
+            uint newrem = rem;
+            bool found = false;
+            for (int b = 255; b >= 0; --b) {
+                uint cnt = s_hist[uint(b)];
+                if (rem <= cnt) {
+                    chosen = uint(b);
+                    newrem = rem;
+                    found = true;
+                    break;
+                }
+                rem -= cnt;
+            }
+            if (!found) { chosen = 0u; newrem = 0u; }
+            uint newprefix = (prefix & highmask) | (chosen << shift);
+            stats[sb + 0u] = newprefix;
+            stats[sb + 1u] = newrem;
+            if (j == 3u) {
+                stats[sb + 2u] = newprefix;             // threshold key
+                stats[sb + 4u] = newrem;                // ties needed
+                stats[sb + 3u] = pc.top_k - newrem;     // count strictly greater
+            }
+        }
+        return;
+    }
+
+    if (pc.pass == 5u) {
+        // ---------------- per-chunk tie count ----------------
+        const uint row = gl_WorkGroupID.y;
+        const uint chunk = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        const uint V = pc.vocab;
+        const uint chunk_len = (V + pc.wgs - 1u) / pc.wgs;
+        const uint start = chunk * chunk_len;
+        const uint end = min(V, start + chunk_len);
+        const uint thr = stats[row * 8u + 2u];
+        const uint kbase = pc.o_keys + row * V;
+        uint cnt = 0u;
+        for (uint i = start + lid; i < end; i += 256u) {
+            if (stats[kbase + i] == thr) ++cnt;
+        }
+        s_red[lid] = cnt;
+        barrier();
+        for (uint st = 128u; st > 0u; st >>= 1u) {
+            if (lid < st) s_red[lid] += s_red[lid + st];
+            barrier();
+        }
+        if (lid == 0u) stats[pc.o_tie + row * pc.wgs + chunk] = s_red[0];
+        return;
+    }
+
+    // ---------------- collect exact top_k candidates ----------------
+    {
+        const uint row = gl_WorkGroupID.y;
+        const uint chunk = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        const uint V = pc.vocab;
+        const uint chunk_len = (V + pc.wgs - 1u) / pc.wgs;
+        const uint start = chunk * chunk_len;
+        const uint end = min(V, start + chunk_len);
+        const uint sb = row * 8u;
+        const uint thr = stats[sb + 2u];
+        const uint count_gt = stats[sb + 3u];
+        const uint tie_needed = stats[sb + 4u];
+        const uint kbase = pc.o_keys + row * V;
+        const uint cbase = pc.o_cand + row * (KMAX * 2u);
+
+        if (lid == 0u) {
+            uint off = 0u;
+            for (uint c = 0u; c < chunk; ++c) off += stats[pc.o_tie + row * pc.wgs + c];
+            s_off = off;
+        }
+        barrier();
+        uint tie_off = s_off;
+        for (uint base = start; base < end; base += 256u) {
+            uint idx = base + lid;
+            bool valid = idx < end;
+            uint key = valid ? stats[kbase + idx] : 0u;
+            bool is_tie = valid && (key == thr);
+            if (valid && key > thr) {
+                uint slot = atomicAdd(stats[sb + 5u], 1u);
+                if (slot < count_gt) {
+                    stats[cbase + 2u * slot + 0u] = key;
+                    stats[cbase + 2u * slot + 1u] = idx;
+                }
+            }
+            // Exclusive prefix of is_tie over the 256 lanes (index order).
+            s_scan[lid] = is_tie ? 1u : 0u;
+            barrier();
+            for (uint d = 1u; d < 256u; d <<= 1u) {
+                uint v = (lid >= d) ? s_scan[lid - d] : 0u;
+                barrier();
+                s_scan[lid] += v;
+                barrier();
+            }
+            uint excl = s_scan[lid] - (is_tie ? 1u : 0u);
+            if (is_tie) {
+                uint gslot = tie_off + excl;
+                if (gslot < tie_needed) {
+                    uint pos = count_gt + gslot;
+                    if (pos < pc.top_k) {
+                        stats[cbase + 2u * pos + 0u] = key;
+                        stats[cbase + 2u * pos + 1u] = idx;
+                    }
+                }
+            }
+            tie_off += s_scan[255u];
+            barrier();
+        }
+        return;
+    }
+}

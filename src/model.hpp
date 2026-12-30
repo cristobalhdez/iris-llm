@@ -122,6 +122,7 @@ public:
     bool prefix_lazy_draft_kv = false;   // IRIS_PREFIX_LAZY_DRAFT_KV=1: E5 track valid [lo,hi) draft_kv range so SWA pruning stays sound with --prefix-reuse (default OFF)
     bool q4_lds_ring = false;            // IRIS_Q4_LDS_RING=1: E2 2-stage 30.7 KB LDS ring for bk64 & gate_up_gelu (default OFF)
     bool q8_wmma_fast_scale = false;     // IRIS_Q8_WMMA_FAST_SCALE=1: E3b scale-only fast path in matmul_q8_wmma (default OFF)
+    bool gpu_spec_sample = false;        // IRIS_GPU_SPEC_SAMPLE=1: opt-in fused GPU softcap + truncated-softmax rejection sampler (default OFF, fail-closed)
     bool fuse_gate_up_l2_quant = false;  // IRIS_FUSE_GATE_UP_L2_QUANT=1: E4 L2 last-arriver quantize inside gate_up_gelu_ring (default OFF)
     bool fuzzy_prefix_enabled = false; // IRIS_SERVE_FUZZY_PREFIX=1: H8 opt-in controlled-approx 2-segment differential KV reuse (reuses shifted KV in [r_end, s_end) incl. full-attn & draft_kv; default OFF)
     int fuzzy_prefix_halo = 512;       // IRIS_SERVE_FUZZY_HALO: post-edit recompute halo (default cfg.sliding_window; raise to 1024 for full DFlash window)
@@ -185,6 +186,7 @@ public:
     Pipeline p_gather_cols;
     Pipeline p_q4_side_apply;
     Pipeline p_argmax;
+    Pipeline p_spec_row_stats, p_spec_reject; // IRIS_GPU_SPEC_SAMPLE=1 (opt-in, default OFF)
     Pipeline p_rope_rows, p_kv_store_rows; // micro-batch per-row pos RoPE + KV arena store
     Pipeline p_quant_q8, p_quant_q4_act, p_fwht_quant_q4_act, p_fwht_rt, p_matmul_q3, p_matmul_q4, p_matmul_q4_sparse_up, p_matmul_q4_gate_up_sparse, p_gelu_mul_compact, p_matmul_q4_sparse_down, p_matmul_q4_wmma, p_matmul_q4_wmma_bk32, p_matmul_q4_wmma_bk64, p_matmul_q4_wmma_bk64_ring, p_matmul_q4_wmma_gate_up_gelu, p_matmul_q4_wmma_gate_up_gelu_ring, p_matmul_q4_wmma_gate_up_gelu_l2q, p_matmul_q4_wmma64, p_matmul_q4_wmma64_bn128, p_matmul_q4_wmma16, p_matmul_q4_wmma16_bn128, p_matmul_q4_wmma16_pf, p_matmul_q4_tbatch, p_matmul_q8_tbatch, p_f32_to_f16;
 
@@ -199,6 +201,24 @@ public:
     VkBuf b_ple_gate, b_ple_gate2;
     VkBuf b_logits;
     VkBuf b_argmax; // argmax_rows output: LM_CHUNK * (u32 index, f32 max value) pairs
+    // IRIS_GPU_SPEC_SAMPLE=1 scratch (allocated only when the flag is on)
+    struct SpecLayout {
+        uint32_t state_words = 0; // always at word 0
+        uint32_t o_cand = 0;
+        uint32_t o_qids = 0;
+        uint32_t o_qp = 0;
+        uint32_t o_qlen = 0;
+        uint32_t o_tie = 0;
+        uint32_t o_keys = 0;
+        uint32_t total_words = 0;
+    };
+    SpecLayout spec_layout{};
+    uint32_t spec_rows = 0;
+    VkBuf b_spec_stats;  // row state + candidate keys + q distributions + radix keys
+    VkBuf b_spec_out;    // 256 B host-coherent tiny output (draft rows + verify header)
+    VkBuf b_spec_rng;    // 64 x double uniform01 draws (mapped tiny input)
+    VkBuf b_spec_in;     // 16 x u32 draft ids (mapped tiny input)
+    VkBuf b_gram_mask;   // [spec_rows, ceil(vocab/32)] allowed-token bitmask (mapped)
     VkBuf b_xq; // Q8-quantized activation scratch for matmul_q8
     VkBuf b_side_x, b_side_xq, b_side_y, b_side_dbg;
     bool no_q4_side = false;
@@ -241,13 +261,50 @@ public:
     std::vector<float> draft_block_forward(Cmd& cmd, int id_last, int T, int pos0, int kv_slot = 0);
     std::vector<float> lm_head_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar = false);
     // Computes one lm_head chunk of `cn` rows from `src` starting at row `start`
-    // into b_logits (softcap applied when requested). Used by lm_head_rows_from
-    // and argmax_rows_from so both share the exact same matmul routing.
-    void lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap, bool verify_scalar);
+    // into b_logits (softcap applied when requested unless defer_softcap is true,
+    // in which case the caller applies softcap itself inside spec_row_stats.comp).
+    // Used by lm_head_rows_from and argmax_rows_from so both share the exact same
+    // matmul routing.
+    void lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap, bool verify_scalar,
+                       bool defer_softcap = false);
     // Like lm_head_rows_from but keeps the logits on the GPU and runs
     // argmax_rows.comp: returns `count` (token_id, max_value) rows, reading back
     // only count*8 bytes instead of count*vocab*4.
-    std::vector<ArgmaxRow> argmax_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar = false);
+    std::vector<ArgmaxRow> argmax_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar = false,
+                                            int mask_row0 = -1, int mask_words = 0);
+
+    // ---- Opt-in IRIS_GPU_SPEC_SAMPLE=1 fused GPU speculative sampler (default OFF) ----
+    // GPU path requires 1 <= top_k <= 512 (<= vocab) and repeat_penalty == 1; any
+    // other parameter combination fails closed to the existing CPU logits path.
+    bool gpu_spec_eligible(int top_k, float repeat_penalty) const {
+        return gpu_spec_sample && p_spec_row_stats.pipe != VK_NULL_HANDLE &&
+               p_spec_reject.pipe != VK_NULL_HANDLE && top_k >= 1 && top_k <= 512 &&
+               top_k <= cfg.vocab && repeat_penalty == 1.0f;
+    }
+    struct SpecDraftRow { int32_t id = -1; float q_d = 0.0f; float q_max = 0.0f; };
+    struct SpecVerifyOut { int32_t accepted_count = 0; int32_t bonus = 0; uint32_t boundary_flag = 0; };
+    // Run the 7-pass row stats over `rows` logits rows starting at b_logits row
+    // logits_row0, optional fused softcap and optional grammar bitmask rows
+    // starting at mask_row0, writing candidates to stats rows [0..rows).
+    void spec_row_stats(Cmd& cmd, int rows, int logits_row0, int mask_row0, int mask_words,
+                        bool use_mask, bool softcap, int top_k);
+    // Draft mode: build q_i dists (stored in stats q region rows out_row0..),
+    // sample draft ids with uploaded rng[rng_start + r]. Reads stats candidates
+    // rows [0..rows). Writes tiny rows to b_spec_out at out_row0.
+    void spec_draft_sample(Cmd& cmd, int rows, int top_k, float temp, float top_p, float min_p,
+                           int rng_start, int out_row0);
+    // Verify mode: rejection + residual/bonus over m drafts using stats candidate
+    // rows [0..m] (m+1 target rows) and stored q dists rows [0..m). Draft tokens
+    // must have been uploaded via spec_upload_drafts(). Writes header to b_spec_out.
+    void spec_verify_sample(Cmd& cmd, int m, int top_k, float temp, float top_p, float min_p,
+                            int rng_start);
+    void spec_upload_rng(const double* u, int count);
+    void spec_upload_drafts(const int32_t* ids, int count);
+    void spec_upload_mask(const uint32_t* bits, int rows, int mask_words);
+    void spec_read_out(uint32_t* dst, int nwords);
+    void spec_read_q(int row, int n, int32_t* ids, float* p, uint32_t* len);
+    static SpecLayout spec_layout_for(uint32_t vocab, uint32_t rows);
+    bool selftest_spec_sample();
 
     // ---- Opt-in IRIS_DECODE_RING=1 two-slot decode command-buffer ring (default OFF) ----
     // Runs the plain T=1 greedy decode loop (GPU argmax) with two command-buffer slots

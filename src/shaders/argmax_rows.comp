@@ -16,10 +16,14 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(std430, set = 0, binding = 1) writeonly buffer Out { uvec2 out_pairs[]; }; // [row] = (index, bits(max))
+layout(std430, set = 0, binding = 2) readonly buffer Mask { uint mask[]; }; // allowed-token bitset (1=allowed)
 
 layout(push_constant) uniform PC {
     uint rows;
     uint vocab;
+    uint mask_en;
+    uint mask_words;
+    uint mask_row0;
 } pc;
 
 shared uvec2 sh[256]; // (floatBitsToUint(value), index)
@@ -30,11 +34,17 @@ void main() {
     const uint row = gl_WorkGroupID.x;
     const uint lid = gl_LocalInvocationID.x;
     const uint base = row * pc.vocab;
+    const bool use_mask = (pc.mask_en != 0u);
+    const uint mbe = (pc.mask_row0 + row) * pc.mask_words;
 
     // Thread 0 records whether row[0] is NaN (CPU initial-candidate poison) and its bits.
     if (lid == 0) {
-        s_row0_bits = (pc.vocab > 0u) ? floatBitsToUint(logits[base]) : 0u;
-        s_row0_nan = (pc.vocab > 0u && isnan(logits[base])) ? 1u : 0u;
+        float v0 = (pc.vocab > 0u) ? logits[base] : 0.0f;
+        if (use_mask && pc.vocab > 0u) {
+            if (((mask[mbe] >> 0u) & 1u) == 0u) v0 = -uintBitsToFloat(0x7F800000u);
+        }
+        s_row0_bits = (pc.vocab > 0u) ? floatBitsToUint(v0) : 0u;
+        s_row0_nan = (pc.vocab > 0u && isnan(v0)) ? 1u : 0u;
     }
 
     // Per-thread first-index-max over this thread's strided segment, NaN skipped.
@@ -44,6 +54,10 @@ void main() {
     uint best_bits = 0u;
     for (uint i = lid; i < pc.vocab; i += 256u) {
         float v = logits[base + i];
+        if (use_mask) {
+            uint bit = (mask[mbe + (i >> 5u)] >> (i & 31u)) & 1u;
+            if (bit == 0u) v = -uintBitsToFloat(0x7F800000u);
+        }
         if (isnan(v)) continue;
         if (best_idx == 0xFFFFFFFFu || v > uintBitsToFloat(best_bits)) {
             best_idx = i;

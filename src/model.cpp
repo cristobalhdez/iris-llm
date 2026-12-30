@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "sampler.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -57,7 +58,7 @@ struct PC_F32ToF16 { uint32_t npairs, dst_word_off; };
 struct PC_QkvNormRope { uint32_t T, NH, D; float eps; uint32_t has_w, rope_angles; float base; uint32_t pos0, write_x, write_kv16, dst_word_off; };
 struct PC_KvRopeShift { uint32_t T, NH, D, rope_angles; float base; int32_t delta; uint32_t src_word_off, dst_word_off; };
 struct PC_RmsAddQuantQ4 { uint32_t rows, H; float eps; };
-struct PC_Argmax { uint32_t rows, vocab; };
+struct PC_Argmax { uint32_t rows, vocab, mask_en, mask_words, mask_row0; };
 
 void pread_all(int fd, void* buf, size_t n, uint64_t off) {
     char* p = (char*)buf;
@@ -2669,7 +2670,7 @@ Model::~Model() {
         for (VkBuf* b : {&b_ids, &b_x, &b_tmp, &b_tmp2, &b_y, &b_q, &b_k, &b_v, &b_attn, &b_scores,
                          &b_gate, &b_up, &b_mlp, &b_gu_l2q_cnt, &b_sparse_up_stats, &b_sd_mask, &b_sparse_down_stats,
                          &b_ple_token, &b_ple_proj, &b_ple_tmp, &b_ple, &b_ple_gate, &b_ple_gate2,
-                         &b_logits, &b_argmax, &b_xq, &b_side_x, &b_side_xq, &b_side_y, &b_side_dbg,
+                         &b_logits, &b_argmax, &b_spec_stats, &b_spec_out, &b_spec_rng, &b_spec_in, &b_gram_mask, &b_xq, &b_side_x, &b_side_xq, &b_side_y, &b_side_dbg,
                          &b_xq4_data, &b_xq4_meta, &b_fa2_scores, &b_dec_o, &b_dec_ml, &b_gelu_table,
                          &b_dflash_feats, &b_draft_inp, &b_draft_norm, &b_draft_kproj, &b_draft_vproj,
                          &b_draft_k, &b_draft_v, &b_draft_fcin, &b_draft_ids, &b_draft_x, &b_draft_q,
@@ -2691,7 +2692,7 @@ Model::~Model() {
                             &p_softcap, &p_rmsnorm_add, &p_rmsnorm_quant_q4,
                             &p_qkv_norm_rope_kv16, &p_kv_rope_shift_f16, &p_rmsnorm_add_quant_q4,
                             &p_dflash_capture, &p_draft_attn, &p_silu_mul_quant_q8,
-                            &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_rope_rows,
+                            &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_spec_row_stats, &p_spec_reject, &p_rope_rows,
                             &p_kv_store_rows, &p_quant_q8, &p_quant_q4_act, &p_fwht_quant_q4_act,
                             &p_fwht_rt, &p_matmul_q3, &p_matmul_q4, &p_matmul_q4_sparse_up,
                             &p_matmul_q4_gate_up_sparse, &p_gelu_mul_compact, &p_matmul_q4_sparse_down,
@@ -2728,6 +2729,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     q4_lds_ring = env_on("IRIS_Q4_LDS_RING");
     q8_wmma_fast_scale = env_on("IRIS_Q8_WMMA_FAST_SCALE");
     fuse_gate_up_l2_quant = env_on("IRIS_FUSE_GATE_UP_L2_QUANT");
+    gpu_spec_sample = env_on("IRIS_GPU_SPEC_SAMPLE");
     fuzzy_prefix_enabled = env_on("IRIS_SERVE_FUZZY_PREFIX");
     fuse_gate_up_gelu = env_on("IRIS_FUSE_GATE_UP_GELU");
     if (const char* e = std::getenv("IRIS_Q4_BK32_SWIZZLE")) {
@@ -3492,8 +3494,20 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     }
     p_ple_combine = loadp("ple_combine", 3);
     p_softcap = loadp("softcap", 1);
+    if (gpu_spec_sample) {
+        try {
+            p_spec_row_stats = loadp("spec_row_stats", 3);
+            p_spec_reject = loadp("spec_reject_sample", 4);
+            std::fprintf(stderr, "  IRIS_GPU_SPEC_SAMPLE=1 pipelines loaded (spec_row_stats, spec_reject_sample)\n");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  IRIS_GPU_SPEC_SAMPLE=1 unavailable (%s); failing closed to CPU path\n", e.what());
+            ctx->destroy_pipeline(p_spec_row_stats);
+            ctx->destroy_pipeline(p_spec_reject);
+            gpu_spec_sample = false;
+        }
+    }
     p_gather_cols = loadp("gather_cols", 3);
-    try { p_argmax = loadp("argmax_rows", 2); }
+    try { p_argmax = loadp("argmax_rows", 3); }
     catch (const std::exception& e) {
         std::fprintf(stderr, "  argmax_rows pipeline unavailable (%s); fast-cycle falls back to host argmax\n", e.what());
         p_argmax = Pipeline{};
@@ -4158,6 +4172,17 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             B += t * cfg.ple_dim * c4 * 2;                                                // b_ple_gate, b_ple_gate2
             B += (unsigned __int128)LM_CHUNK * cfg.vocab * c4;                            // b_logits
             B += (unsigned __int128)LM_CHUNK * 2 * c4;                                    // b_argmax
+            if (gpu_spec_sample) {
+                uint32_t srows = draft ? (uint32_t)draft->block_size + 1u : 9u;
+                if (srows < 2u) srows = 2u;
+                if (srows > LM_CHUNK) srows = LM_CHUNK;
+                uint64_t fixed_words = (uint64_t)srows * (8u + 1024u + 512u + 512u + 1u + 64u);
+                B += (unsigned __int128)(fixed_words + (uint64_t)srows * (uint64_t)cfg.vocab) * c4; // b_spec_stats
+                B += 256ull;                                                              // b_spec_out
+                B += 64ull * 8ull;                                                        // b_spec_rng
+                B += 16ull * 4ull;                                                        // b_spec_in
+                B += (unsigned __int128)srows * ((cfg.vocab + 31) / 32) * c4;             // b_gram_mask
+            }
             uint32_t max_in = (uint32_t)cfg.intermediate;
             if ((uint32_t)(cfg.n_heads * dmax_est) > max_in) max_in = (uint32_t)(cfg.n_heads * dmax_est);
             if ((uint32_t)cfg.hidden > max_in) max_in = (uint32_t)cfg.hidden;
@@ -4260,6 +4285,32 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         }
     }
     allocate_activations();
+    if (gpu_spec_sample) {
+        bool ok = false;
+        try { ok = selftest_spec_sample(); }
+        catch (const std::exception& e) {
+            std::fprintf(stderr, "  spec sample selftest threw (%s)\n", e.what());
+            ok = false;
+        }
+        std::fprintf(stderr, "  spec_row_stats + spec_reject_sample selftest %s; IRIS_GPU_SPEC_SAMPLE=1 %s\n",
+                     ok ? "PASS" : "FAIL", ok ? "active" : "DISABLED (fail-closed to CPU path)");
+        if (!ok) {
+            gpu_spec_sample = false;
+            // P2 #9: release the opt-in spec buffers (~spec_rows*vocab stats
+            // words + mask) and pipelines immediately on selftest failure
+            // instead of retaining them until Model destruction. The selftest
+            // always submit_wait()s its local Cmds, so nothing is in flight.
+            ctx->destroy_pipeline(p_spec_row_stats);
+            ctx->destroy_pipeline(p_spec_reject);
+            ctx->destroy_buffer(b_spec_stats);
+            ctx->destroy_buffer(b_spec_out);
+            ctx->destroy_buffer(b_spec_rng);
+            ctx->destroy_buffer(b_spec_in);
+            ctx->destroy_buffer(b_gram_mask);
+            spec_rows = 0u;
+            spec_layout = SpecLayout{};
+        }
+    }
     if (fuse_gate_up_gelu) {
         if (p_matmul_q4_wmma_gate_up_gelu.pipe != VK_NULL_HANDLE &&
             p_matmul_q4_wmma.pipe != VK_NULL_HANDLE &&
@@ -4362,6 +4413,23 @@ void Model::allocate_activations() {
     b_ple_gate2 = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
     b_logits = mk((uint64_t)LM_CHUNK * cfg.vocab, 4);
     b_argmax = mk((uint64_t)LM_CHUNK * 2, 4); // (u32 index, f32 max) per row
+    if (gpu_spec_sample) {
+        uint32_t srows = draft ? (uint32_t)draft->block_size + 1u : 9u;
+        if (srows < 2u) srows = 2u;
+        if (srows > LM_CHUNK) srows = LM_CHUNK;
+        spec_rows = srows;
+        spec_layout = spec_layout_for((uint32_t)cfg.vocab, srows);
+        b_spec_stats = ctx->create_buffer((uint64_t)spec_layout.total_words * 4ull, false);
+        b_spec_out = ctx->create_buffer(256ull, true);
+        if (b_spec_out.mapped) std::memset(b_spec_out.mapped, 0, 256);
+        b_spec_rng = ctx->create_buffer(64ull * 8ull, true);
+        if (b_spec_rng.mapped) std::memset(b_spec_rng.mapped, 0, 64ull * 8ull);
+        b_spec_in = ctx->create_buffer(16ull * 4ull, true);
+        if (b_spec_in.mapped) std::memset(b_spec_in.mapped, 0, 16ull * 4ull);
+        const uint32_t mwords = ((uint32_t)cfg.vocab + 31u) / 32u;
+        b_gram_mask = ctx->create_buffer((uint64_t)spec_rows * (uint64_t)mwords * 4ull, true);
+        if (b_gram_mask.mapped) std::memset(b_gram_mask.mapped, 0xFF, (size_t)b_gram_mask.bytes);
+    }
     {
         uint32_t max_in = (uint32_t)cfg.intermediate;
         if ((uint32_t)(cfg.n_heads * dmax_act) > max_in) max_in = (uint32_t)(cfg.n_heads * dmax_act);
@@ -5709,15 +5777,22 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
         throw std::runtime_error("draft_inject_features requires Q8-aligned widths");
     if ((dt % 2u) != 0u || ((uint64_t)pos0 * (uint64_t)dt / 2ull) > std::numeric_limits<uint32_t>::max())
         throw std::runtime_error("draft_inject_features KV offset invalid");
-    // 1) copy selected feature rows into scratch then quantize + fc projection
-    {
+    // 1) quantize + fc projection. Opt-in IRIS_GPU_SPEC_SAMPLE=1 only: when
+    // feat_row0 == 0 read b_dflash_feats directly (no aliasing/overwrite hazard:
+    // nothing writes b_dflash_feats before the quantizer reads it). With the
+    // flag off the unconditional staging copy into b_draft_fcin is kept so the
+    // default command stream is byte-identical to main.
+    VkBuf* fqsrc = &b_draft_fcin;
+    if (gpu_spec_sample && feat_row0 == 0) {
+        fqsrc = &b_dflash_feats;
+    } else {
         uint64_t fbytes = (uint64_t)T * fcin * 4ull;
         cmd.copy_buf(b_dflash_feats, b_draft_fcin, (uint64_t)feat_row0 * fcin * 4ull, 0, fbytes);
     }
     {
         uint64_t blocks = (uint64_t)T * (fcin / Q8_BLOCK);
         PC_QuantQ8 pq{(uint32_t)T, fcin};
-        cmd.dispatch(p_quant_q8, {&b_draft_fcin, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
+        cmd.dispatch(p_quant_q8, {fqsrc, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
     }
     q8_gemm(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, 1.0f);
     {
@@ -5962,7 +6037,642 @@ std::vector<float> Model::draft_block_forward(Cmd& cmd, int id_last, int T, int 
     return lm_head_rows_from(cmd, b_draft_out, 0, T, false);
 }
 
-void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap, bool verify_scalar) {
+struct PC_SpecRowStats {
+    uint32_t pass;
+    uint32_t rows;
+    uint32_t vocab;
+    uint32_t top_k;
+    uint32_t wgs;
+    float softcap;
+    uint32_t flags;
+    uint32_t mask_words;
+    uint32_t mask_row0;
+    uint32_t logits_row0;
+    uint32_t o_cand;
+    uint32_t o_tie;
+    uint32_t o_keys;
+};
+struct PC_SpecReject {
+    uint32_t mode;
+    uint32_t rows;
+    uint32_t top_k;
+    float temp;
+    float top_p;
+    float min_p;
+    uint32_t rng_start;
+    uint32_t out_row0;
+    uint32_t o_cand;
+    uint32_t o_qids;
+    uint32_t o_qp;
+    uint32_t o_qlen;
+};
+
+Model::SpecLayout Model::spec_layout_for(uint32_t vocab, uint32_t rows) {
+    Model::SpecLayout L{};
+    L.state_words = 0u;
+    uint64_t off = (uint64_t)rows * 8ull;          // state
+    L.o_cand = (uint32_t)off; off += (uint64_t)rows * 1024ull; // 512 x (key,id)
+    L.o_qids = (uint32_t)off; off += (uint64_t)rows * 512ull;  // q ids
+    L.o_qp = (uint32_t)off; off += (uint64_t)rows * 512ull;    // q probs
+    L.o_qlen = (uint32_t)off; off += (uint64_t)rows * 1ull;    // q len
+    L.o_tie = (uint32_t)off; off += (uint64_t)rows * 64ull;    // per-chunk tie counts
+    L.o_keys = (uint32_t)off; off += (uint64_t)rows * (uint64_t)vocab; // ordered keys
+    L.total_words = (uint32_t)off;
+    return L;
+}
+
+static void spec_dispatch_row_stats(Cmd& cmd, Pipeline& pipe, VkBuf& logits, VkBuf& stats, VkBuf& mask,
+                                    uint32_t V, uint32_t rows, uint32_t top_k, float softcap,
+                                    bool use_mask, uint32_t mask_words, uint32_t mask_row0,
+                                    uint32_t logits_row0, const Model::SpecLayout& L) {
+    const uint32_t wgs = 64u;
+    PC_SpecRowStats pc{};
+    pc.rows = rows;
+    pc.vocab = V;
+    pc.top_k = top_k;
+    pc.wgs = wgs;
+    pc.softcap = softcap;
+    pc.flags = use_mask ? 1u : 0u;
+    pc.mask_words = mask_words;
+    pc.mask_row0 = mask_row0;
+    pc.logits_row0 = logits_row0;
+    pc.o_cand = L.o_cand;
+    pc.o_tie = L.o_tie;
+    pc.o_keys = L.o_keys;
+    pc.pass = 0u;
+    cmd.dispatch(pipe, {&logits, &stats, &mask}, &pc, sizeof(pc), wgs, rows, 1);
+    for (uint32_t p = 1u; p <= 4u; ++p) {
+        pc.pass = p;
+        cmd.dispatch(pipe, {&logits, &stats, &mask}, &pc, sizeof(pc), rows, 1, 1);
+    }
+    pc.pass = 5u;
+    cmd.dispatch(pipe, {&logits, &stats, &mask}, &pc, sizeof(pc), wgs, rows, 1);
+    pc.pass = 6u;
+    cmd.dispatch(pipe, {&logits, &stats, &mask}, &pc, sizeof(pc), wgs, rows, 1);
+}
+
+static void spec_dispatch_reject(Cmd& cmd, Pipeline& pipe, VkBuf& stats, VkBuf& out, VkBuf& rng,
+                                 VkBuf& in, uint32_t mode, uint32_t rows, uint32_t top_k,
+                                 float temp, float top_p, float min_p, uint32_t rng_start,
+                                 uint32_t out_row0, const Model::SpecLayout& L) {
+    PC_SpecReject pc{};
+    pc.mode = mode;
+    pc.rows = rows;
+    pc.top_k = top_k;
+    pc.temp = temp;
+    pc.top_p = top_p;
+    pc.min_p = min_p;
+    pc.rng_start = rng_start;
+    pc.out_row0 = out_row0;
+    pc.o_cand = L.o_cand;
+    pc.o_qids = L.o_qids;
+    pc.o_qp = L.o_qp;
+    pc.o_qlen = L.o_qlen;
+    cmd.dispatch(pipe, {&stats, &out, &rng, &in}, &pc, sizeof(pc), 1, 1, 1);
+}
+
+void Model::spec_row_stats(Cmd& cmd, int rows, int logits_row0, int mask_row0, int mask_words,
+                           bool use_mask, bool softcap, int top_k) {
+    if (!gpu_spec_sample) throw std::runtime_error("spec_row_stats called with GPU_SPEC_SAMPLE disabled");
+    if (rows <= 0 || (uint32_t)rows > spec_rows || (uint64_t)logits_row0 + (uint64_t)rows > (uint64_t)LM_CHUNK)
+        throw std::runtime_error("spec_row_stats rows/logits_row0 out of range");
+    if (top_k <= 0 || top_k > 512 || top_k > cfg.vocab)
+        throw std::runtime_error("spec_row_stats top_k out of supported range");
+    if (use_mask) {
+        if ((uint32_t)mask_words != (((uint32_t)cfg.vocab + 31u) / 32u))
+            throw std::runtime_error("spec_row_stats mask_words mismatch");
+        if (mask_row0 < 0 || (uint32_t)mask_row0 + (uint32_t)rows > spec_rows)
+            throw std::runtime_error("spec_row_stats mask_row0 out of range");
+    }
+    const float sc = (softcap && cfg.softcap > 0.0f) ? cfg.softcap : 0.0f;
+    spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
+                            (uint32_t)cfg.vocab, (uint32_t)rows, (uint32_t)top_k, sc, use_mask,
+                            (uint32_t)std::max(1, mask_words), (uint32_t)std::max(0, mask_row0),
+                            (uint32_t)logits_row0, spec_layout);
+}
+
+void Model::spec_draft_sample(Cmd& cmd, int rows, int top_k, float temp, float top_p, float min_p,
+                              int rng_start, int out_row0) {
+    if (!gpu_spec_sample) throw std::runtime_error("spec_draft_sample called with GPU_SPEC_SAMPLE disabled");
+    // P2 #4: also bound out_row0 + rows against the stats q-region rows
+    // (o_qids/o_qp/o_qlen have spec_rows entries before o_tie/o_keys) using
+    // overflow-safe 64-bit arithmetic.
+    if (rows <= 0 || (uint32_t)rows > spec_rows || out_row0 < 0 ||
+        3ull * ((uint64_t)out_row0 + (uint64_t)rows) > 48ull ||
+        (uint64_t)out_row0 + (uint64_t)rows > (uint64_t)spec_rows)
+        throw std::runtime_error("spec_draft_sample rows/out_row0 out of range");
+    if (rng_start < 0 || (uint64_t)rng_start + (uint64_t)rows > 64ull)
+        throw std::runtime_error("spec_draft_sample rng_start out of range");
+    if (top_k <= 0 || top_k > 512 || top_k > cfg.vocab)
+        throw std::runtime_error("spec_draft_sample top_k out of supported range");
+    spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
+                         0u, (uint32_t)rows, (uint32_t)top_k, temp, top_p, min_p,
+                         (uint32_t)rng_start, (uint32_t)out_row0, spec_layout);
+}
+
+void Model::spec_verify_sample(Cmd& cmd, int m, int top_k, float temp, float top_p, float min_p,
+                               int rng_start) {
+    if (!gpu_spec_sample) throw std::runtime_error("spec_verify_sample called with GPU_SPEC_SAMPLE disabled");
+    if (m < 0 || m > 16 || (uint64_t)m + 1ull > (uint64_t)spec_rows)
+        throw std::runtime_error("spec_verify_sample m out of range");
+    // P2 #3: rejection coins use rng_start + [0..m] plus the residual/bonus
+    // draw (<= rng_start + m + 1); guard the max coin index with the
+    // overflow-safe rng_start + m + 2 <= 64 check.
+    if (m < 0 || rng_start < 0 || (uint64_t)rng_start + (uint64_t)m + 2ull > 64ull)
+        throw std::runtime_error("spec_verify_sample rng_start out of range");
+    if (top_k <= 0 || top_k > 512 || top_k > cfg.vocab)
+        throw std::runtime_error("spec_verify_sample top_k out of supported range");
+    spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
+                         1u, (uint32_t)m, (uint32_t)top_k, temp, top_p, min_p,
+                         (uint32_t)rng_start, 0u, spec_layout);
+}
+
+void Model::spec_upload_rng(const double* u, int count) {
+    if (!b_spec_rng.mapped) throw std::runtime_error("spec rng buffer not mapped");
+    if (count <= 0 || count > 64) throw std::runtime_error("spec rng count out of range");
+    ctx->upload(b_spec_rng, u, (uint64_t)count * 8ull);
+}
+void Model::spec_upload_drafts(const int32_t* ids, int count) {
+    if (!b_spec_in.mapped) throw std::runtime_error("spec drafts buffer not mapped");
+    if (count < 0 || count > 16) throw std::runtime_error("spec drafts count out of range");
+    if (count > 0) ctx->upload(b_spec_in, ids, (uint64_t)count * 4ull);
+}
+void Model::spec_upload_mask(const uint32_t* bits, int rows, int mask_words) {
+    if (!b_gram_mask.mapped) throw std::runtime_error("spec mask buffer not mapped");
+    if (rows <= 0 || (uint32_t)rows > spec_rows || mask_words <= 0 ||
+        mask_words != (int)(((uint32_t)cfg.vocab + 31u) / 32u))
+        throw std::runtime_error("spec mask upload out of range");
+    ctx->upload(b_gram_mask, bits, (uint64_t)rows * (uint64_t)mask_words * 4ull);
+}
+void Model::spec_read_out(uint32_t* dst, int nwords) {
+    if (nwords <= 0 || nwords > 64) throw std::runtime_error("spec_read_out nwords out of range");
+    ctx->download(b_spec_out, dst, (uint64_t)nwords * 4ull);
+}
+void Model::spec_read_q(int row, int n, int32_t* ids, float* p, uint32_t* len) {
+    if (!b_spec_stats.buf) throw std::runtime_error("spec stats buffer missing");
+    int lim = std::min(n, 512);
+    ctx->download(b_spec_stats, ids, (uint64_t)lim * 4ull,
+                  (uint64_t)(spec_layout.o_qids + (uint32_t)row * 512u) * 4ull);
+    ctx->download(b_spec_stats, p, (uint64_t)lim * 4ull,
+                  (uint64_t)(spec_layout.o_qp + (uint32_t)row * 512u) * 4ull);
+    uint32_t l = 0;
+    ctx->download(b_spec_stats, &l, 4ull, (uint64_t)(spec_layout.o_qlen + (uint32_t)row) * 4ull);
+    *len = l;
+}
+
+bool Model::selftest_spec_sample() {
+    if (!ctx || p_spec_row_stats.pipe == VK_NULL_HANDLE || p_spec_reject.pipe == VK_NULL_HANDLE ||
+        p_softcap.pipe == VK_NULL_HANDLE) {
+        std::fprintf(stderr, "  spec sample selftest prerequisites missing\n");
+        return false;
+    }
+    if (b_spec_stats.bytes < 4096 || b_spec_out.bytes < 256 || b_spec_rng.bytes < 64ull * 8ull ||
+        b_spec_in.bytes < 16ull * 4ull || b_gram_mask.bytes < 4096 || b_logits.bytes < 4096) {
+        std::fprintf(stderr, "  spec sample selftest buffers too small\n");
+        return false;
+    }
+    const int Vfull = cfg.vocab;
+    const int Vsmall = std::min(Vfull, 8192);
+    if (Vsmall < 64) {
+        std::fprintf(stderr, "  spec sample selftest FAIL (vocab too small: %d); failing closed\n", Vsmall);
+        return false;
+    }
+    const int max_v = Vfull;
+    const uint32_t mask_words_small = ((uint32_t)Vsmall + 31u) / 32u;
+    const uint32_t mask_words_full = ((uint32_t)Vfull + 31u) / 32u;
+    const SpecLayout Ls = spec_layout_for((uint32_t)Vsmall, 3u);
+    const SpecLayout Lf = spec_layout_for((uint32_t)Vfull, 3u);
+    if ((uint64_t)Ls.total_words * 4ull > b_spec_stats.bytes) {
+        std::fprintf(stderr, "  spec sample selftest stats buffer too small for V=%d\n", Vsmall);
+        return false;
+    }
+    if (Vfull > Vsmall && (uint64_t)Lf.total_words * 4ull > b_spec_stats.bytes) {
+        std::fprintf(stderr, "  spec sample selftest stats buffer too small for V=%d\n", Vfull);
+        return false;
+    }
+    if ((uint64_t)3ull * mask_words_small * 4ull > b_gram_mask.bytes ||
+        (uint64_t)3ull * mask_words_full * 4ull > b_gram_mask.bytes) {
+        std::fprintf(stderr, "  spec sample selftest mask buffer too small\n");
+        return false;
+    }
+    // Fail-closed eligibility checks (top_k=0 / >512 must never use the GPU path).
+    if (gpu_spec_eligible(0, 1.0f) || gpu_spec_eligible(513, 1.0f) || gpu_spec_eligible(40, 1.1f)) {
+        std::fprintf(stderr, "  spec sample selftest fail-closed eligibility FAIL\n");
+        return false;
+    }
+
+    struct Case {
+        const char* name;
+        int top_k;
+        float top_p;
+        float min_p;
+        bool softcap;
+        bool use_mask;
+        int kind; // 0 normal, 1 ties, 2 all-inf, 3 inf-ties, 4 mask, 5 nan, 6 greedy, 7 keep1
+        uint32_t seed;
+    };
+    std::vector<Case> cases;
+    const int kvals[2] = {40, 50};
+    const float pvals[2] = {1.0f, 0.95f};
+    const float mvals[2] = {0.0f, 0.05f};
+    const bool svals[2] = {false, true};
+    uint32_t cseed = 1;
+    for (int ki = 0; ki < 2; ++ki)
+        for (int pi = 0; pi < 2; ++pi)
+            for (int mi = 0; mi < 2; ++mi)
+                for (int si = 0; si < 2; ++si) {
+                    // Two seeded rows per parameter combo = 32 base rows.
+                    for (int rep = 0; rep < 2; ++rep) {
+                        Case c{};
+                        c.name = "grid";
+                        c.top_k = kvals[ki];
+                        c.top_p = pvals[pi];
+                        c.min_p = mvals[mi];
+                        c.softcap = svals[si];
+                        c.use_mask = false;
+                        c.kind = 0;
+                        c.seed = cseed++;
+                        cases.push_back(c);
+                    }
+                }
+    cases.push_back({"ties", 50, 1.0f, 0.0f, false, false, 1, cseed++});
+    cases.push_back({"all-inf", 40, 0.95f, 0.0f, false, false, 2, cseed++});
+    cases.push_back({"inf-ties", 40, 1.0f, 0.0f, false, false, 3, cseed++});
+    cases.push_back({"grammar-mask", 50, 0.95f, 0.05f, true, true, 4, cseed++});
+    cases.push_back({"nan", 40, 0.95f, 0.0f, false, false, 5, cseed++});
+    cases.push_back({"greedy-temp0", 50, 1.0f, 0.0f, true, false, 6, cseed++});
+    cases.push_back({"keep1-minp", 50, 1.0f, 0.9f, false, false, 7, cseed++});
+
+    VkBuf btmp = ctx->create_buffer((uint64_t)max_v * 4ull, false);
+    struct BufGuard {
+        VkCtx* c; VkBuf* b;
+        ~BufGuard() { if (c && b) c->destroy_buffer(*b); }
+    } btmp_guard{ctx, &btmp};
+
+    auto sample_with_u = [](const SampleDist& d, double u) -> int32_t {
+        if (d.ids.empty()) return -1;
+        double acc = 0.0;
+        int chosen = (int)d.ids.size() - 1;
+        for (size_t i = 0; i < d.ids.size(); ++i) {
+            acc += (double)d.p[i];
+            if (u < acc) { chosen = (int)i; break; }
+        }
+        return d.ids[chosen];
+    };
+    auto dist_lookup = [](const SampleDist& d, int32_t id) -> float {
+        for (size_t i = 0; i < d.ids.size(); ++i) if (d.ids[i] == id) return d.p[i];
+        return 0.0f;
+    };
+    auto sample_residual_u = [&](const SampleDist& pd, const SampleDist& qd, double u) -> int32_t {
+        SampleDist rd;
+        double norm = 0.0;
+        for (size_t i = 0; i < pd.ids.size(); ++i) {
+            float w = pd.p[i] - dist_lookup(qd, pd.ids[i]);
+            if (w > 0.0f) { rd.ids.push_back(pd.ids[i]); rd.p.push_back(w); norm += (double)w; }
+        }
+        if (rd.ids.empty() || norm <= 0.0) return sample_with_u(pd, u);
+        for (size_t i = 0; i < rd.p.size(); ++i) rd.p[i] = (float)((double)rd.p[i] / norm);
+        return sample_with_u(rd, u);
+    };
+    auto apply_mask_ref = [](std::vector<float>& row, const std::vector<uint32_t>& mbits, int V) {
+        const float ninf = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < V; ++i) {
+            if (((mbits[(size_t)i >> 5] >> (i & 31)) & 1u) == 0u) row[(size_t)i] = ninf;
+            if (std::isnan(row[(size_t)i])) row[(size_t)i] = ninf;
+        }
+    };
+    // Run p_softcap shader on `rows` raw rows (stride V) -> ref rows (softcapped).
+    // Must honor the per-case `softcap` flag exactly like the GPU path's
+    // `sc = (softcap && cfg.softcap > 0) ? cfg.softcap : 0`; otherwise cases
+    // with softcap=false would be compared against a softcapped reference.
+    auto softcap_ref = [&](const std::vector<float>& raw, int rows, int V, bool softcap,
+                           std::vector<float>& out) -> bool {
+        if (!softcap || cfg.softcap <= 0.0f) { out = raw; return true; }
+        ctx->upload(btmp, raw.data(), (uint64_t)rows * (uint64_t)V * 4ull);
+        {
+            Cmd c(*ctx);
+            PC_Softcap psc{(uint32_t)((uint64_t)rows * (uint64_t)V), cfg.softcap};
+            uint32_t groups = (uint32_t)(((uint64_t)rows * (uint64_t)V + 255ull) / 256ull);
+            c.dispatch(p_softcap, {&btmp}, &psc, sizeof(psc), groups, 1, 1);
+            c.submit_wait();
+        }
+        out.resize((size_t)rows * V);
+        ctx->download(btmp, out.data(), (uint64_t)rows * (uint64_t)V * 4ull);
+        return true;
+    };
+
+    auto gen_row = [&](int V, const Case& c, uint32_t tag) -> std::vector<float> {
+        std::vector<float> r((size_t)V);
+        const uint32_t s = c.seed * 131u + tag * 17u + 3u;
+        for (int i = 0; i < V; ++i) {
+            float x = std::sin((float)i * 0.0137f + (float)(s % 97u) * 0.11f) * 3.1f
+                    + std::cos((float)i * 0.0041f + (float)(s % 53u) * 0.07f) * 1.7f
+                    + ((i % 211 == (int)(s % 211u)) ? 4.3f : 0.0f);
+            r[(size_t)i] = x;
+        }
+        return r;
+    };
+
+    auto fail = [&](const Case& c, const char* what) {
+        std::fprintf(stderr, "  spec selftest FAIL case=%s (%s) top_k=%d top_p=%.2f min_p=%.2f softcap=%d\n",
+                     c.name, what, c.top_k, c.top_p, c.min_p, (int)c.softcap);
+    };
+
+    int tested = 0;
+    bool ok = true;
+    const double uni[4] = {0.3728, 0.7112, 0.1934, 0.5000};
+    std::vector<int32_t> g_ids(512);
+    std::vector<float> g_p(512);
+
+    for (const Case& c : cases) {
+        const int V = Vsmall;
+        const uint32_t mwords = mask_words_small;
+        std::vector<float> raw = gen_row(V, c, 0);
+        std::vector<uint32_t> mbits;
+        if (c.use_mask) {
+            mbits.assign(mwords, 0xFFFFFFFFu);
+            for (int id = 0; id < V; ++id) {
+                bool keep = (id % 7 != 2) && (id % 13 != 5);
+                if (!keep) mbits[(size_t)id >> 5] &= ~(1u << (id & 31));
+            }
+            if ((V & 31) != 0) mbits[mwords - 1] &= ((1u << (V & 31)) - 1u);
+        }
+        if (c.kind == 1) {
+            // Exact ties entirely inside top-k: 5 equal maxima + distinct tail.
+            raw.assign((size_t)V, 0.0f);
+            for (int i = 0; i < V; ++i) raw[(size_t)i] = 1.0f - (float)i * 1e-4f;
+            for (int t = 0; t < 5; ++t) raw[(size_t)(20 + t)] = 8.0f;
+            raw[0] = 7.5f;
+        } else if (c.kind == 2) {
+            raw.assign((size_t)V, -std::numeric_limits<float>::infinity());
+        } else if (c.kind == 3) {
+            raw.assign((size_t)V, 0.0f);
+            for (int i = 0; i < V; ++i) raw[(size_t)i] = 0.25f - (float)i * 1e-4f;
+            raw[17] = std::numeric_limits<float>::infinity();
+            raw[99] = std::numeric_limits<float>::infinity();
+            raw[301] = std::numeric_limits<float>::infinity();
+        } else if (c.kind == 5) {
+            for (int i = 0; i < V; i += 29) raw[(size_t)i] = std::numeric_limits<float>::quiet_NaN();
+            raw[1234] = 9.5f; // unique finite max
+        } else if (c.kind == 7) {
+            raw.assign((size_t)V, 0.0f);
+            raw[55] = 9.0f; // keep1 via huge min_p
+        }
+        const float temp = (c.kind == 6) ? 0.0f : 0.6f;
+        SampleParams sp{};
+        sp.temp = temp;
+        sp.top_p = c.top_p;
+        sp.top_k = c.top_k;
+        sp.min_p = c.min_p;
+        sp.repeat_penalty = 1.0f;
+        sp.repeat_last_n = 0;
+        sp.seed = 1234;
+
+        // CPU reference logits: softcap first (via p_softcap GPU for bit-exactness),
+        // then grammar mask + NaN -> -inf.
+        std::vector<float> ref_raw;
+        if (!softcap_ref(raw, 1, V, c.softcap, ref_raw)) { ok = false; fail(c, "softcap_ref"); break; }
+        if (c.use_mask) apply_mask_ref(ref_raw, mbits, V);
+        else {
+            const float ninf = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < V; ++i) if (std::isnan(ref_raw[(size_t)i])) ref_raw[(size_t)i] = ninf;
+        }
+        Sampler smp(sp);
+        std::vector<int32_t> empty_recent;
+        SampleDist qcpu = smp.dist(ref_raw.data(), V, empty_recent);
+
+        // Upload draft row + mask + rng, run GPU row_stats + draft sample.
+        ctx->upload(b_logits, raw.data(), (uint64_t)V * 4ull, 0);
+        if (c.use_mask) ctx->upload(b_gram_mask, mbits.data(), (uint64_t)mwords * 4ull, 0);
+        ctx->upload(b_spec_rng, uni, 4ull * 8ull, 0);
+        {
+            Cmd cmd(*ctx);
+            const float sc = (c.softcap && cfg.softcap > 0.0f) ? cfg.softcap : 0.0f;
+            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
+                                    (uint32_t)V, 1u, (uint32_t)c.top_k, sc, c.use_mask, mwords, 0u, 0u, Ls);
+            spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
+                                 0u, 1u, (uint32_t)c.top_k, temp, c.top_p, c.min_p, 0u, 0u, Ls);
+            cmd.submit_wait();
+        }
+        uint32_t outw[64];
+        ctx->download(b_spec_out, outw, 12ull, 0);
+        int32_t g_draft = (int32_t)outw[0];
+        float g_qd = 0.0f, g_qmax = 0.0f;
+        std::memcpy(&g_qd, &outw[1], 4);
+        std::memcpy(&g_qmax, &outw[2], 4);
+        uint32_t gqlen = 0;
+        ctx->download(b_spec_stats, &gqlen, 4ull, (uint64_t)(Ls.o_qlen + 0u) * 4ull);
+        if (gqlen == 0u || gqlen > (uint32_t)c.top_k || gqlen > 512u) {
+            fail(c, "gpu qlen invalid"); ok = false; break;
+        }
+        ctx->download(b_spec_stats, g_ids.data(), (uint64_t)gqlen * 4ull,
+                      (uint64_t)(Ls.o_qids + 0u) * 4ull);
+        ctx->download(b_spec_stats, g_p.data(), (uint64_t)gqlen * 4ull,
+                      (uint64_t)(Ls.o_qp + 0u) * 4ull);
+
+        // Compare truncated distributions.
+        double max_pdiff = 0.0;
+        bool all_inf = (c.kind == 2);
+        if (!all_inf) {
+            if (gqlen != qcpu.ids.size()) {
+                fail(c, "dist len mismatch"); ok = false; break;
+            }
+            std::unordered_map<int32_t, float> gp;
+            gp.reserve(gqlen * 2u + 1u);
+            for (uint32_t j = 0; j < gqlen; ++j) gp[g_ids[j]] = g_p[j];
+            if (gp.size() != gqlen) { fail(c, "gpu dist duplicate ids"); ok = false; break; }
+            for (size_t j = 0; j < qcpu.ids.size(); ++j) {
+                auto it = gp.find(qcpu.ids[j]);
+                float gv = (it == gp.end()) ? 0.0f : it->second;
+                if (it == gp.end()) { fail(c, "cpu id missing in gpu dist"); ok = false; break; }
+                max_pdiff = std::max(max_pdiff, std::fabs((double)gv - (double)qcpu.p[j]));
+            }
+            if (!ok) break;
+        } else {
+            if (gqlen != 1u) { fail(c, "all-inf gpu support != 1"); ok = false; break; }
+            max_pdiff = std::fabs((double)g_p[0] - 1.0);
+        }
+        if (max_pdiff > 1e-6) {
+            std::fprintf(stderr, "  spec selftest FAIL case=%s max|p_gpu-p_cpu|=%.3g\n", c.name, max_pdiff);
+            ok = false; break;
+        }
+        // q_max = max probability in truncated dist.
+        double cpu_maxp = 0.0;
+        for (float p : qcpu.p) cpu_maxp = std::max(cpu_maxp, (double)p);
+        if (std::fabs((double)g_qmax - cpu_maxp) > 1e-6) {
+            std::fprintf(stderr, "  spec selftest FAIL case=%s q_max gpu=%.7g cpu=%.7g\n",
+                         c.name, (double)g_qmax, cpu_maxp);
+            ok = false; break;
+        }
+        const bool exact_ids = !(c.kind == 1 || c.kind == 2 || c.kind == 3);
+        if (exact_ids) {
+            int32_t cpu_draft = sample_with_u(qcpu, uni[0]);
+            if (g_draft != cpu_draft) {
+                std::fprintf(stderr, "  spec selftest FAIL case=%s greedy/sample mismatch gpu=%d cpu=%d\n",
+                             c.name, g_draft, cpu_draft);
+                ok = false; break;
+            }
+            float cpu_qd = dist_lookup(qcpu, g_draft);
+            if (std::fabs((double)g_qd - (double)cpu_qd) > 1e-6) {
+                std::fprintf(stderr, "  spec selftest FAIL case=%s q_d gpu=%.7g cpu=%.7g\n",
+                             c.name, (double)g_qd, (double)cpu_qd);
+                ok = false; break;
+            }
+        } else if (g_draft < 0 || g_draft >= V) {
+            fail(c, "gpu draft id out of vocab"); ok = false; break;
+        }
+        if (c.kind == 6) {
+            // Greedy temp<=0 one-hot must match the CPU argmax winner exactly.
+            int32_t cpu_draft = smp.dist(ref_raw.data(), V, empty_recent).ids[0];
+            if (g_draft != cpu_draft) {
+                std::fprintf(stderr, "  spec selftest FAIL greedy mismatch gpu=%d cpu=%d\n", g_draft, cpu_draft);
+                ok = false; break;
+            }
+        }
+
+        // Verify (m=1) + bonus compare. Target rows use the same mask snapshot
+        // semantics (row0 = first verify snapshot, row1 = bonus snapshot).
+        std::vector<float> tgt_raw0 = gen_row(V, c, 1);
+        std::vector<float> tgt_raw1 = gen_row(V, c, 2);
+        std::vector<float> tgt_all((size_t)2 * V);
+        std::memcpy(tgt_all.data(), tgt_raw0.data(), (size_t)V * 4ull);
+        std::memcpy(tgt_all.data() + V, tgt_raw1.data(), (size_t)V * 4ull);
+        // CPU p0/p1
+        std::vector<float> ref0((size_t)V), ref1((size_t)V);
+        {
+            if (!softcap_ref(tgt_raw0, 1, V, c.softcap, ref0)) { ok = false; fail(c, "softcap_ref p0"); break; }
+            if (!softcap_ref(tgt_raw1, 1, V, c.softcap, ref1)) { ok = false; fail(c, "softcap_ref p1"); break; }
+            if (c.use_mask) { apply_mask_ref(ref0, mbits, V); apply_mask_ref(ref1, mbits, V); }
+            else {
+                const float ninf = -std::numeric_limits<float>::infinity();
+                for (int i = 0; i < V; ++i) {
+                    if (std::isnan(ref0[(size_t)i])) ref0[(size_t)i] = ninf;
+                    if (std::isnan(ref1[(size_t)i])) ref1[(size_t)i] = ninf;
+                }
+            }
+        }
+        SampleDist p0cpu = smp.dist(ref0.data(), V, empty_recent);
+        SampleDist p1cpu = smp.dist(ref1.data(), V, empty_recent);
+
+        // Upload 2 target raw rows + masks (same mask snapshot), drafts=GPU id.
+        ctx->upload(b_logits, tgt_all.data(), (uint64_t)2 * V * 4ull, 0);
+        if (c.use_mask) {
+            std::vector<uint32_t> m2(mbits);
+            m2.insert(m2.end(), mbits.begin(), mbits.end());
+            ctx->upload(b_gram_mask, m2.data(), (uint64_t)2 * mwords * 4ull, 0);
+        }
+        int32_t did = g_draft;
+        ctx->upload(b_spec_in, &did, 4ull, 0);
+        {
+            Cmd cmd(*ctx);
+            const float sc = (c.softcap && cfg.softcap > 0.0f) ? cfg.softcap : 0.0f;
+            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
+                                    (uint32_t)V, 2u, (uint32_t)c.top_k, sc, c.use_mask, mwords, 0u, 0u, Ls);
+            spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
+                                 1u, 1u, (uint32_t)c.top_k, temp, c.top_p, c.min_p, 1u, 0u, Ls);
+            cmd.submit_wait();
+        }
+        ctx->download(b_spec_out, outw + 48, 16ull, 48ull * 4ull);
+        int32_t g_acc = (int32_t)outw[48];
+        int32_t g_bonus = (int32_t)outw[49];
+        if (g_acc < 0 || g_acc > 1 || g_bonus < 0 || g_bonus >= V) {
+            fail(c, "verify out of range"); ok = false; break;
+        }
+        if (exact_ids) {
+            double cursor_u = 1.0;
+            float pd = dist_lookup(p0cpu, did);
+            float qd = dist_lookup(qcpu, did);
+            bool accept;
+            if (pd <= 0.0f) accept = false;
+            else if (pd >= qd) accept = true;
+            else { accept = (uni[(int)cursor_u] < (double)pd / (double)qd); cursor_u += 1.0; }
+            int32_t cpu_bonus;
+            int32_t cpu_acc;
+            if (accept) {
+                cpu_acc = 1;
+                cpu_bonus = sample_with_u(p1cpu, uni[(int)cursor_u]);
+            } else {
+                cpu_acc = 0;
+                cpu_bonus = sample_residual_u(p0cpu, qcpu, uni[(int)cursor_u]);
+            }
+            if (g_acc != cpu_acc || g_bonus != cpu_bonus) {
+                std::fprintf(stderr, "  spec selftest FAIL case=%s verify gpu=(%d,%d) cpu=(%d,%d)\n",
+                             c.name, g_acc, g_bonus, cpu_acc, cpu_bonus);
+                ok = false; break;
+            }
+        }
+        tested++;
+    }
+
+    // Full-vocab V=262144 coverage (one row, fused softcap + candidate extraction).
+    if (ok && Vfull > Vsmall) {
+        const int V = Vfull;
+        Case c{"full-vocab", 50, 0.95f, 0.05f, true, false, 0, 4242u};
+        std::vector<float> raw((size_t)V);
+        for (int i = 0; i < V; ++i)
+            raw[(size_t)i] = std::sin((float)(i % 4099) * 0.017f) * 4.0f + std::cos((float)(i % 733) * 0.031f) * 2.0f;
+        raw[12345] = 9.0f;
+        raw[200000] = 8.5f;
+        std::vector<float> ref_raw;
+        if (!softcap_ref(raw, 1, V, c.softcap, ref_raw)) return false;
+        {
+            const float ninf = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < V; ++i) if (std::isnan(ref_raw[(size_t)i])) ref_raw[(size_t)i] = ninf;
+        }
+        SampleParams sp{};
+        sp.temp = 0.6f; sp.top_p = 0.95f; sp.top_k = 50; sp.min_p = 0.05f;
+        sp.repeat_penalty = 1.0f; sp.repeat_last_n = 0; sp.seed = 1234;
+        Sampler smp(sp);
+        std::vector<int32_t> empty_recent;
+        SampleDist qcpu = smp.dist(ref_raw.data(), V, empty_recent);
+        ctx->upload(b_logits, raw.data(), (uint64_t)V * 4ull, 0);
+        ctx->upload(b_spec_rng, uni, 4ull * 8ull, 0);
+        {
+            Cmd cmd(*ctx);
+            const float sc = cfg.softcap > 0.0f ? cfg.softcap : 0.0f;
+            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
+                                    (uint32_t)V, 1u, 50u, sc, false, mask_words_full, 0u, 0u, Lf);
+            spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
+                                 0u, 1u, 50u, 0.6f, 0.95f, 0.05f, 0u, 0u, Lf);
+            cmd.submit_wait();
+        }
+        uint32_t outw[64];
+        ctx->download(b_spec_out, outw, 12ull, 0);
+        int32_t g_draft = (int32_t)outw[0];
+        float g_qd = 0.0f, g_qmax = 0.0f;
+        std::memcpy(&g_qd, &outw[1], 4);
+        std::memcpy(&g_qmax, &outw[2], 4);
+        uint32_t gqlen = 0;
+        ctx->download(b_spec_stats, &gqlen, 4ull, (uint64_t)(Lf.o_qlen) * 4ull);
+        std::vector<int32_t> ids(512);
+        std::vector<float> ps(512);
+        if (gqlen == 0u || gqlen > 50u) { fail(c, "full qlen"); return false; }
+        ctx->download(b_spec_stats, ids.data(), (uint64_t)gqlen * 4ull, (uint64_t)Lf.o_qids * 4ull);
+        ctx->download(b_spec_stats, ps.data(), (uint64_t)gqlen * 4ull, (uint64_t)Lf.o_qp * 4ull);
+        double maxdiff = 0.0;
+        if (gqlen != qcpu.ids.size()) { fail(c, "full len mismatch"); return false; }
+        std::unordered_map<int32_t, float> gp;
+        for (uint32_t j = 0; j < gqlen; ++j) gp[ids[j]] = ps[j];
+        for (size_t j = 0; j < qcpu.ids.size(); ++j) {
+            auto it = gp.find(qcpu.ids[j]);
+            if (it == gp.end()) { fail(c, "full id missing"); return false; }
+            maxdiff = std::max(maxdiff, std::fabs((double)it->second - (double)qcpu.p[j]));
+        }
+        int32_t cpu_draft = sample_with_u(qcpu, uni[0]);
+        if (maxdiff > 1e-6 || g_draft != cpu_draft) {
+            std::fprintf(stderr, "  spec selftest FAIL full-vocab maxdiff=%.3g gpu_id=%d cpu_id=%d\n",
+                         maxdiff, g_draft, cpu_draft);
+            return false;
+        }
+        (void)g_qd; (void)g_qmax;
+        tested++;
+    }
+    std::fprintf(stderr, "  spec sample selftest rows_tested=%d %s\n", tested, ok ? "PASS" : "FAIL");
+    return ok && tested >= 32;
+}
+
+void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap, bool verify_scalar,
+                          bool defer_softcap) {
     const uint32_t edt = top.embed->ir_dtype;
     if (edt != (uint32_t)DType::Q8_0 && edt != (uint32_t)DType::Q4_AFFINE_G128)
         throw std::runtime_error("lm_head weight must be Q8_0 or Q4_AFFINE_G128");
@@ -5975,8 +6685,15 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
     const uint64_t logits_bytes = (uint64_t)cn * (uint64_t)cfg.vocab * 4ull;
     if (logits_bytes > b_logits.bytes)
         throw std::runtime_error("lm_head_chunk logits buffer too small");
-    // copy hidden rows [start .. start+cn] into b_tmp
-    cmd.copy_buf(src, b_tmp, src_off, 0, copy_bytes);
+    // copy hidden rows [start .. start+cn] into b_tmp. Opt-in
+    // IRIS_GPU_SPEC_SAMPLE=1 only: skip the staging copy when start==0 (all
+    // callers pass b_y / b_draft_out which the quantizer can read directly and
+    // nothing in this routine overwrites src before quantization). With the
+    // flag off the unconditional copy keeps the default command stream
+    // byte-identical to main.
+    const bool elide_copy = gpu_spec_sample && start == 0;
+    if (!elide_copy) cmd.copy_buf(src, b_tmp, src_off, 0, copy_bytes);
+    VkBuf& qsrc = elide_copy ? src : b_tmp;
     if (edt == (uint32_t)DType::Q4_AFFINE_G128) {
         if (!q4_ok) throw std::runtime_error("Q4 lm_head requested but Q4 kernels not ready");
         if ((cfg.hidden % 128) != 0 || (cfg.hidden / 128) > 80)
@@ -5985,7 +6702,7 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
             throw std::runtime_error("Q4 lm_head meta offset exceeds 32-bit word offset");
         PC_QuantQ4 pq{(uint32_t)cn, (uint32_t)cfg.hidden};
         uint32_t groups = (uint32_t)cn * ((uint32_t)cfg.hidden / Q4_GROUP);
-        cmd.dispatch(p_quant_q4_act, {&b_tmp, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
+        cmd.dispatch(p_quant_q4_act, {&qsrc, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
         PC_Q4 pc{(uint32_t)cn, (uint32_t)cfg.hidden, (uint32_t)cfg.vocab, 1.0f,
                  (uint32_t)(top.embed->q4_meta_off / 4), (uint32_t)(top.embed->q4_meta_stride / 4), top.embed->q4_tiled ? 1u : 0u};
         if (top.embed->q4_tiled) {
@@ -6041,7 +6758,7 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
         {
             PC_QuantQ8 pq{(uint32_t)cn, (uint32_t)cfg.hidden};
             uint32_t blocks = (uint32_t)cn * ((uint32_t)cfg.hidden / Q8_BLOCK);
-            cmd.dispatch(p_quant_q8, {&b_tmp, &b_xq}, &pq, sizeof(pq), (blocks + 3u) / 4u, 1, 1);
+            cmd.dispatch(p_quant_q8, {&qsrc, &b_xq}, &pq, sizeof(pq), (blocks + 3u) / 4u, 1, 1);
         }
         if (verify_scalar) {
             PC_Matmul pc{(uint32_t)cn, (uint32_t)cfg.hidden, (uint32_t)cfg.vocab, 1.0f};
@@ -6060,7 +6777,7 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
             q8_gemm(cmd, *top.embed, (uint32_t)cn, (uint32_t)cfg.hidden, (uint32_t)cfg.vocab, b_logits, 1.0f);
         }
     }
-    if (softcap && cfg.softcap > 0.0f) {
+    if (softcap && cfg.softcap > 0.0f && !defer_softcap) {
         const uint64_t n64 = (uint64_t)cn * (uint64_t)cfg.vocab;
         if (n64 > UINT32_MAX)
             throw std::runtime_error("softcap element count exceeds uint32");
@@ -6095,7 +6812,8 @@ std::vector<float> Model::lm_head_rows_from(Cmd& cmd, VkBuf& src, int start, int
     return result;
 }
 
-std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar) {
+std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar,
+                                                      int mask_row0, int mask_words) {
     const uint32_t edt = top.embed->ir_dtype;
     if (edt != (uint32_t)DType::Q8_0 && edt != (uint32_t)DType::Q4_AFFINE_G128)
         throw std::runtime_error("lm_head weight must be Q8_0 or Q4_AFFINE_G128");
@@ -6109,6 +6827,14 @@ std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int 
         throw std::runtime_error("argmax_rows_from source bounds exceeded");
     if (b_argmax.bytes < (uint64_t)std::min<int>(LM_CHUNK, count) * 8ull)
         throw std::runtime_error("argmax_rows_from b_argmax buffer too small");
+    const bool use_mask = (mask_row0 >= 0);
+    if (use_mask) {
+        if (!b_gram_mask.buf) throw std::runtime_error("argmax_rows_from mask requested but b_gram_mask unavailable");
+        if (mask_words != (int)(((uint32_t)cfg.vocab + 31u) / 32u))
+            throw std::runtime_error("argmax_rows_from mask_words mismatch");
+        if (mask_row0 + count > (int)spec_rows)
+            throw std::runtime_error("argmax_rows_from mask_row0 out of range");
+    }
     std::vector<ArgmaxRow> result((size_t)count);
     int done = 0;
     while (done < count) {
@@ -6118,8 +6844,11 @@ std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int 
         lm_head_chunk(cmd, src, start + done, cn, softcap, verify_scalar);
         // row-wise argmax on the GPU: one workgroup per row, exact first-index
         // tie-breaking (matches the CPU strict less-than scan bit-for-bit).
-        PC_Argmax pam{(uint32_t)cn, (uint32_t)cfg.vocab};
-        cmd.dispatch(p_argmax, {&b_logits, &b_argmax}, &pam, sizeof(pam), (uint32_t)cn, 1, 1);
+        PC_Argmax pam{(uint32_t)cn, (uint32_t)cfg.vocab, use_mask ? 1u : 0u,
+                      use_mask ? (uint32_t)mask_words : 0u,
+                      use_mask ? (uint32_t)(mask_row0 + done) : 0u};
+        VkBuf* mask_buf = use_mask ? &b_gram_mask : &b_argmax;
+        cmd.dispatch(p_argmax, {&b_logits, &b_argmax, mask_buf}, &pam, sizeof(pam), (uint32_t)cn, 1, 1);
         cmd.flush();
         // read back only cn * 8 bytes: (u32 index, f32 max value) per row
         uint32_t pairs[(size_t)LM_CHUNK * 2];
@@ -6223,8 +6952,8 @@ bool Model::decode_ring_greedy(int32_t first_tok, int pos0, int kv_slot, int max
         // lm_head row + GPU argmax: identical ops/routing to argmax_rows_from(), kept
         // in this slot's CB so the slot can be submitted with one fence and no flush.
         lm_head_chunk(c, b_y, 0, 1, /*softcap=*/true, /*verify_scalar=*/false);
-        PC_Argmax pam{1u, (uint32_t)cfg.vocab};
-        c.dispatch(p_argmax, {&b_logits, &b_argmax}, &pam, sizeof(pam), 1u, 1u, 1u);
+        PC_Argmax pam{1u, (uint32_t)cfg.vocab, 0u, 0u, 0u};
+        c.dispatch(p_argmax, {&b_logits, &b_argmax, &b_argmax}, &pam, sizeof(pam), 1u, 1u, 1u);
     };
 
     auto submit_slot = [&](int s) {

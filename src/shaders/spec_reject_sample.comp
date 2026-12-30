@@ -1,0 +1,398 @@
+#version 450
+// Opt-in IRIS_GPU_SPEC_SAMPLE=1: exact truncated-softmax distribution builder
+// + draft sampling + Leviathan/Chen speculative rejection sampler.
+//
+// Single workgroup (256 threads). Matches src/sampler.hpp Sampler::dist(),
+// sample_from(), and serve.cpp sample_residual() bit-for-bit within fp32
+// probability tolerance (uses double exp/sums exactly like the CPU code).
+//
+// Candidates arrive from spec_row_stats.comp as (ordered_key, id) pairs and
+// are bitonic-sorted here by (key desc, id asc) == (value desc, id asc).
+// Bindings:
+//   0 = stats uint[] (row state, candidates, q distributions)
+//   1 = out uint[]   (16 rows * 3 words {id, q_d bits, q_max bits} + header at 48)
+//   2 = rng double[] (host-drawn uniform01 words from Sampler::uniform01())
+//   3 = drafts uint[] (verify-mode draft token ids, m entries)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Stats { uint st[]; };
+layout(std430, set = 0, binding = 1) buffer Out { uint outu[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Rng { double uni[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Drafts { uint drafts[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;      // 0 = draft rows, 1 = verify
+    uint rows;      // draft: nmax; verify: m (#draft rows)
+    uint top_k;
+    float temp;
+    float top_p;
+    float min_p;
+    uint rng_start;
+    uint out_row0;
+    uint o_cand;
+    uint o_qids;
+    uint o_qp;
+    uint o_qlen;
+} pc;
+
+const uint KMAX = 512u;
+
+shared uint s_key[KMAX];
+shared uint s_id[KMAX];
+shared float s_p[KMAX];
+shared float s_qv[KMAX];
+shared double s_red[256];
+shared uint s_keep;
+shared uint s_len;
+shared uint s_cursor;
+shared uint s_done;
+shared uint s_acc_total;
+shared uint s_bonus;
+
+// double exp() is not exposed as a builtin by glslc for Vulkan GLSL; implement
+// exp() in double via k*ln2 range reduction + degree-13 Taylor (|r|<=~1.5 ->
+// <1e-9 relative, far below fp32 probability rounding) so softmax normalization
+// matches sampler.hpp's double accumulators.
+double dexp(double x) {
+    if (x > 709.0) return 1.0e308;
+    if (x < -745.0) return 0.0;
+    const double INV_LN2 = 1.4426950408889634;
+    const double LN2_HI = 0.693145751953125;
+    const double LN2_LO = 1.428606765330187e-06;
+    int k = int(floor(float(x * INV_LN2 + 0.5)));
+    double kd = double(k);
+    double r = (x - kd * LN2_HI) - kd * LN2_LO;
+    double p = 1.0 / 6227020800.0;
+    p = p * r + 1.0 / 479001600.0;
+    p = p * r + 1.0 / 39916800.0;
+    p = p * r + 1.0 / 3628800.0;
+    p = p * r + 1.0 / 362880.0;
+    p = p * r + 1.0 / 40320.0;
+    p = p * r + 1.0 / 5040.0;
+    p = p * r + 1.0 / 720.0;
+    p = p * r + 1.0 / 120.0;
+    p = p * r + 1.0 / 24.0;
+    p = p * r + 1.0 / 6.0;
+    p = p * r + 0.5;
+    p = p * r + 1.0;
+    p = p * r + 1.0;
+    int n = (k >= 0) ? k : -k;
+    double base = (k >= 0) ? 2.0 : 0.5;
+    double s = 1.0;
+    while (n > 0) {
+        if ((n & 1) != 0) s *= base;
+        base *= base;
+        n >>= 1;
+    }
+    return p * s;
+}
+
+uint key_to_bits(uint k) {
+    return ((k & 0x80000000u) != 0u) ? (k & 0x7FFFFFFFu) : ~k;
+}
+float key_to_float(uint k) { return uintBitsToFloat(key_to_bits(k)); }
+bool before_key(uint ka, uint ia, uint kb, uint ib) {
+    return (ka > kb) || (ka == kb && ia < ib);
+}
+
+// Build truncated softmax distribution of stats candidate row `row` into
+// s_id[0..s_len-1], s_p[0..s_len-1], in sampler.hpp dist() order.
+void build_dist(uint row, uint lid) {
+    const uint k = pc.top_k;
+    const uint cbase = pc.o_cand + row * (KMAX * 2u);
+    for (uint j = lid; j < KMAX; j += 256u) {
+        if (j < k) {
+            s_key[j] = st[cbase + 2u * j + 0u];
+            s_id[j] = st[cbase + 2u * j + 1u];
+        } else {
+            // key 0 is below every real ordered key (minimum real is -inf
+            // 0x007FFFFF); id 0xFFFFFFFF places sentinels after real ties.
+            s_key[j] = 0u;
+            s_id[j] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+
+    // Bitonic sort 512 entries (descending value, ascending id).
+    for (uint sz = 2u; sz <= KMAX; sz <<= 1u) {
+        for (uint stride = sz >> 1u; stride > 0u; stride >>= 1u) {
+            uint i0 = ((lid & ~(stride - 1u)) << 1u) | (lid & (stride - 1u));
+            uint i1 = i0 | stride;
+            uint ka = s_key[i0], kb = s_key[i1];
+            uint ia = s_id[i0], ib = s_id[i1];
+            bool dir = ((i0 & sz) == 0u);
+            bool a_before_b = before_key(ka, ia, kb, ib);
+            bool do_swap = dir ? !a_before_b : a_before_b;
+            if (do_swap) {
+                s_key[i0] = kb; s_id[i0] = ib;
+                s_key[i1] = ka; s_id[i1] = ia;
+            }
+            barrier();
+        }
+    }
+
+    const float mx = key_to_float(s_key[0]);
+    if (isnan(mx) || isinf(mx)) {
+        if (lid == 0u) {
+            if (mx > 0.0f) {
+                // +inf: count +inf ties at the front of the sorted candidates.
+                uint n_inf = 0u;
+                while (n_inf < k && s_key[n_inf] == 0xFF800000u) ++n_inf;
+                if (!(pc.temp > 0.0f) || isnan(pc.temp) || isinf(pc.temp) || n_inf <= 1u) {
+                    s_len = 1u;
+                    s_p[0] = 1.0f;
+                } else {
+                    s_len = n_inf;
+                    float w = 1.0f / float(n_inf);
+                    for (uint i = 0u; i < n_inf; ++i) s_p[i] = w;
+                }
+            } else {
+                // all -inf (masked): single one-hot over lowest tie index.
+                s_len = 1u;
+                s_p[0] = 1.0f;
+            }
+            s_keep = 0u;
+        }
+        barrier();
+        return;
+    }
+
+    // Stage 1: probs[i] = (float)exp((double)(val_i - mx)); s = double sum;
+    //          probs[i] = (float)(probs[i] / s)   -- exact sampler.hpp order.
+    double local_sum = 0.0;
+    for (uint i = lid; i < k; i += 256u) {
+        float val = key_to_float(s_key[i]);
+        float diff = val - mx;
+        double e = dexp(double(diff));
+        s_p[i] = float(e);
+        local_sum += e;
+    }
+    s_red[lid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) s_red[lid] += s_red[lid + stride];
+        barrier();
+    }
+    double sum1 = s_red[0];
+    for (uint i = lid; i < k; i += 256u) s_p[i] = float(double(s_p[i]) / sum1);
+    barrier();
+
+    if (lid == 0u) {
+        uint keep = k;
+        if (pc.top_p > 0.0f && pc.top_p < 1.0f) {
+            float cum = 0.0f;
+            for (uint i = 0u; i < k; ++i) {
+                cum += s_p[i];
+                keep = i + 1u;
+                if (cum >= pc.top_p) break;
+            }
+        }
+        if (pc.min_p > 0.0f) {
+            float thr = pc.min_p * s_p[0];
+            uint keep2 = keep;
+            for (uint i = 0u; i < keep; ++i) {
+                if (s_p[i] < thr) { keep2 = i; break; }
+            }
+            if (keep2 < 1u) keep2 = 1u;
+            keep = keep2;
+        }
+        if (!(pc.temp > 0.0f) || isnan(pc.temp) || isinf(pc.temp) || keep == 1u) {
+            s_keep = 0u;
+            s_len = 1u;
+            s_p[0] = 1.0f;
+        } else {
+            s_keep = keep;
+            s_len = keep;
+        }
+    }
+    barrier();
+
+    if (s_keep != 0u) {
+        uint keep = s_keep;
+        double local2 = 0.0;
+        for (uint i = lid; i < keep; i += 256u) {
+            float val = key_to_float(s_key[i]);
+            float arg = (val - mx) / pc.temp;
+            double e = dexp(double(arg));
+            s_p[i] = float(e);
+            local2 += e;
+        }
+        s_red[lid] = local2;
+        barrier();
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (lid < stride) s_red[lid] += s_red[lid + stride];
+            barrier();
+        }
+        double sum2 = s_red[0];
+        for (uint i = lid; i < keep; i += 256u) s_p[i] = float(double(s_p[i]) / sum2);
+        barrier();
+    }
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // ---------------- draft rows ----------------
+        for (uint r = 0u; r < pc.rows; ++r) {
+            build_dist(r, lid);
+            const uint len = s_len;
+            const uint qrow = pc.out_row0 + r;
+            const uint qbids = pc.o_qids + qrow * KMAX;
+            const uint qbp = pc.o_qp + qrow * KMAX;
+            for (uint j = lid; j < len; j += 256u) {
+                st[qbids + j] = s_id[j];
+                st[qbp + j] = floatBitsToUint(s_p[j]);
+            }
+            if (lid == 0u) {
+                st[pc.o_qlen + qrow] = len;
+                double u = uni[pc.rng_start + r];
+                double acc = 0.0;
+                uint chosen = len - 1u;
+                for (uint i = 0u; i < len; ++i) {
+                    acc += double(s_p[i]);
+                    if (u < acc) { chosen = i; break; }
+                }
+                uint ob = (pc.out_row0 + r) * 3u;
+                outu[ob + 0u] = s_id[chosen];
+                outu[ob + 1u] = floatBitsToUint(s_p[chosen]);
+                outu[ob + 2u] = floatBitsToUint(s_p[0]); // q_max (top prob)
+            }
+            barrier();
+        }
+        return;
+    }
+
+    // ---------------- verify mode ----------------
+    if (lid == 0u) {
+        s_cursor = pc.rng_start;
+        s_done = 0u;
+        s_acc_total = 0u;
+        s_bonus = 0u;
+    }
+    barrier();
+
+    const uint m = pc.rows;
+    uint accepted = 0u;
+    bool finished = false;
+    for (uint i = 0u; i < m && !finished; ++i) {
+        build_dist(i, lid);
+        const uint len = s_len;
+        if (lid == 0u) {
+            uint d = drafts[i];
+            float pd = 0.0f;
+            for (uint j = 0u; j < len; ++j) {
+                if (s_id[j] == d) { pd = s_p[j]; break; }
+            }
+            uint qlen = st[pc.o_qlen + i];
+            uint qbids = pc.o_qids + i * KMAX;
+            uint qbp = pc.o_qp + i * KMAX;
+            float qd = 0.0f;
+            for (uint j = 0u; j < qlen; ++j) {
+                if (st[qbids + j] == d) { qd = uintBitsToFloat(st[qbp + j]); break; }
+            }
+            bool accept;
+            if (pd <= 0.0f) {
+                accept = false;
+            } else if (pd >= qd) {
+                accept = true;
+            } else {
+                double u = uni[s_cursor];
+                ++s_cursor;
+                accept = (u < double(pd) / double(qd));
+            }
+            if (accept) {
+                s_acc_total = i + 1u;
+            } else {
+                // residual = normalize(max(0, p - q))
+                s_acc_total = i;
+                // signal reject for the parallel q lookup below
+                s_done = 1u;
+            }
+        }
+        barrier();
+        if (s_done != 0u) {
+            // Parallel q lookup for every p-support id.
+            uint qlen = st[pc.o_qlen + i];
+            uint qbids = pc.o_qids + i * KMAX;
+            uint qbp = pc.o_qp + i * KMAX;
+            for (uint j = lid; j < len; j += 256u) {
+                uint id = s_id[j];
+                float qv = 0.0f;
+                for (uint q = 0u; q < qlen; ++q) {
+                    if (st[qbids + q] == id) { qv = uintBitsToFloat(st[qbp + q]); break; }
+                }
+                s_qv[j] = qv;
+            }
+            barrier();
+            if (lid == 0u) {
+                double norm = 0.0;
+                uint last_pos = 0xFFFFFFFFu;
+                for (uint j = 0u; j < len; ++j) {
+                    float w = s_p[j] - s_qv[j];
+                    if (w > 0.0f) { norm += double(w); last_pos = j; }
+                }
+                double u = uni[s_cursor];
+                ++s_cursor;
+                uint chosen = 0u;
+                if (last_pos == 0xFFFFFFFFu || norm <= 0.0) {
+                    // Empty residual / zero norm: fall back to sampling p itself.
+                    double acc = 0.0;
+                    uint idx = len - 1u;
+                    for (uint j = 0u; j < len; ++j) {
+                        acc += double(s_p[j]);
+                        if (u < acc) { idx = j; break; }
+                    }
+                    chosen = s_id[idx];
+                } else {
+                    double acc = 0.0;
+                    uint idx = s_id[last_pos];
+                    for (uint j = 0u; j < len; ++j) {
+                        float w = s_p[j] - s_qv[j];
+                        if (w > 0.0f) {
+                            float wn = float(double(w) / norm);
+                            acc += double(wn);
+                            idx = s_id[j];
+                            if (u < acc) { idx = s_id[j]; break; }
+                        }
+                    }
+                    chosen = idx;
+                }
+                s_bonus = chosen;
+            }
+            barrier();
+            accepted = s_acc_total;
+            finished = true;
+            break;
+        }
+        accepted = s_acc_total;
+        barrier();
+    }
+
+    if (!finished) {
+        // All m drafts accepted: bonus sample from p_m (stats row m).
+        build_dist(m, lid);
+        if (lid == 0u) {
+            const uint len = s_len;
+            double u = uni[s_cursor];
+            ++s_cursor;
+            double acc = 0.0;
+            uint chosen = len - 1u;
+            for (uint j = 0u; j < len; ++j) {
+                acc += double(s_p[j]);
+                if (u < acc) { chosen = j; break; }
+            }
+            s_bonus = s_id[chosen];
+            s_acc_total = m;
+        }
+        barrier();
+        accepted = s_acc_total;
+    }
+
+    if (lid == 0u) {
+        outu[48] = accepted;
+        outu[49] = s_bonus;
+        outu[50] = 0u; // boundary_flag: computed on CPU from grammar snapshots
+        outu[51] = 0u;
+    }
+}
