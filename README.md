@@ -27,7 +27,8 @@ Baseline: `llama.cpp` Vulkan/RADV running `UD-Q4_K_XL` (commit `9c003a9`).
 | **HTTP Sampled Prose (`R1+R3+R4+R5+R6`)** (`q4mix-s2`, `temp=0.6`, DFlash) | — | **`39.51 t/s`** | **`+55.9%`** vs `25.35 t/s` (`102.35 → 69.21 ms/cyc`, `τ=2.74`) |
 | **HTTP Sampled 4k Context (`R3+R4+R6`)** (`q4mix-s2`, `P=4060`, `temp=0.6`) | — | **`44.17 t/s`** | **`+52.6%`** vs `28.94 t/s` (`122.38 → 80.61 ms/cyc`, `τ=4.29`; `R1`: `77.79 ms/cyc`) |
 | **HTTP Greedy Code** (`iris-serve`, `temp=0.0`, DFlash) | — | **`55.75 t/s`** | `tau=4.197`, `accept=79.9%` (`q4mix-s2` `R1+R3+R4+R5+R6`: `40.78 → 43.59 t/s`, `+6.9%` on `τ=2.93`) |
-| **HTTP `json_schema`** (`iris-serve`, `temp=0.6`, warm KV, grammar) | `20.24 t/s` med | **`34.15 t/s`** | **`1.69×`**, `0` retries, `tau=3.722` |
+| **HTTP `json_schema` (Email Triage, `R1+R3+R4+R5+R6`)** (`q4mix-s2`, `temp=0.6`, DFlash) | `20.24 t/s` med | **`52.59 t/s`** | **`+48.8%`** vs `35.34 t/s` short (~330 tok); **`35.90–37.42 t/s`** @ 5.4k tok (`1,403–1,433 t/s` cold prefill, `664 ms` fuzzy hit) |
+| **HTTP `json_schema` (Warm KV, pre-R1..R6)** (`iris-serve`, `temp=0.6`, grammar) | `20.24 t/s` med | **`34.15 t/s`** | **`1.69×`**, `0` retries, `tau=3.722` |
 | **Continuous Microbatch** (`IRIS_SERVE_MICROBATCH=1`, `B=4`) | — | **`53.00 t/s`** | `2.42×` aggregate vs `B=1` |
 
 On an 18-case real-schema structured output & tool-calling evaluation, `iris-serve` (`nemotron-q4mix-s2.iris` + lossless sampled DFlash + `json_schema`) scored **18/18** (`0` leaks, `0` errors) vs `llama-server` (`10/10` JSON, `7/10` role, `7/8` amount).
@@ -106,7 +107,13 @@ Note: run from the repo root so the default relative draft path `models/iris/dfl
 IRIS_SERVE_DFLASH=1 \
 IRIS_DFLASH_SAMPLED=1 \
 IRIS_SERVE_PREFIX_SLOTS=4 \
+IRIS_SERVE_FUZZY_PREFIX=1 \
 IRIS_SERVE_JSON_GRAMMAR=1 \
+IRIS_LOGITS_CACHED=1 \
+IRIS_GPU_SPEC_SAMPLE=1 \
+IRIS_FUSE_VERIFY_GATE_UP=1 \
+IRIS_BATCH_VERIFY_ATTN=1 \
+IRIS_DFLASH_ADAPTIVE_NMAX=1 \
 ./build/iris-serve \
   --model models/iris/nemotron-q4mix-s2.iris \
   --tokenizer /path/to/tokenizer.json \
