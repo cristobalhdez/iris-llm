@@ -9,7 +9,7 @@ layout(std430, binding = 0) readonly buffer PO { vec4 po4[]; };
 layout(std430, binding = 1) readonly buffer PML { vec2 pml[]; };
 layout(std430, binding = 2) writeonly buffer OUT { vec4 o4[]; };
 layout(push_constant) uniform PC {
-    uint splits_max; uint NH; uint D; uint pos0; uint seq_kv; uint sliding; uint T;
+    uint splits_max; uint NH; uint D; uint pos0; uint seq_kv; uint sliding; uint T; uint max_splits;
 } pc;
 
 void main() {
@@ -21,7 +21,8 @@ void main() {
     if (pc.sliding != 0u && pos_t + 1u > pc.sliding) lo = pos_t + 1u - pc.sliding;
     uint end = min(pos_t + 1u, pc.seq_kv);
     uint len = (end > lo) ? (end - lo) : 0u;
-    uint splits = min(64u, max(1u, (len + 31u) / 32u));
+    uint msp = (pc.max_splits != 0u) ? pc.max_splits : 64u;
+    uint splits = min(msp, max(1u, (len + 31u) / 32u));
     if (len > 0u && splits > len) splits = len;
     uint tid = gl_LocalInvocationID.x;
     uint d4 = pc.D >> 2u;

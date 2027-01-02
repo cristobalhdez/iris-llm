@@ -2933,6 +2933,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         // every legacy path is byte-for-byte unchanged.
         const bool adaptive_nmax = env_on_greedy("IRIS_DFLASH_ADAPTIVE_NMAX");
         iris_dflash_adaptive::ConfThresholds conf_th{};
+        iris_dflash_adaptive::ConfThresholds greedy_conf_th{};
         if (adaptive_nmax) {
             if (const char* e = std::getenv("IRIS_DFLASH_CONF_MIN")) {
                 if (!iris_dflash_adaptive::parse_conf_thresholds(e, conf_th)) {
@@ -2942,6 +2943,18 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
                                  "using defaults 0.20,0.08,0.12\n", e);
                     std::fflush(stderr);
                     conf_th = iris_dflash_adaptive::ConfThresholds{};
+                }
+            }
+            greedy_conf_th = conf_th;
+            if (const char* eg = std::getenv("IRIS_DFLASH_GREEDY_CONF_MIN")) {
+                if (eg[0] != '\0' && !iris_dflash_adaptive::parse_conf_thresholds(eg, greedy_conf_th)) {
+                    std::fprintf(stderr,
+                                 "WARN: IRIS_DFLASH_GREEDY_CONF_MIN='%s' invalid "
+                                 "(want theta_step,theta_chain,theta_bail in (0,1]); "
+                                 "falling back to IRIS_DFLASH_CONF_MIN (%.2f,%.2f,%.2f)\n",
+                                 eg, conf_th.theta_step, conf_th.theta_chain, conf_th.theta_bail);
+                    std::fflush(stderr);
+                    greedy_conf_th = conf_th;
                 }
             }
         }
@@ -3359,7 +3372,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
                 if (fast_cycle) {
                     auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1, nmax_use, false, false, -1, 0, gpu_adaptive_greedy);
                     if (gpu_adaptive_greedy) {
-                        iris_dflash_adaptive::GateStepper gate(conf_th);
+                        iris_dflash_adaptive::GateStepper gate(greedy_conf_th);
                         for (size_t r = 0; r < dam.size(); ++r) {
                             const float conf = iris_dflash_adaptive::margin_to_conf(dam[r].margin);
                             if (r == 0) conf0 = conf;
@@ -3371,7 +3384,7 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
                     }
                 } else {
                     auto dlog = model.lm_head_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
-                    iris_dflash_adaptive::GateStepper gate(conf_th);
+                    iris_dflash_adaptive::GateStepper gate(greedy_conf_th);
                     for (int r = 0; r < nmax_use; ++r) {
                         if (use_grammar) maybe_mask(&dlog[(size_t)r * model.cfg.vocab], &gsnaps.back());
                         int32_t dr;

@@ -28,7 +28,8 @@ struct PC_AttnValue { uint32_t T, NH, NKV, D, seq_kv, pos0, sliding; uint32_t kv
 struct PC_DecAttn { uint32_t pos0, seq_kv, sliding, splits, NKV, NH; float scale; uint32_t q_t; uint32_t kv_row_off; };
 struct PC_DecCombine { uint32_t splits, NH, D, out_t; };
 struct PC_DecAttnTbatch { uint32_t pos0, seq_kv, sliding, splits_max, NKV, NH, T; float scale; uint32_t kv_row_off; };
-struct PC_DecCombineTbatch { uint32_t splits_max, NH, D, pos0, seq_kv, sliding, T; };
+struct PC_DecAttnTbatchV2 { uint32_t pos0, seq_kv, sliding, splits_max, NKV, NH, T; float scale; uint32_t kv_row_off, max_splits; };
+struct PC_DecCombineTbatch { uint32_t splits_max, NH, D, pos0, seq_kv, sliding, T, max_splits; };
 struct PC_FA2 { uint32_t T, seq_kv, pos0, sliding, ntiles, score_stride; float scale; uint32_t kv_row_off; };
 struct PC_FA2Online { uint32_t T, seq_kv, pos0, sliding, ntiles; float scale; uint32_t kv_row_off; };
 struct PC_Gelu { uint32_t n; };
@@ -2328,7 +2329,7 @@ static bool selftest_decode_attn_tbatch(VkCtx& ctx, Pipeline& p256b, Pipeline& p
             PC_DecAttnTbatch pdb{pos0, seq, sliding, splits_max, NKV, NH, T, 1.0f, 0u};
             cmd.dispatch(pdab, {&bq, &bk, &bv, &bpo_b, &bpml_b}, &pdb, sizeof(pdb),
                          splits_max * NKV, nchunks, 1u);
-            PC_DecCombineTbatch pcb{splits_max, NH, (uint32_t)D, pos0, seq, sliding, T};
+            PC_DecCombineTbatch pcb{splits_max, NH, (uint32_t)D, pos0, seq, sliding, T, 64u};
             cmd.dispatch(pcomb_b, {&bpo_b, &bpml_b, &bo_b}, &pcb, sizeof(pcb), NH, T, 1u);
             cmd.submit_wait();
         }
@@ -2368,6 +2369,166 @@ static bool selftest_decode_attn_tbatch(VkCtx& ctx, Pipeline& p256b, Pipeline& p
     ok = run_case(256, 5u, 30u, 512u, 30u) && ok;    // seq clamp: tokens past seq
     ok = run_case(256, 3u, 10u, 5u, 6u) && ok;       // empty klen for every token (legacy empty partials)
     ok = run_case(512, 3u, 10u, 5u, 6u) && ok;
+    return ok;
+}
+
+static bool selftest_decode_attn_tbatch_d512_v2(VkCtx& ctx, Pipeline& p512v2, Pipeline& pcomb_b,
+                                                Pipeline& p512, Pipeline& pcomb) {
+    auto run_case = [&](uint32_t T, uint32_t pos0, uint32_t sliding, uint32_t max_splits,
+                        uint32_t seq_override = 0u, bool also_cmp64 = false) -> bool {
+        const uint32_t D = 512u, NKV = 2u, NH = 8u;
+        const uint32_t seq = (seq_override != 0u) ? seq_override : (pos0 + T);
+        std::vector<float> Q((size_t)T * NH * D);
+        for (uint32_t t = 0u; t < T; ++t)
+            for (uint32_t h = 0u; h < NH; ++h)
+                for (uint32_t d = 0u; d < D; ++d)
+                    Q[((size_t)t * NH + h) * D + d] =
+                        std::sin((float)(h * D + d) * 0.017f + 0.3f + 0.11f * (float)t) * 0.5f;
+        std::vector<uint16_t> Kh((size_t)seq * NKV * D), Vh((size_t)seq * NKV * D);
+        for (size_t i = 0; i < Kh.size(); ++i) {
+            float ramp = 1.0f + 0.05f * (float)(i / 512u);
+            Kh[i] = f32_to_fp16(std::sin((float)i * 0.011f + 0.7f) * 0.4f * ramp);
+            Vh[i] = f32_to_fp16(std::cos((float)i * 0.013f - 0.2f) * 0.3f);
+        }
+        std::vector<uint32_t> sp_same(T), sp64(T);
+        uint32_t splits_max = 1u;
+        for (uint32_t t = 0u; t < T; ++t) {
+            uint32_t pos_t = pos0 + t;
+            uint32_t lo = (sliding != 0u && pos_t + 1u > sliding) ? (pos_t + 1u - sliding) : 0u;
+            uint32_t end = std::min<uint32_t>(pos_t + 1u, seq);
+            uint32_t len = (end > lo) ? (end - lo) : 0u;
+            uint32_t s_m = std::min<uint32_t>(max_splits, std::max<uint32_t>(1u, (len + 31u) / 32u));
+            if (len > 0u && s_m > len) s_m = len;
+            sp_same[t] = s_m;
+            if (s_m > splits_max) splits_max = s_m;
+            uint32_t s_64 = std::min<uint32_t>(64u, std::max<uint32_t>(1u, (len + 31u) / 32u));
+            if (len > 0u && s_64 > len) s_64 = len;
+            sp64[t] = s_64;
+        }
+        VkBuf bq = ctx.create_buffer(Q.size() * 4, true);
+        VkBuf bk = ctx.create_buffer(Kh.size() * 2, true);
+        VkBuf bv = ctx.create_buffer(Vh.size() * 2, true);
+        VkBuf bpo_leg = ctx.create_buffer((size_t)64 * NH * D * 4, true);
+        VkBuf bpml_leg = ctx.create_buffer((size_t)64 * NH * 2 * 4, true);
+        VkBuf bo_leg = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        VkBuf bo_64 = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        VkBuf bpo_b = ctx.create_buffer((size_t)T * splits_max * NH * D * 4, true);
+        VkBuf bpml_b = ctx.create_buffer((size_t)T * splits_max * NH * 2 * 4, true);
+        VkBuf bo_b = ctx.create_buffer((size_t)T * NH * D * 4, true);
+        ctx.upload(bq, Q.data(), Q.size() * 4);
+        ctx.upload(bk, Kh.data(), Kh.size() * 2);
+        ctx.upload(bv, Vh.data(), Vh.size() * 2);
+        {
+            Cmd cmd(ctx);
+            for (uint32_t t = 0u; t < T; ++t) {
+                PC_DecAttn pd{pos0 + t, seq, sliding, sp_same[t], NKV, NH, 1.0f, t, 0u};
+                cmd.dispatch(p512, {&bq, &bk, &bv, &bpo_leg, &bpml_leg}, &pd, sizeof(pd), sp_same[t] * NKV, 1u, 1u);
+                PC_DecCombine pc{sp_same[t], NH, D, t};
+                cmd.dispatch(pcomb, {&bpo_leg, &bpml_leg, &bo_leg}, &pc, sizeof(pc), NH, 1u, 1u);
+            }
+            if (also_cmp64) {
+                for (uint32_t t = 0u; t < T; ++t) {
+                    PC_DecAttn pd{pos0 + t, seq, sliding, sp64[t], NKV, NH, 1.0f, t, 0u};
+                    cmd.dispatch(p512, {&bq, &bk, &bv, &bpo_leg, &bpml_leg}, &pd, sizeof(pd), sp64[t] * NKV, 1u, 1u);
+                    PC_DecCombine pc{sp64[t], NH, D, t};
+                    cmd.dispatch(pcomb, {&bpo_leg, &bpml_leg, &bo_64}, &pc, sizeof(pc), NH, 1u, 1u);
+                }
+            }
+            PC_DecAttnTbatchV2 pdb{pos0, seq, sliding, splits_max, NKV, NH, T, 1.0f, 0u, max_splits};
+            cmd.dispatch(p512v2, {&bq, &bk, &bv, &bpo_b, &bpml_b}, &pdb, sizeof(pdb),
+                         splits_max * NKV, 1u, 1u);
+            PC_DecCombineTbatch pcb{splits_max, NH, D, pos0, seq, sliding, T, max_splits};
+            cmd.dispatch(pcomb_b, {&bpo_b, &bpml_b, &bo_b}, &pcb, sizeof(pcb), NH, T, 1u);
+            cmd.submit_wait();
+        }
+        std::vector<float> g1(Q.size()), g2(Q.size()), g64(Q.size());
+        ctx.download(bo_leg, g1.data(), g1.size() * 4);
+        ctx.download(bo_b, g2.data(), g2.size() * 4);
+        if (also_cmp64) ctx.download(bo_64, g64.data(), g64.size() * 4);
+        size_t bitdiff = 0;
+        float maxerr = 0.0f, err64 = 0.0f;
+        bool has_nan = false;
+        for (size_t i = 0; i < g1.size(); ++i) {
+            if (!std::isfinite(g1[i]) || !std::isfinite(g2[i])) has_nan = true;
+            uint32_t a, b;
+            std::memcpy(&a, &g1[i], 4);
+            std::memcpy(&b, &g2[i], 4);
+            if (a != b) {
+                ++bitdiff;
+                float e = std::fabs(g1[i] - g2[i]);
+                if (e > maxerr) maxerr = e;
+            }
+            if (also_cmp64) {
+                float e64 = std::fabs(g64[i] - g2[i]);
+                if (e64 > err64) err64 = e64;
+            }
+        }
+        bool ok = !has_nan && bitdiff == 0 && (!also_cmp64 || err64 <= 2e-4f);
+        std::fprintf(stderr,
+                     "  decode_attn_tbatch_d512_v2 selftest (T=%u pos0=%u msp=%u seq=%u): %s (bitdiff=%zu/%zu err64=%g)\n",
+                     T, pos0, max_splits, seq, ok ? "PASS" : "FAIL", bitdiff, g1.size(), err64);
+        ctx.destroy_buffer(bq); ctx.destroy_buffer(bk); ctx.destroy_buffer(bv);
+        ctx.destroy_buffer(bpo_leg); ctx.destroy_buffer(bpml_leg); ctx.destroy_buffer(bo_leg);
+        ctx.destroy_buffer(bo_64); ctx.destroy_buffer(bpo_b); ctx.destroy_buffer(bpml_b); ctx.destroy_buffer(bo_b);
+        return ok;
+    };
+    bool ok = run_case(2u, 63u, 0u, 64u);
+    ok = run_case(5u, 62u, 0u, 64u) && ok;
+    ok = run_case(7u, 510u, 0u, 64u) && ok;
+    ok = run_case(8u, 1020u, 0u, 64u) && ok;
+    ok = run_case(5u, 62u, 0u, 16u, 0u, true) && ok;
+    ok = run_case(8u, 1020u, 0u, 16u, 0u, true) && ok;
+    ok = run_case(5u, 30u, 0u, 16u, 30u, false) && ok;  // seq clamp
+    ok = run_case(3u, 10u, 5u, 16u, 6u, false) && ok;   // empty klen
+    return ok;
+}
+
+static bool selftest_silu_mul_quant_q4(VkCtx& ctx, Pipeline& pquant_q4, Pipeline& psilu_q4) {
+    struct Case { uint32_t T; uint32_t IN; };
+    const Case cases[] = {{1u, 256u}, {5u, 5120u}, {8u, 5120u}};
+    bool ok = true;
+    for (const Case& c : cases) {
+        const size_t n = (size_t)c.T * c.IN;
+        const size_t ng = n / Q4_GROUP;
+        std::vector<float> a(n), b(n), y_cpu(n);
+        for (size_t i = 0; i < n; ++i) {
+            a[i] = std::sin((float)i * 0.013f) * 2.5f + (float)((int)(i % 9) - 4) * 0.17f;
+            b[i] = std::cos((float)i * 0.019f) * 1.9f - 0.15f;
+            y_cpu[i] = (a[i] / (1.0f + std::exp(-a[i]))) * b[i];
+        }
+        VkBuf ba = ctx.create_buffer(n * 4, true);
+        VkBuf bb = ctx.create_buffer(n * 4, true);
+        VkBuf by = ctx.create_buffer(n * 4, true);
+        VkBuf bqd_ref = ctx.create_buffer(n, true);
+        VkBuf bqm_ref = ctx.create_buffer(ng * 4, true);
+        VkBuf bqd_f = ctx.create_buffer(n, true);
+        VkBuf bqm_f = ctx.create_buffer(ng * 4, true);
+        ctx.upload(ba, a.data(), n * 4);
+        ctx.upload(bb, b.data(), n * 4);
+        ctx.upload(by, y_cpu.data(), n * 4);
+        {
+            Cmd cmd(ctx);
+            PC_QuantQ4 pq{c.T, c.IN};
+            cmd.dispatch(pquant_q4, {&by, &bqd_ref, &bqm_ref}, &pq, sizeof(pq), (uint32_t)ng, 1, 1);
+            cmd.dispatch(psilu_q4, {&ba, &bb, &bqd_f, &bqm_f}, &pq, sizeof(pq), (uint32_t)ng, 1, 1);
+            cmd.submit_wait();
+        }
+        std::vector<uint32_t> qd_ref(n / 4), qd_f(n / 4), qm_ref(ng), qm_f(ng);
+        ctx.download(bqd_ref, qd_ref.data(), n);
+        ctx.download(bqd_f, qd_f.data(), n);
+        ctx.download(bqm_ref, qm_ref.data(), ng * 4);
+        ctx.download(bqm_f, qm_f.data(), ng * 4);
+        int bad_d = 0, bad_m = 0;
+        for (size_t i = 0; i < qd_ref.size(); ++i) if (qd_ref[i] != qd_f[i]) ++bad_d;
+        for (size_t i = 0; i < qm_ref.size(); ++i) if (qm_ref[i] != qm_f[i]) ++bad_m;
+        bool cok = (bad_d == 0 && bad_m == 0);
+        std::fprintf(stderr, "  silu_mul_quant_q4 selftest (T=%u IN=%u): %s (qd=%d qm=%d)\n",
+                     c.T, c.IN, cok ? "PASS" : "FAIL", bad_d, bad_m);
+        ok = ok && cok;
+        ctx.destroy_buffer(ba); ctx.destroy_buffer(bb); ctx.destroy_buffer(by);
+        ctx.destroy_buffer(bqd_ref); ctx.destroy_buffer(bqm_ref);
+        ctx.destroy_buffer(bqd_f); ctx.destroy_buffer(bqm_f);
+    }
     return ok;
 }
 
@@ -3279,7 +3440,7 @@ Model::~Model() {
                             &p_matmul_f32_wmma_f16, &p_matmul_f32_tbatch, &p_rmsnorm, &p_embed,
                             &p_embed_q4, &p_rope, &p_attn_scores, &p_softmax, &p_attn_value,
                             &p_dec_attn_d256, &p_dec_attn_d512, &p_dec_attn_combine,
-                            &p_dec_attn_tbatch_d256, &p_dec_attn_tbatch_d512, &p_dec_attn_combine_tbatch,
+                            &p_dec_attn_tbatch_d256, &p_dec_attn_tbatch_d512, &p_dec_attn_tbatch_d512_v2, &p_dec_attn_combine_tbatch,
                             &p_fa2_d256, &p_fa2_d512, &p_fa2_d256_online, &p_fa2_d512_online,
                             &p_fa2_d256_online_v2, &p_fa2_d512_online_v2,
                             &p_fa2_d256_online_v3, &p_fa2_d512_online_v3,
@@ -3290,8 +3451,8 @@ Model::~Model() {
                             &p_add_scale_rmsnorm_quant_q4, &p_add_scale_rmsnorm_quant_q8, &p_add, &p_scale, &p_ple_combine,
                             &p_softcap, &p_rmsnorm_add, &p_rmsnorm_quant_q4, &p_rmsnorm_quant_q8,
                             &p_qkv_norm_rope_kv16, &p_kv_rope_shift_f16, &p_rmsnorm_add_quant_q4,
-                            &p_dflash_capture, &p_draft_attn, &p_draft_attn_d128_v2, &p_silu_mul_quant_q8,
-                            &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_spec_row_stats, &p_spec_reject, &p_rope_rows,
+                            &p_dflash_capture, &p_draft_attn, &p_draft_attn_d128_v2, &p_silu_mul_quant_q8, &p_silu_mul_quant_q4,
+                            &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_spec_row_stats, &p_spec_row_stats_v2, &p_spec_row_stats_v2_finalize, &p_spec_reject, &p_rope_rows,
                             &p_kv_store_rows, &p_quant_q8, &p_quant_q4_act, &p_fwht_quant_q4_act,
                             &p_fwht_rt, &p_matmul_q3, &p_matmul_q4, &p_matmul_q4_sparse_up,
                             &p_matmul_q4_gate_up_sparse, &p_gelu_mul_compact, &p_matmul_q4_sparse_down,
@@ -3310,7 +3471,16 @@ Model::~Model() {
 void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     ref_attn = std::getenv("IRIS_REF_ATTN") != nullptr;
     ref_dec_attn = std::getenv("IRIS_REF_DECODE_ATTN") != nullptr;
-    batch_verify_attn = env_on("IRIS_BATCH_VERIFY_ATTN");
+    batch_verify_attn_v2 = env_on("IRIS_BATCH_VERIFY_ATTN_V2");
+    {
+        const char* bve = std::getenv("IRIS_BATCH_VERIFY_ATTN");
+        if (bve && bve[0] != '\0') {
+            batch_verify_attn = (bve[0] != '0');
+            if (!batch_verify_attn) batch_verify_attn_v2 = false; // must match 8*64 b_dec_o allocation
+        } else {
+            batch_verify_attn = batch_verify_attn_v2;
+        }
+    }
     fa2_online = env_on("IRIS_FA2_ONLINE");
     fa2_online_v2 = env_on("IRIS_FA2_ONLINE_V2");
     fa2_online_v3 = env_on("IRIS_FA2_ONLINE_V3");
@@ -3337,6 +3507,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     }
     fuse_gate_up_l2_quant = env_on("IRIS_FUSE_GATE_UP_L2_QUANT");
     gpu_spec_sample = env_on("IRIS_GPU_SPEC_SAMPLE");
+    gpu_spec_fast_stats = gpu_spec_sample && env_on("IRIS_GPU_SPEC_FAST_STATS");
+    draft_q4 = env_on("IRIS_DRAFT_Q4");
     fuse_verify_gate_up = env_on("IRIS_FUSE_VERIFY_GATE_UP");
     fuzzy_prefix_enabled = env_on("IRIS_SERVE_FUZZY_PREFIX");
     fuse_gate_up_gelu = env_on("IRIS_FUSE_GATE_UP_GELU");
@@ -4027,6 +4199,20 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_tbatch_d512 unavailable (%s)\n", e.what()); p_dec_attn_tbatch_d512 = Pipeline{}; }
         try { p_dec_attn_combine_tbatch = loadp("decode_attn_combine_tbatch", 3); }
         catch (const std::exception& e) { std::fprintf(stderr, "  decode_attn_combine_tbatch unavailable (%s)\n", e.what()); p_dec_attn_combine_tbatch = Pipeline{}; }
+        if (batch_verify_attn_v2) {
+            if (ctx->props.limits.maxComputeWorkGroupInvocations >= 512u &&
+                ctx->props.limits.maxComputeWorkGroupSize[0] >= 512u) {
+                try { p_dec_attn_tbatch_d512_v2 = loadp("decode_attn_tbatch_d512_v2", 5, 32, true); }
+                catch (const std::exception& e) {
+                    std::fprintf(stderr, "  decode_attn_tbatch_d512_v2 unavailable (%s); falling back to v1\n", e.what());
+                    ctx->destroy_pipeline(p_dec_attn_tbatch_d512_v2);
+                    batch_verify_attn_v2 = false;
+                }
+            } else {
+                std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN_V2=1 disabled (WG size limit < 512)\n");
+                batch_verify_attn_v2 = false;
+            }
+        }
     }
     p_fa2_d256 = loadp("fa2_d256", 5, 32, true);
     p_fa2_d512 = loadp("fa2_d512", 5, 32, true);
@@ -4126,6 +4312,24 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             ctx->destroy_pipeline(p_spec_row_stats);
             ctx->destroy_pipeline(p_spec_reject);
             gpu_spec_sample = false;
+            gpu_spec_fast_stats = false;
+        }
+        if (gpu_spec_sample && gpu_spec_fast_stats) {
+            if (ctx->props.limits.maxComputeSharedMemorySize >= 32768u) {
+                try {
+                    p_spec_row_stats_v2 = loadp("spec_row_stats_v2", 3);
+                    p_spec_row_stats_v2_finalize = loadp("spec_row_stats_v2_finalize", 1);
+                    std::fprintf(stderr, "  IRIS_GPU_SPEC_FAST_STATS=1 pipelines loaded (spec_row_stats_v2 + finalize)\n");
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  IRIS_GPU_SPEC_FAST_STATS=1 unavailable (%s); failing closed to v1 spec_row_stats\n", e.what());
+                    ctx->destroy_pipeline(p_spec_row_stats_v2);
+                    ctx->destroy_pipeline(p_spec_row_stats_v2_finalize);
+                    gpu_spec_fast_stats = false;
+                }
+            } else {
+                std::fprintf(stderr, "  IRIS_GPU_SPEC_FAST_STATS=1 disabled (maxComputeSharedMemorySize < 32768)\n");
+                gpu_spec_fast_stats = false;
+            }
         }
     }
     p_gather_cols = loadp("gather_cols", 3);
@@ -4153,6 +4357,14 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         std::fprintf(stderr, "  draft pipelines unavailable (%s)\n", e.what());
         p_draft_attn = Pipeline{};
         p_silu_mul_quant_q8 = Pipeline{};
+    }
+    if (draft_q4) {
+        try {
+            p_silu_mul_quant_q4 = loadp("silu_mul_quant_q4", 4, 32, true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  silu_mul_quant_q4 pipeline unavailable (%s)\n", e.what());
+            ctx->destroy_pipeline(p_silu_mul_quant_q4);
+        }
     }
     if (batch_verify_attn) {
         try { p_draft_attn_d128_v2 = loadp("draft_attn_d128_v2", 6, 32, true); }
@@ -4310,7 +4522,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             p_matmul_q4_wmma_bk32 = Pipeline{};
         }
     }
-    if (q4_lds_ring || q8_wmma_fast_scale || q8_verify_fast || fuse_gate_up_l2_quant || fuse_verify_gate_up || batch_verify_attn) {
+    if (q4_lds_ring || q8_wmma_fast_scale || q8_verify_fast || fuse_gate_up_l2_quant || fuse_verify_gate_up || batch_verify_attn || batch_verify_attn_v2 || draft_q4) {
         try {
             f16_unpack_hw_ok = selftest_f16_unpack(*ctx, shader_dir + "/f16_unpack_check.spv");
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
@@ -4324,6 +4536,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             q8_verify_fast = false;
             fuse_gate_up_l2_quant = false;
             fuse_verify_gate_up = false;
+            batch_verify_attn_v2 = false;
         }
     }
     if (q8_verify_fast && f16_unpack_hw_ok) {
@@ -4428,18 +4641,20 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         std::fprintf(stderr, "  q4 wmma16 bn128 pipeline unavailable (%s)\n", e.what());
         p_matmul_q4_wmma16_bn128 = Pipeline{};
     }
-    if (fuse_verify_gate_up && f16_unpack_hw_ok) {
+    if ((fuse_verify_gate_up || draft_q4) && f16_unpack_hw_ok) {
         try {
             p_matmul_q4_wmma16_pf_bn32 = loadp("matmul_q4_wmma16_pf_bn32", 5, 32, true);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "  q4 wmma16 pf bn32 pipeline unavailable (%s)\n", e.what());
             ctx->destroy_pipeline(p_matmul_q4_wmma16_pf_bn32);
         }
-        try {
-            p_matmul_q4_wmma16_gate_up_gelu_l2q = loadp("matmul_q4_wmma16_gate_up_gelu_l2q", 11, 32, true);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q pipeline unavailable (%s)\n", e.what());
-            ctx->destroy_pipeline(p_matmul_q4_wmma16_gate_up_gelu_l2q);
+        if (fuse_verify_gate_up) {
+            try {
+                p_matmul_q4_wmma16_gate_up_gelu_l2q = loadp("matmul_q4_wmma16_gate_up_gelu_l2q", 11, 32, true);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q pipeline unavailable (%s)\n", e.what());
+                ctx->destroy_pipeline(p_matmul_q4_wmma16_gate_up_gelu_l2q);
+            }
         }
     }
     try {
@@ -4794,9 +5009,30 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                          p_draft_attn_d128_v2.pipe != VK_NULL_HANDLE ? 1 : 0,
                          f16_unpack_hw_ok ? 1 : 0);
         }
+        if (batch_verify_attn_v2) {
+            if (dec_attn_ok && f16_unpack_hw_ok && p_dec_attn_tbatch_d512_v2.pipe != VK_NULL_HANDLE &&
+                p_dec_attn_combine_tbatch.pipe != VK_NULL_HANDLE) {
+                bool ok_v2 = selftest_decode_attn_tbatch_d512_v2(*ctx, p_dec_attn_tbatch_d512_v2,
+                                                                 p_dec_attn_combine_tbatch,
+                                                                 p_dec_attn_d512, p_dec_attn_combine);
+                batch_verify_attn_v2_ok = ok_v2;
+                std::fprintf(stderr, "  decode_attn_tbatch_d512_v2 selftest %s; IRIS_BATCH_VERIFY_ATTN_V2=%s\n",
+                             ok_v2 ? "PASS" : "FAIL", ok_v2 ? "active (WG=512 single-KV-read, max_splits=16)" : "DISABLED");
+                if (!ok_v2) {
+                    ctx->destroy_pipeline(p_dec_attn_tbatch_d512_v2);
+                    batch_verify_attn_v2 = false;
+                }
+            } else {
+                std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN_V2 unavailable; keeping v1 batched verify\n");
+                ctx->destroy_pipeline(p_dec_attn_tbatch_d512_v2);
+                batch_verify_attn_v2 = false;
+            }
+        }
         if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
-        std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN=1 active (batched split-K verify attn=%s, draft_attn_d128_v2=%s)\n",
-                     batch_verify_attn_ok ? "ON" : "off", draft_attn_v2_ok ? "ON" : "off");
+        std::fprintf(stderr, "  IRIS_BATCH_VERIFY_ATTN=1 active (batched split-K verify attn=%s, d512_v2=%s, draft_attn_d128_v2=%s)\n",
+                     batch_verify_attn_ok ? "ON" : "off",
+                     batch_verify_attn_v2_ok ? "ON" : "off",
+                     draft_attn_v2_ok ? "ON" : "off");
     }
 
     if (p_gather_cols.pipe != VK_NULL_HANDLE) {
@@ -4820,8 +5056,33 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             throw std::runtime_error("dflash capture selftest failed");
         std::string dpath = "models/iris/dflash-q8.iris";
         if (const char* f = std::getenv("IRIS_DFLASH_FILE")) if (f[0]) dpath = f;
+        const bool draft_tile_q4 = draft_q4 && has_q4 && q4_scalar_tiled_ok && q4_wmma_tiled_ok &&
+                                   env_on("IRIS_Q4_PREFILL_TILED") && !env_on("IRIS_NO_Q4_TILED") && !env_on("IRIS_NO_Q4_WMMA");
         draft = std::make_unique<DraftModel>();
-        draft->load(*ctx, dpath);
+        draft->load(*ctx, dpath, draft_q4, draft_tile_q4);
+        if (draft->has_q4_weights) {
+            // If target model was pure Q8 (!has_q4), run required Q4 selftests now before dispatching Q4 draft.
+            if (!q4_ok) {
+                if (p_quant_q4_act.pipe == VK_NULL_HANDLE || p_matmul_q4.pipe == VK_NULL_HANDLE)
+                    throw std::runtime_error("IRIS_DRAFT_Q4=1 requires Q4 pipelines (unavailable)");
+                q4_ok = selftest_q4(*ctx, p_quant_q4_act, p_matmul_q4, false, nullptr);
+                if (!q4_ok) throw std::runtime_error("Q4 decode selftest failed for IRIS_DRAFT_Q4=1");
+                bool no_q4_wmma = env_on("IRIS_NO_Q4_WMMA");
+                if (!no_q4_wmma && p_matmul_q4_wmma.pipe != VK_NULL_HANDLE)
+                    q4_wmma_ok = selftest_q4(*ctx, p_quant_q4_act, p_matmul_q4_wmma, true);
+                if (!no_q4_wmma && p_matmul_q4_wmma16.pipe != VK_NULL_HANDLE)
+                    q4_wmma16_ok = selftest_q4(*ctx, p_quant_q4_act, p_matmul_q4_wmma16, false, nullptr, true);
+                if (!no_q4_wmma && p_matmul_q4_wmma16_pf.pipe != VK_NULL_HANDLE && q4_wmma16_ok)
+                    q4_wmma16_pf_ok = selftest_q4(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_pf, false, nullptr, true);
+            }
+            if (p_silu_mul_quant_q4.pipe == VK_NULL_HANDLE || p_quant_q4_act.pipe == VK_NULL_HANDLE)
+                throw std::runtime_error("IRIS_DRAFT_Q4=1 requires silu_mul_quant_q4 and quantize_q4_act pipelines");
+            silu_mul_quant_q4_ok = selftest_silu_mul_quant_q4(*ctx, p_quant_q4_act, p_silu_mul_quant_q4);
+            if (!silu_mul_quant_q4_ok)
+                throw std::runtime_error("silu_mul_quant_q4 selftest failed");
+            std::fprintf(stderr, "  IRIS_DRAFT_Q4=1 active (tiled=%d wmma16_pf=%d wmma16_pf_tiled=%d)\n",
+                         (int)draft_tile_q4, (int)q4_wmma16_pf_ok, (int)q4_wmma16_pf_tiled_ok);
+        }
         if (draft->n_layers <= 0 || draft->hidden <= 0 || draft->ff <= 0 ||
             draft->n_heads <= 0 || draft->n_kv <= 0 || draft->head_dim <= 0 ||
             draft->block_size <= 0)
@@ -4906,8 +5167,8 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                 uint32_t srows = draft ? (uint32_t)draft->block_size + 1u : 9u;
                 if (srows < 2u) srows = 2u;
                 if (srows > LM_CHUNK) srows = LM_CHUNK;
-                uint64_t fixed_words = (uint64_t)srows * (8u + 1024u + 512u + 512u + 1u + 64u);
-                B += (unsigned __int128)(fixed_words + (uint64_t)srows * (uint64_t)cfg.vocab) * c4; // b_spec_stats
+                SpecLayout sl_est = spec_layout_for((uint32_t)cfg.vocab, srows, gpu_spec_fast_stats);
+                B += (unsigned __int128)sl_est.total_words * c4;                          // b_spec_stats
                 B += 256ull;                                                              // b_spec_out
                 B += 64ull * 8ull;                                                        // b_spec_rng
                 B += 16ull * 4ull;                                                        // b_spec_in
@@ -5018,7 +5279,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     allocate_activations();
     if (gpu_spec_sample) {
         bool ok = false;
-        try { ok = selftest_spec_sample(); }
+        try { ok = selftest_spec_sample(false); }
         catch (const std::exception& e) {
             std::fprintf(stderr, "  spec sample selftest threw (%s)\n", e.what());
             ok = false;
@@ -5027,11 +5288,11 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                      ok ? "PASS" : "FAIL", ok ? "active" : "DISABLED (fail-closed to CPU path)");
         if (!ok) {
             gpu_spec_sample = false;
-            // P2 #9: release the opt-in spec buffers (~spec_rows*vocab stats
-            // words + mask) and pipelines immediately on selftest failure
-            // instead of retaining them until Model destruction. The selftest
-            // always submit_wait()s its local Cmds, so nothing is in flight.
+            gpu_spec_fast_stats = false;
+            gpu_spec_fast_stats_ok = false;
             ctx->destroy_pipeline(p_spec_row_stats);
+            ctx->destroy_pipeline(p_spec_row_stats_v2);
+            ctx->destroy_pipeline(p_spec_row_stats_v2_finalize);
             ctx->destroy_pipeline(p_spec_reject);
             ctx->destroy_buffer(b_spec_stats);
             ctx->destroy_buffer(b_spec_out);
@@ -5040,6 +5301,21 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             ctx->destroy_buffer(b_gram_mask);
             spec_rows = 0u;
             spec_layout = SpecLayout{};
+        } else if (gpu_spec_fast_stats) {
+            bool ok_v2 = false;
+            try { ok_v2 = selftest_spec_sample(true); }
+            catch (const std::exception& e) {
+                std::fprintf(stderr, "  spec_row_stats_v2 selftest threw (%s)\n", e.what());
+                ok_v2 = false;
+            }
+            gpu_spec_fast_stats_ok = ok_v2;
+            std::fprintf(stderr, "  spec_row_stats_v2 selftest %s; IRIS_GPU_SPEC_FAST_STATS=1 %s\n",
+                         ok_v2 ? "PASS" : "FAIL", ok_v2 ? "active" : "DISABLED (fail-closed to v1)");
+            if (!ok_v2) {
+                gpu_spec_fast_stats = false;
+                ctx->destroy_pipeline(p_spec_row_stats_v2);
+                ctx->destroy_pipeline(p_spec_row_stats_v2_finalize);
+            }
         }
     }
     if (fuse_gate_up_gelu) {
@@ -5087,7 +5363,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             q4_gate_up_gelu_ok = false;
         }
     }
-    if (fuse_verify_gate_up && f16_unpack_hw_ok) {
+    if ((fuse_verify_gate_up || draft_q4) && f16_unpack_hw_ok) {
         if (p_matmul_q4_wmma16_pf_bn32.pipe != VK_NULL_HANDLE && q4_wmma16_ok &&
             p_matmul_q4_wmma16.pipe != VK_NULL_HANDLE && p_quant_q4_act.pipe != VK_NULL_HANDLE) {
             bool oktt = selftest_q4_bn32(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_pf_bn32,
@@ -5100,25 +5376,27 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
                          q4_wmma16_pf_bn32_ok ? "enabled" : "disabled");
             if (!q4_wmma16_pf_bn32_ok) ctx->destroy_pipeline(p_matmul_q4_wmma16_pf_bn32);
         } else {
-            std::fprintf(stderr, "  IRIS_FUSE_VERIFY_GATE_UP=1: BN=32 verify pipeline/prerequisites unavailable; disabled\n");
+            std::fprintf(stderr, "  BN=32 verify pipeline/prerequisites unavailable; disabled\n");
             q4_wmma16_pf_bn32_ok = false;
         }
-        if (p_matmul_q4_wmma16_gate_up_gelu_l2q.pipe != VK_NULL_HANDLE && q4_wmma16_ok &&
-            p_matmul_q4_wmma16.pipe != VK_NULL_HANDLE &&
-            p_gelu_mul_quant_q4.pipe != VK_NULL_HANDLE && p_quant_q4_act.pipe != VK_NULL_HANDLE &&
-            b_gu_l2q_cnt.buf != VK_NULL_HANDLE) {
-            bool oktv = selftest_verify_gate_up_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_gate_up_gelu_l2q,
-                                                    p_matmul_q4_wmma16, p_gelu_mul_quant_q4, b_gelu_table, true);
-            bool okrv = selftest_verify_gate_up_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_gate_up_gelu_l2q,
-                                                    p_matmul_q4_wmma16, p_gelu_mul_quant_q4, b_gelu_table, false);
-            q4_verify_gu_l2q_ok = oktv && okrv;
-            std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q selftest %s (tiled %s / rowmajor %s); dispatch %s\n",
-                         q4_verify_gu_l2q_ok ? "PASS" : "FAIL", oktv ? "PASS" : "FAIL", okrv ? "PASS" : "FAIL",
-                         q4_verify_gu_l2q_ok ? "enabled" : "disabled");
-            if (!q4_verify_gu_l2q_ok) ctx->destroy_pipeline(p_matmul_q4_wmma16_gate_up_gelu_l2q);
-        } else {
-            std::fprintf(stderr, "  IRIS_FUSE_VERIFY_GATE_UP=1: fused verify gate+up pipeline/prerequisites unavailable; disabled\n");
-            q4_verify_gu_l2q_ok = false;
+        if (fuse_verify_gate_up) {
+            if (p_matmul_q4_wmma16_gate_up_gelu_l2q.pipe != VK_NULL_HANDLE && q4_wmma16_ok &&
+                p_matmul_q4_wmma16.pipe != VK_NULL_HANDLE &&
+                p_gelu_mul_quant_q4.pipe != VK_NULL_HANDLE && p_quant_q4_act.pipe != VK_NULL_HANDLE &&
+                b_gu_l2q_cnt.buf != VK_NULL_HANDLE) {
+                bool oktv = selftest_verify_gate_up_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_gate_up_gelu_l2q,
+                                                        p_matmul_q4_wmma16, p_gelu_mul_quant_q4, b_gelu_table, true);
+                bool okrv = selftest_verify_gate_up_l2q(*ctx, p_quant_q4_act, p_matmul_q4_wmma16_gate_up_gelu_l2q,
+                                                        p_matmul_q4_wmma16, p_gelu_mul_quant_q4, b_gelu_table, false);
+                q4_verify_gu_l2q_ok = oktv && okrv;
+                std::fprintf(stderr, "  q4 wmma16 gate_up_gelu_l2q selftest %s (tiled %s / rowmajor %s); dispatch %s\n",
+                             q4_verify_gu_l2q_ok ? "PASS" : "FAIL", oktv ? "PASS" : "FAIL", okrv ? "PASS" : "FAIL",
+                             q4_verify_gu_l2q_ok ? "enabled" : "disabled");
+                if (!q4_verify_gu_l2q_ok) ctx->destroy_pipeline(p_matmul_q4_wmma16_gate_up_gelu_l2q);
+            } else {
+                std::fprintf(stderr, "  IRIS_FUSE_VERIFY_GATE_UP=1: fused verify gate+up pipeline/prerequisites unavailable; disabled\n");
+                q4_verify_gu_l2q_ok = false;
+            }
         }
         if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
     }
@@ -5184,7 +5462,7 @@ void Model::allocate_activations() {
         if (srows < 2u) srows = 2u;
         if (srows > LM_CHUNK) srows = LM_CHUNK;
         spec_rows = srows;
-        spec_layout = spec_layout_for((uint32_t)cfg.vocab, srows);
+        spec_layout = spec_layout_for((uint32_t)cfg.vocab, srows, gpu_spec_fast_stats);
         b_spec_stats = ctx->create_buffer((uint64_t)spec_layout.total_words * 4ull, false);
         b_spec_out = ctx->create_buffer(256ull, true, /*prefer_cached=*/true);
         if (b_spec_out.mapped) std::memset(b_spec_out.mapped, 0, 256);
@@ -6156,10 +6434,13 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                    p_dec_attn_combine_tbatch.pipe != VK_NULL_HANDLE &&
                    ((full ? p_dec_attn_tbatch_d512.pipe : p_dec_attn_tbatch_d256.pipe) != VK_NULL_HANDLE)) {
             // IRIS_BATCH_VERIFY_ATTN=1: single-KV-read batched split-K verify attention.
-            // Each token keeps its EXACT legacy split bounds; combine_tbatch recomputes
-            // each token's splits_t so split-boundary crossings stay bit-identical.
+            // IRIS_BATCH_VERIFY_ATTN_V2=1: WG=512 single-KV-read D=512 (nchunks=1 for T<=8) + max_splits=16 (L2-resident b_dec_o).
             const uint32_t slid = full ? 0u : (uint32_t)cfg.sliding_window;
             const uint32_t T_u = (uint32_t)cur_T;
+            const bool use_d512_v2 = full && batch_verify_attn_v2 && batch_verify_attn_v2_ok &&
+                                     cfg.n_heads == 8 && cfg.n_kv == 2 && D == 512u &&
+                                     p_dec_attn_tbatch_d512_v2.pipe != VK_NULL_HANDLE;
+            const uint32_t max_sp = use_d512_v2 ? 16u : 64u;
             uint32_t splits_max = 1u;
             for (uint32_t t = 0u; t < T_u; ++t) {
                 uint32_t pos_t = (uint32_t)cur_pos0 + t;
@@ -6167,19 +6448,26 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 if (slid != 0u && pos_t + 1u > slid) kvlo = pos_t + 1u - slid;
                 uint32_t kend = std::min<uint32_t>(pos_t + 1u, seq);
                 uint32_t klen = (kend > kvlo) ? (kend - kvlo) : 0u;
-                uint32_t splits = std::min<uint32_t>(64u, std::max<uint32_t>(1u, (klen + 31u) / 32u));
+                uint32_t splits = std::min<uint32_t>(max_sp, std::max<uint32_t>(1u, (klen + 31u) / 32u));
                 if (klen > 0u && splits > klen) splits = klen;
                 if (splits > splits_max) splits_max = splits;
             }
-            const uint32_t BT = full ? 2u : 4u;
-            const uint32_t nchunks = (T_u + 2u * BT - 1u) / (2u * BT);
-            PC_DecAttnTbatch pd{(uint32_t)cur_pos0, seq, slid, splits_max, (uint32_t)cfg.n_kv,
-                                (uint32_t)cfg.n_heads, T_u, 1.0f, kv_row_off_slot};
-            Pipeline& pdab = full ? p_dec_attn_tbatch_d512 : p_dec_attn_tbatch_d256;
-            cmd.dispatch(pdab, {&b_q, &kv_k[src], &kv_v[src], &b_dec_o, &b_dec_ml}, &pd, sizeof(pd),
-                         splits_max * (uint32_t)cfg.n_kv, nchunks, 1);
+            if (use_d512_v2) {
+                PC_DecAttnTbatchV2 pd{(uint32_t)cur_pos0, seq, slid, splits_max, (uint32_t)cfg.n_kv,
+                                      (uint32_t)cfg.n_heads, T_u, 1.0f, kv_row_off_slot, max_sp};
+                cmd.dispatch(p_dec_attn_tbatch_d512_v2, {&b_q, &kv_k[src], &kv_v[src], &b_dec_o, &b_dec_ml}, &pd, sizeof(pd),
+                             splits_max * (uint32_t)cfg.n_kv, 1u, 1u);
+            } else {
+                const uint32_t BT = full ? 2u : 4u;
+                const uint32_t nchunks = (T_u + 2u * BT - 1u) / (2u * BT);
+                PC_DecAttnTbatch pd{(uint32_t)cur_pos0, seq, slid, splits_max, (uint32_t)cfg.n_kv,
+                                    (uint32_t)cfg.n_heads, T_u, 1.0f, kv_row_off_slot};
+                Pipeline& pdab = full ? p_dec_attn_tbatch_d512 : p_dec_attn_tbatch_d256;
+                cmd.dispatch(pdab, {&b_q, &kv_k[src], &kv_v[src], &b_dec_o, &b_dec_ml}, &pd, sizeof(pd),
+                             splits_max * (uint32_t)cfg.n_kv, nchunks, 1);
+            }
             PC_DecCombineTbatch pcb{splits_max, (uint32_t)cfg.n_heads, D, (uint32_t)cur_pos0,
-                                    seq, slid, T_u};
+                                    seq, slid, T_u, max_sp};
             cmd.dispatch(p_dec_attn_combine_tbatch, {&b_dec_o, &b_dec_ml, &b_attn}, &pcb, sizeof(pcb),
                          (uint32_t)cfg.n_heads, T_u, 1);
         } else if (want_vda && cur_T >= 2 && dec_cap) {
@@ -6668,15 +6956,24 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
         uint64_t fbytes = (uint64_t)T * fcin * 4ull;
         cmd.copy_buf(b_dflash_feats, b_draft_fcin, (uint64_t)feat_row0 * fcin * 4ull, 0, fbytes);
     }
-    {
-        uint64_t blocks = (uint64_t)T * (fcin / Q8_BLOCK);
-        PC_QuantQ8 pq{(uint32_t)T, fcin};
-        cmd.dispatch(p_quant_q8, {fqsrc, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
+    const bool fc_is_q4 = (D.fc->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128);
+    if (fc_is_q4) {
+        if ((fcin % Q4_GROUP) != 0u) throw std::runtime_error("draft Q4 fc requires fcin % 128 == 0");
+        PC_QuantQ4 pq{(uint32_t)T, fcin};
+        uint32_t groups = (uint32_t)T * (fcin / Q4_GROUP);
+        cmd.dispatch(p_quant_q4_act, {fqsrc, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
+        draft_gemm(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, true);
+    } else {
+        {
+            uint64_t blocks = (uint64_t)T * (fcin / Q8_BLOCK);
+            PC_QuantQ8 pq{(uint32_t)T, fcin};
+            cmd.dispatch(p_quant_q8, {fqsrc, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
+        }
+        if (q8_wmma16_pf_ok)
+            q8_gemm_draft(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, true);
+        else
+            q8_gemm(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, 1.0f);
     }
-    if (q8_wmma16_pf_ok)
-        q8_gemm_draft(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, true);
-    else
-        q8_gemm(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, 1.0f);
     {
         PC_RmsNorm pr{(uint32_t)T, H, D.rms_eps, 1u};
         cmd.dispatch(p_rmsnorm, {&b_draft_inp, &b_draft_norm, D.enc_output_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
@@ -6688,21 +6985,34 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
         FILE* f = std::fopen((dump_dir + "/draft_enc_inp.bin").c_str(), "wb");
         if (f) { std::fwrite(tmp.data(), 4, tmp.size(), f); std::fclose(f); }
     }
-    // quantize inp_g once for layer K/V projections
-    {
+    // quantize inp_g once for layer K/V projections (Q8 and/or Q4 as needed)
+    bool kv_need8 = false, kv_need4 = false;
+    for (int l = 0; l < D.n_layers; ++l) {
+        kv_need8 = kv_need8 || (D.layers[l].attn_k->ir_dtype == (uint32_t)DType::Q8_0) ||
+                   (D.layers[l].attn_v->ir_dtype == (uint32_t)DType::Q8_0);
+        kv_need4 = kv_need4 || (D.layers[l].attn_k->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) ||
+                   (D.layers[l].attn_v->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128);
+    }
+    if (kv_need8) {
         uint64_t blocks = (uint64_t)T * (H / Q8_BLOCK);
         PC_QuantQ8 pq{(uint32_t)T, H};
         cmd.dispatch(p_quant_q8, {&b_draft_norm, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
     }
-    const bool inject_indep = q8_wmma16_pf_ok && dump_dir.empty();
+    if (kv_need4) {
+        if ((H % Q4_GROUP) != 0u) throw std::runtime_error("draft Q4 K/V requires H % 128 == 0");
+        PC_QuantQ4 pq{(uint32_t)T, H};
+        uint32_t groups = (uint32_t)T * (H / Q4_GROUP);
+        cmd.dispatch(p_quant_q4_act, {&b_draft_norm, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
+    }
+    const bool inject_indep = (q8_wmma16_pf_ok || kv_need4) && dump_dir.empty();
     for (int l = 0; l < D.n_layers; ++l) {
         auto* w = &D.layers[l];
         VkBuf* kdst = fast_draft_norm ? &b_draft_kproj : &b_draft_k;
         if (inject_indep) {
-            q8_gemm_draft(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, true, false);
-            q8_gemm_draft(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, true, true);
+            draft_gemm(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, true, false);
+            draft_gemm(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, true, true);
         } else {
-            q8_gemm(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, 1.0f);
+            draft_gemm(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, true, true);
         }
         {
             PC_RmsNorm pr{(uint32_t)(T * D.n_kv), (uint32_t)D.head_dim, D.rms_eps, 1u};
@@ -6716,7 +7026,7 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
             cmd.dispatch(p_rope, {kdst}, &pr, sizeof(pr), groups, 1, 1);
         }
         if (!inject_indep)
-            q8_gemm(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, 1.0f);
+            draft_gemm(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, true, true);
         // V no norm; convert both f32 -> f16 at position offset pos0
         uint32_t elems = (uint32_t)(T * dt);
         PC_F32ToF16 pf{elems / 2u, (uint32_t)((uint64_t)pos0 * dt) / 2u};
@@ -6756,6 +7066,68 @@ void Model::q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_
                      (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
     } else {
         q8_gemm(cmd, W, tin, in, out, Y, 1.0f, sync);
+    }
+}
+
+void Model::draft_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant, bool sync) {
+    if (W.ir_dtype == (uint32_t)DType::Q8_0) {
+        q8_gemm_draft(cmd, W, tin, in, out, Y, prequant, sync);
+        return;
+    }
+    if (W.ir_dtype != (uint32_t)DType::Q4_AFFINE_G128)
+        throw std::runtime_error("draft_gemm unexpected weight dtype");
+    if (!prequant) throw std::runtime_error("draft_gemm Q4 requires prequantized b_xq4_data/b_xq4_meta");
+    if (!q4_ok) throw std::runtime_error("draft_gemm Q4 requested but Q4 kernels not ready");
+    if ((in % Q4_GROUP) != 0u) throw std::runtime_error("draft_gemm Q4 requires IN % 128 == 0");
+    if ((W.q4_meta_off / 4ull) > UINT32_MAX || (W.q4_meta_stride / 4ull) > UINT32_MAX)
+        throw std::runtime_error("draft_gemm Q4 meta offset/stride exceeds u32");
+    PC_Q4 pc{tin, in, out, 1.0f, (uint32_t)(W.q4_meta_off / 4ull), (uint32_t)(W.q4_meta_stride / 4ull), W.q4_tiled ? 1u : 0u};
+    if (W.q4_tiled) {
+        if (tin == 1u && in <= 10240u && q4_scalar_tiled_ok) {
+            cmd.dispatch(p_matmul_q4, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 7u) / 8u, 1u, 1u, sync);
+        } else if (tin <= 16u) {
+            if (q4_wmma16_pf_bn32_ok && f16_unpack_hw_ok && p_matmul_q4_wmma16_pf_bn32.pipe != VK_NULL_HANDLE) {
+                cmd.dispatch(p_matmul_q4_wmma16_pf_bn32, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                             (out + 31u) / 32u, (tin + 15u) / 16u, 1u, sync);
+            } else if (q4_wmma16_pf_tiled_ok) {
+                cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                             (out + 63u) / 64u, (tin + 15u) / 16u, 1u, sync);
+            } else if (q4_wmma16_tiled_ok) {
+                cmd.dispatch(p_matmul_q4_wmma16, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                             (out + 63u) / 64u, (tin + 15u) / 16u, 1u, sync);
+            } else if (q4_wmma_tiled_ok) {
+                cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                             (out + 63u) / 64u, (tin + 127u) / 128u, 1u, sync);
+            } else {
+                throw std::runtime_error("no tiled Q4 draft_gemm route available");
+            }
+        } else if (q4_wmma_tiled_ok) {
+            cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                         (out + 63u) / 64u, (tin + 127u) / 128u, 1u, sync);
+        } else {
+            throw std::runtime_error("no tiled Q4 prefill draft_gemm route available");
+        }
+    } else {
+        if (tin == 1u && in <= 10240u) {
+            cmd.dispatch(p_matmul_q4, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc), (out + 7u) / 8u, 1u, 1u, sync);
+        } else if (tin <= 16u && q4_wmma16_pf_bn32_ok && f16_unpack_hw_ok && p_matmul_q4_wmma16_pf_bn32.pipe != VK_NULL_HANDLE) {
+            cmd.dispatch(p_matmul_q4_wmma16_pf_bn32, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                         (out + 31u) / 32u, (tin + 15u) / 16u, 1u, sync);
+        } else if (tin <= 16u && q4_wmma16_pf_ok) {
+            cmd.dispatch(p_matmul_q4_wmma16_pf, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                         (out + 63u) / 64u, (tin + 15u) / 16u, 1u, sync);
+        } else if (tin <= 16u && q4_wmma16_ok) {
+            cmd.dispatch(p_matmul_q4_wmma16, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                         (out + 63u) / 64u, (tin + 15u) / 16u, 1u, sync);
+        } else if (q4_wmma_ok && (out % 64u) == 0u) {
+            cmd.dispatch(p_matmul_q4_wmma, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                         (out + 63u) / 64u, (tin + 127u) / 128u, 1u, sync);
+        } else if (in <= 10240u) {
+            cmd.dispatch(p_matmul_q4, {&W, &W, &b_xq4_data, &b_xq4_meta, &Y}, &pc, sizeof(pc),
+                         (out + 7u) / 8u, tin, 1u, sync);
+        } else {
+            throw std::runtime_error("draft_gemm Q4 IN > 10240 requires WMMA Q4 pipeline");
+        }
     }
 }
 
@@ -6830,6 +7202,12 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
         uint64_t blocks = (uint64_t)tin * (in / Q8_BLOCK);
         cmd.dispatch(p_quant_q8, {&src, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
     };
+    auto quant_q4 = [&](VkBuf& src, uint32_t tin, uint32_t in) {
+        if ((in % Q4_GROUP) != 0u) throw std::runtime_error("draft quant_q4 requires IN % 128 == 0");
+        PC_QuantQ4 pq{tin, in};
+        uint32_t groups = tin * (in / Q4_GROUP);
+        cmd.dispatch(p_quant_q4_act, {&src, &b_xq4_data, &b_xq4_meta}, &pq, sizeof(pq), groups, 1, 1);
+    };
     const bool draft_indep = q8_wmma16_pf_ok && dump_dir.empty();
     for (int l = 0; l < D.n_layers; ++l) {
         DraftLayerW* w = &D.layers[l];
@@ -6837,10 +7215,18 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
             PC_RmsNorm pr{(uint32_t)T, H, D.rms_eps, 1u};
             cmd.dispatch(p_rmsnorm, {&b_draft_x, &b_draft_norm, w->attn_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
         }
-        quant_q8(b_draft_norm, (uint32_t)T, H);
-        q8_gemm_draft(cmd, *w->attn_q, (uint32_t)T, H, NH * HD, b_draft_q, true, !draft_indep);
-        q8_gemm_draft(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_knoise, true, !draft_indep);
-        q8_gemm_draft(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vnoise, true, true);
+        const bool qkv_need8 = (w->attn_q->ir_dtype == (uint32_t)DType::Q8_0) ||
+                               (w->attn_k->ir_dtype == (uint32_t)DType::Q8_0) ||
+                               (w->attn_v->ir_dtype == (uint32_t)DType::Q8_0);
+        const bool qkv_need4 = (w->attn_q->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) ||
+                               (w->attn_k->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) ||
+                               (w->attn_v->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128);
+        if (qkv_need8) quant_q8(b_draft_norm, (uint32_t)T, H);
+        if (qkv_need4) quant_q4(b_draft_norm, (uint32_t)T, H);
+        const bool qkv_indep = draft_indep || (qkv_need4 && dump_dir.empty());
+        draft_gemm(cmd, *w->attn_q, (uint32_t)T, H, NH * HD, b_draft_q, true, !qkv_indep);
+        draft_gemm(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_knoise, true, !qkv_indep);
+        draft_gemm(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vnoise, true, true);
         VkBuf* qout = fast_draft_norm ? &b_draft_q : &b_draft_qn;
         VkBuf* kout = fast_draft_norm ? &b_draft_knoise : &b_draft_k;
         if (draft_indep) {
@@ -6904,8 +7290,9 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
             }
             if (l == 0) dump_buf(b_draft_attn, (size_t)T * NH * HD, "draft_attn0");
         }
-        quant_q8(b_draft_attn, (uint32_t)T, NH * HD);
-        q8_gemm_draft(cmd, *w->attn_output, (uint32_t)T, NH * HD, H, b_draft_o, true);
+        if (w->attn_output->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) quant_q4(b_draft_attn, (uint32_t)T, NH * HD);
+        else quant_q8(b_draft_attn, (uint32_t)T, NH * HD);
+        draft_gemm(cmd, *w->attn_output, (uint32_t)T, NH * HD, H, b_draft_o, true);
         if (l == 0) dump_buf(b_draft_o, (size_t)T * H, "draft_oproj0");
         {
             PC_Add pc{(uint32_t)(T * H)};
@@ -6915,16 +7302,28 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
             PC_RmsNorm pr{(uint32_t)T, H, D.rms_eps, 1u};
             cmd.dispatch(p_rmsnorm, {&b_draft_x, &b_draft_norm, w->ffn_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
         }
-        quant_q8(b_draft_norm, (uint32_t)T, H);
-        q8_gemm_draft(cmd, *w->ffn_gate, (uint32_t)T, H, FF, b_draft_gate, true, !draft_indep);
-        q8_gemm_draft(cmd, *w->ffn_up, (uint32_t)T, H, FF, b_draft_up, true, true);
+        const bool gu_need8 = (w->ffn_gate->ir_dtype == (uint32_t)DType::Q8_0) ||
+                              (w->ffn_up->ir_dtype == (uint32_t)DType::Q8_0);
+        const bool gu_need4 = (w->ffn_gate->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) ||
+                              (w->ffn_up->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128);
+        if (gu_need8) quant_q8(b_draft_norm, (uint32_t)T, H);
+        if (gu_need4) quant_q4(b_draft_norm, (uint32_t)T, H);
+        const bool gu_indep = draft_indep || (gu_need4 && dump_dir.empty());
+        draft_gemm(cmd, *w->ffn_gate, (uint32_t)T, H, FF, b_draft_gate, true, !gu_indep);
+        draft_gemm(cmd, *w->ffn_up, (uint32_t)T, H, FF, b_draft_up, true, true);
         if (l == 0) { dump_buf(b_draft_gate, (size_t)T * FF, "draft_gate0"); dump_buf(b_draft_up, (size_t)T * FF, "draft_up0"); }
-        {
+        if (w->ffn_down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128) {
+            if (!silu_mul_quant_q4_ok || (FF % Q4_GROUP) != 0u)
+                throw std::runtime_error("draft Q4 ffn_down requires silu_mul_quant_q4_ok and FF % 128 == 0");
+            PC_QuantQ4 pc{(uint32_t)T, FF};
+            uint32_t groups = (uint32_t)T * (FF / Q4_GROUP);
+            cmd.dispatch(p_silu_mul_quant_q4, {&b_draft_gate, &b_draft_up, &b_xq4_data, &b_xq4_meta}, &pc, sizeof(pc), groups, 1, 1);
+        } else {
             PC_QuantQ8 pc{(uint32_t)T, FF};
             uint32_t groups = (uint32_t)((T * (int)(FF / Q8_BLOCK) + 3) / 4);
             cmd.dispatch(p_silu_mul_quant_q8, {&b_draft_gate, &b_draft_up, &b_xq}, &pc, sizeof(pc), groups, 1, 1);
         }
-        q8_gemm_draft(cmd, *w->ffn_down, (uint32_t)T, FF, H, b_draft_o, true);
+        draft_gemm(cmd, *w->ffn_down, (uint32_t)T, FF, H, b_draft_o, true);
         {
             PC_Add pc{(uint32_t)(T * H)};
             cmd.dispatch(p_add, {&b_draft_x, &b_draft_o}, &pc, sizeof(pc), (uint32_t)((T * H + 255) / 256), 1, 1);
@@ -6971,6 +7370,30 @@ struct PC_SpecRowStats {
     uint32_t o_tie;
     uint32_t o_keys;
 };
+struct PC_SpecRowStatsV2 {
+    uint32_t pass;
+    uint32_t rows;
+    uint32_t vocab;
+    uint32_t top_k;
+    uint32_t wgs;
+    float softcap;
+    uint32_t flags;
+    uint32_t mask_words;
+    uint32_t mask_row0;
+    uint32_t logits_row0;
+    uint32_t o_cand;
+    uint32_t o_hist;
+    uint32_t o_bucket;
+    uint32_t o_keys;
+};
+struct PC_SpecRowStatsV2Fin {
+    uint32_t rows;
+    uint32_t vocab;
+    uint32_t top_k;
+    uint32_t o_cand;
+    uint32_t o_bucket;
+    uint32_t o_keys;
+};
 struct PC_SpecReject {
     uint32_t mode;
     uint32_t rows;
@@ -6986,7 +7409,7 @@ struct PC_SpecReject {
     uint32_t o_qlen;
 };
 
-Model::SpecLayout Model::spec_layout_for(uint32_t vocab, uint32_t rows) {
+Model::SpecLayout Model::spec_layout_for(uint32_t vocab, uint32_t rows, bool fast_stats) {
     Model::SpecLayout L{};
     L.state_words = 0u;
     uint64_t off = (uint64_t)rows * 8ull;          // state
@@ -6995,9 +7418,45 @@ Model::SpecLayout Model::spec_layout_for(uint32_t vocab, uint32_t rows) {
     L.o_qp = (uint32_t)off; off += (uint64_t)rows * 512ull;    // q probs
     L.o_qlen = (uint32_t)off; off += (uint64_t)rows * 1ull;    // q len
     L.o_tie = (uint32_t)off; off += (uint64_t)rows * 64ull;    // per-chunk tie counts
+    if (fast_stats) {
+        L.o_hist = (uint32_t)off; off += (uint64_t)rows * 2048ull;   // 11-bit bucket histogram
+        L.o_bucket = (uint32_t)off; off += (uint64_t)rows * 8192ull; // <=4096 x (key,id) boundary bucket
+    }
     L.o_keys = (uint32_t)off; off += (uint64_t)rows * (uint64_t)vocab; // ordered keys
     L.total_words = (uint32_t)off;
     return L;
+}
+
+static void spec_dispatch_row_stats_v2(Cmd& cmd, Pipeline& pmain, Pipeline& pfin,
+                                       VkBuf& logits, VkBuf& stats, VkBuf& mask,
+                                       uint32_t V, uint32_t rows, uint32_t top_k, float softcap,
+                                       bool use_mask, uint32_t mask_words, uint32_t mask_row0,
+                                       uint32_t logits_row0, const Model::SpecLayout& L) {
+    const uint32_t wgs = 64u;
+    PC_SpecRowStatsV2 pc{};
+    pc.rows = rows;
+    pc.vocab = V;
+    pc.top_k = top_k;
+    pc.wgs = wgs;
+    pc.softcap = softcap;
+    pc.flags = use_mask ? 1u : 0u;
+    pc.mask_words = mask_words;
+    pc.mask_row0 = mask_row0;
+    pc.logits_row0 = logits_row0;
+    pc.o_cand = L.o_cand;
+    pc.o_hist = L.o_hist;
+    pc.o_bucket = L.o_bucket;
+    pc.o_keys = L.o_keys;
+    pc.pass = 0u;
+    cmd.dispatch(pmain, {&logits, &stats, &mask}, &pc, sizeof(pc), rows, 1u, 1u);
+    pc.pass = 1u;
+    cmd.dispatch(pmain, {&logits, &stats, &mask}, &pc, sizeof(pc), wgs, rows, 1u);
+    pc.pass = 2u;
+    cmd.dispatch(pmain, {&logits, &stats, &mask}, &pc, sizeof(pc), rows, 1u, 1u);
+    pc.pass = 3u;
+    cmd.dispatch(pmain, {&logits, &stats, &mask}, &pc, sizeof(pc), wgs, rows, 1u);
+    PC_SpecRowStatsV2Fin pcf{rows, V, top_k, L.o_cand, L.o_bucket, L.o_keys};
+    cmd.dispatch(pfin, {&stats}, &pcf, sizeof(pcf), rows, 1u, 1u);
 }
 
 static void spec_dispatch_row_stats(Cmd& cmd, Pipeline& pipe, VkBuf& logits, VkBuf& stats, VkBuf& mask,
@@ -7064,10 +7523,19 @@ void Model::spec_row_stats(Cmd& cmd, int rows, int logits_row0, int mask_row0, i
             throw std::runtime_error("spec_row_stats mask_row0 out of range");
     }
     const float sc = (softcap && cfg.softcap > 0.0f) ? cfg.softcap : 0.0f;
-    spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
-                            (uint32_t)cfg.vocab, (uint32_t)rows, (uint32_t)top_k, sc, use_mask,
-                            (uint32_t)std::max(1, mask_words), (uint32_t)std::max(0, mask_row0),
-                            (uint32_t)logits_row0, spec_layout);
+    if (gpu_spec_fast_stats_ok && p_spec_row_stats_v2.pipe != VK_NULL_HANDLE &&
+        p_spec_row_stats_v2_finalize.pipe != VK_NULL_HANDLE) {
+        spec_dispatch_row_stats_v2(cmd, p_spec_row_stats_v2, p_spec_row_stats_v2_finalize,
+                                   b_logits, b_spec_stats, b_gram_mask,
+                                   (uint32_t)cfg.vocab, (uint32_t)rows, (uint32_t)top_k, sc, use_mask,
+                                   (uint32_t)std::max(1, mask_words), (uint32_t)std::max(0, mask_row0),
+                                   (uint32_t)logits_row0, spec_layout);
+    } else {
+        spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
+                                (uint32_t)cfg.vocab, (uint32_t)rows, (uint32_t)top_k, sc, use_mask,
+                                (uint32_t)std::max(1, mask_words), (uint32_t)std::max(0, mask_row0),
+                                (uint32_t)logits_row0, spec_layout);
+    }
 }
 
 void Model::spec_draft_sample(Cmd& cmd, int rows, int top_k, float temp, float top_p, float min_p,
@@ -7139,12 +7607,29 @@ void Model::spec_read_q(int row, int n, int32_t* ids, float* p, uint32_t* len) {
     *len = l;
 }
 
-bool Model::selftest_spec_sample() {
+bool Model::selftest_spec_sample(bool use_v2) {
     if (!ctx || p_spec_row_stats.pipe == VK_NULL_HANDLE || p_spec_reject.pipe == VK_NULL_HANDLE ||
         p_softcap.pipe == VK_NULL_HANDLE) {
         std::fprintf(stderr, "  spec sample selftest prerequisites missing\n");
         return false;
     }
+    if (use_v2 && (p_spec_row_stats_v2.pipe == VK_NULL_HANDLE ||
+                   p_spec_row_stats_v2_finalize.pipe == VK_NULL_HANDLE)) {
+        std::fprintf(stderr, "  spec sample v2 selftest prerequisites missing\n");
+        return false;
+    }
+    auto dispatch_stats = [&](Cmd& cmd, uint32_t V, uint32_t rows, uint32_t top_k, float sc,
+                              bool use_mask, uint32_t mwords, uint32_t mrow0, uint32_t lrow0,
+                              const SpecLayout& L) {
+        if (use_v2) {
+            spec_dispatch_row_stats_v2(cmd, p_spec_row_stats_v2, p_spec_row_stats_v2_finalize,
+                                       b_logits, b_spec_stats, b_gram_mask, V, rows, top_k, sc,
+                                       use_mask, mwords, mrow0, lrow0, L);
+        } else {
+            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
+                                    V, rows, top_k, sc, use_mask, mwords, mrow0, lrow0, L);
+        }
+    };
     if (b_spec_stats.bytes < 4096 || b_spec_out.bytes < 256 || b_spec_rng.bytes < 64ull * 8ull ||
         b_spec_in.bytes < 16ull * 4ull || b_gram_mask.bytes < 4096 || b_logits.bytes < 4096) {
         std::fprintf(stderr, "  spec sample selftest buffers too small\n");
@@ -7159,8 +7644,8 @@ bool Model::selftest_spec_sample() {
     const int max_v = Vfull;
     const uint32_t mask_words_small = ((uint32_t)Vsmall + 31u) / 32u;
     const uint32_t mask_words_full = ((uint32_t)Vfull + 31u) / 32u;
-    const SpecLayout Ls = spec_layout_for((uint32_t)Vsmall, 3u);
-    const SpecLayout Lf = spec_layout_for((uint32_t)Vfull, 3u);
+    const SpecLayout Ls = spec_layout_for((uint32_t)Vsmall, 3u, use_v2);
+    const SpecLayout Lf = spec_layout_for((uint32_t)Vfull, 3u, use_v2);
     if ((uint64_t)Ls.total_words * 4ull > b_spec_stats.bytes) {
         std::fprintf(stderr, "  spec sample selftest stats buffer too small for V=%d\n", Vsmall);
         return false;
@@ -7221,6 +7706,7 @@ bool Model::selftest_spec_sample() {
     cases.push_back({"nan", 40, 0.95f, 0.0f, false, false, 5, cseed++});
     cases.push_back({"greedy-temp0", 50, 1.0f, 0.0f, true, false, 6, cseed++});
     cases.push_back({"keep1-minp", 50, 1.0f, 0.9f, false, false, 7, cseed++});
+    cases.push_back({"overflow-bucket", 50, 1.0f, 0.0f, false, false, 8, cseed++});
 
     VkBuf btmp = ctx->create_buffer((uint64_t)max_v * 4ull, false);
     struct BufGuard {
@@ -7336,6 +7822,12 @@ bool Model::selftest_spec_sample() {
         } else if (c.kind == 7) {
             raw.assign((size_t)V, 0.0f);
             raw[55] = 9.0f; // keep1 via huge min_p
+        } else if (c.kind == 8) {
+            // Forces N_bucket > 4096 inside [1.0, 1.25) with top_p=1.0, min_p=0.0 so
+            // spec_row_stats_v2_finalize's overflow==1 radix + tie collect is verified against qcpu.
+            raw.assign((size_t)V, 1.0f);
+            for (int i = 0; i < 60; ++i) raw[(size_t)(100 + i * 7)] = 1.05f + 0.001f * (float)i;
+            raw[10] = 4.0f; raw[25] = 3.5f; raw[40] = 3.0f;
         }
         const float temp = (c.kind == 6) ? 0.0f : 0.6f;
         SampleParams sp{};
@@ -7367,8 +7859,7 @@ bool Model::selftest_spec_sample() {
         {
             Cmd cmd(*ctx);
             const float sc = (c.softcap && cfg.softcap > 0.0f) ? cfg.softcap : 0.0f;
-            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
-                                    (uint32_t)V, 1u, (uint32_t)c.top_k, sc, c.use_mask, mwords, 0u, 0u, Ls);
+            dispatch_stats(cmd, (uint32_t)V, 1u, (uint32_t)c.top_k, sc, c.use_mask, mwords, 0u, 0u, Ls);
             spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
                                  0u, 1u, (uint32_t)c.top_k, temp, c.top_p, c.min_p, 0u, 0u, Ls);
             cmd.submit_wait();
@@ -7485,8 +7976,7 @@ bool Model::selftest_spec_sample() {
         {
             Cmd cmd(*ctx);
             const float sc = (c.softcap && cfg.softcap > 0.0f) ? cfg.softcap : 0.0f;
-            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
-                                    (uint32_t)V, 2u, (uint32_t)c.top_k, sc, c.use_mask, mwords, 0u, 0u, Ls);
+            dispatch_stats(cmd, (uint32_t)V, 2u, (uint32_t)c.top_k, sc, c.use_mask, mwords, 0u, 0u, Ls);
             spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
                                  1u, 1u, (uint32_t)c.top_k, temp, c.top_p, c.min_p, 1u, 0u, Ls);
             cmd.submit_wait();
@@ -7549,8 +8039,7 @@ bool Model::selftest_spec_sample() {
         {
             Cmd cmd(*ctx);
             const float sc = cfg.softcap > 0.0f ? cfg.softcap : 0.0f;
-            spec_dispatch_row_stats(cmd, p_spec_row_stats, b_logits, b_spec_stats, b_gram_mask,
-                                    (uint32_t)V, 1u, 50u, sc, false, mask_words_full, 0u, 0u, Lf);
+            dispatch_stats(cmd, (uint32_t)V, 1u, 50u, sc, false, mask_words_full, 0u, 0u, Lf);
             spec_dispatch_reject(cmd, p_spec_reject, b_spec_stats, b_spec_out, b_spec_rng, b_spec_in,
                                  0u, 1u, 50u, 0.6f, 0.95f, 0.05f, 0u, 0u, Lf);
             cmd.submit_wait();
@@ -7586,7 +8075,7 @@ bool Model::selftest_spec_sample() {
         (void)g_qd; (void)g_qmax;
         tested++;
     }
-    std::fprintf(stderr, "  spec sample selftest rows_tested=%d %s\n", tested, ok ? "PASS" : "FAIL");
+    std::fprintf(stderr, "  spec sample%s selftest rows_tested=%d %s\n", use_v2 ? " v2" : "", tested, ok ? "PASS" : "FAIL");
     return ok && tested >= 32;
 }
 

@@ -125,6 +125,10 @@ public:
     bool q8_verify_fast = false;         // IRIS_Q8_VERIFY_FAST=1: prefetched Q8 WMMA16 (T=1..16) + sibling overlap + Q8 norm/interlayer fusion (default OFF)
     bool verify_fuse = false;            // IRIS_VERIFY_FUSE=1 (or implied by IRIS_Q8_VERIFY_FAST=1): keep bit-exact norm/quant/QKV fusions active on verify (T<=16)
     bool gpu_spec_sample = false;        // IRIS_GPU_SPEC_SAMPLE=1: opt-in fused GPU softcap + truncated-softmax rejection sampler (default OFF, fail-closed)
+    bool gpu_spec_fast_stats = false;    // IRIS_GPU_SPEC_FAST_STATS=1: opt-in 2-pass multi-WG bucket top-K spec_row_stats_v2 (default OFF, requires IRIS_GPU_SPEC_SAMPLE=1)
+    bool gpu_spec_fast_stats_ok = false; // spec_row_stats_v2 + finalize selftest status
+    bool draft_q4 = false;               // IRIS_DRAFT_Q4=1: opt-in Q4_AFFINE_G128 draft weight loading & dispatch (default OFF)
+    bool silu_mul_quant_q4_ok = false;   // silu_mul_quant_q4 selftest status
     bool fuse_gate_up_l2_quant = false;  // IRIS_FUSE_GATE_UP_L2_QUANT=1: E4 L2 last-arriver quantize inside gate_up_gelu_ring (default OFF)
     bool fuse_verify_gate_up = false;    // IRIS_FUSE_VERIFY_GATE_UP=1: opt-in BM=16 BN=32 fused gate+up+gelu_l2q verify + BN=32 w.down (default OFF)
     bool fuzzy_prefix_enabled = false; // IRIS_SERVE_FUZZY_PREFIX=1: H8 opt-in controlled-approx 2-segment differential KV reuse (reuses shifted KV in [r_end, s_end) incl. full-attn & draft_kv; default OFF)
@@ -174,6 +178,8 @@ public:
     bool dec_attn_ok = false;
     bool batch_verify_attn = false;     // IRIS_BATCH_VERIFY_ATTN=1: single-KV-read batched split-K verify attn + draft_attn_d128_v2 (opt-in, default OFF)
     bool batch_verify_attn_ok = false;  // decode_attn_tbatch selftest status (bit-exact vs serial decode_attn + combine)
+    bool batch_verify_attn_v2 = false;  // IRIS_BATCH_VERIFY_ATTN_V2=1: WG=512 single-KV-read D=512 verify attn + L2-resident max_splits=16 (opt-in, default OFF)
+    bool batch_verify_attn_v2_ok = false; // decode_attn_tbatch_d512_v2 selftest status
     bool draft_attn_v2_ok = false;      // draft_attn_d128_v2 selftest status (bit-exact vs draft_attn_d128)
     bool dflash_enabled = false;
     std::unique_ptr<DraftModel> draft;
@@ -182,7 +188,7 @@ public:
 
     Pipeline p_matmul_q8, p_matmul_q8t, p_matmul_q8_tiled, p_matmul_q8_wmma, p_matmul_q8_wmma_fast_scale, p_matmul_q8_wmma16, p_matmul_q8_wmma16_pf, p_matmul_f32, p_matmul_f32_tiled, p_matmul_f32_wmma_f16, p_matmul_f32_tbatch, p_rmsnorm, p_embed, p_embed_q4, p_rope;
     Pipeline p_attn_scores, p_softmax, p_attn_value, p_dec_attn_d256, p_dec_attn_d512, p_dec_attn_combine;
-    Pipeline p_dec_attn_tbatch_d256, p_dec_attn_tbatch_d512, p_dec_attn_combine_tbatch;
+    Pipeline p_dec_attn_tbatch_d256, p_dec_attn_tbatch_d512, p_dec_attn_tbatch_d512_v2, p_dec_attn_combine_tbatch;
     Pipeline p_fa2_d256, p_fa2_d512;
     Pipeline p_fa2_d256_online, p_fa2_d512_online;
     Pipeline p_fa2_d256_online_v2, p_fa2_d512_online_v2;
@@ -196,11 +202,11 @@ public:
     Pipeline p_qkv_norm_rope_kv16;
     Pipeline p_kv_rope_shift_f16;
     Pipeline p_rmsnorm_add_quant_q4;
-    Pipeline p_dflash_capture, p_draft_attn, p_draft_attn_d128_v2, p_silu_mul_quant_q8;
+    Pipeline p_dflash_capture, p_draft_attn, p_draft_attn_d128_v2, p_silu_mul_quant_q8, p_silu_mul_quant_q4;
     Pipeline p_gather_cols;
     Pipeline p_q4_side_apply;
     Pipeline p_argmax;
-    Pipeline p_spec_row_stats, p_spec_reject; // IRIS_GPU_SPEC_SAMPLE=1 (opt-in, default OFF)
+    Pipeline p_spec_row_stats, p_spec_row_stats_v2, p_spec_row_stats_v2_finalize, p_spec_reject; // IRIS_GPU_SPEC_SAMPLE=1 (opt-in, default OFF)
     Pipeline p_rope_rows, p_kv_store_rows; // micro-batch per-row pos RoPE + KV arena store
     Pipeline p_quant_q8, p_quant_q4_act, p_fwht_quant_q4_act, p_fwht_rt, p_matmul_q3, p_matmul_q4, p_matmul_q4_sparse_up, p_matmul_q4_gate_up_sparse, p_gelu_mul_compact, p_matmul_q4_sparse_down, p_matmul_q4_wmma, p_matmul_q4_wmma_bk32, p_matmul_q4_wmma_bk64, p_matmul_q4_wmma_bk64_ring, p_matmul_q4_wmma_gate_up_gelu, p_matmul_q4_wmma_gate_up_gelu_ring, p_matmul_q4_wmma_gate_up_gelu_l2q, p_matmul_q4_wmma64, p_matmul_q4_wmma64_bn128, p_matmul_q4_wmma16, p_matmul_q4_wmma16_bn128, p_matmul_q4_wmma16_pf, p_matmul_q4_wmma16_pf_bn32, p_matmul_q4_wmma16_gate_up_gelu_l2q, p_matmul_q4_tbatch, p_matmul_q8_tbatch, p_f32_to_f16;
 
@@ -223,6 +229,8 @@ public:
         uint32_t o_qp = 0;
         uint32_t o_qlen = 0;
         uint32_t o_tie = 0;
+        uint32_t o_hist = 0;
+        uint32_t o_bucket = 0;
         uint32_t o_keys = 0;
         uint32_t total_words = 0;
     };
@@ -265,6 +273,7 @@ public:
     void q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale, bool sync = true);
     void draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0 = 0, int kv_slot = 0);
     void q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant, bool sync = true);
+    void draft_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant, bool sync = true);
     // Result row of a GPU-side argmax over logits: greedy token id, max value, and optional top1-top2 margin.
     struct ArgmaxRow { int32_t id = 0; float val = 0.0f; float margin = 0.0f; };
 
@@ -317,8 +326,8 @@ public:
     void spec_upload_mask(const uint32_t* bits, int rows, int mask_words);
     void spec_read_out(uint32_t* dst, int nwords);
     void spec_read_q(int row, int n, int32_t* ids, float* p, uint32_t* len);
-    static SpecLayout spec_layout_for(uint32_t vocab, uint32_t rows);
-    bool selftest_spec_sample();
+    static SpecLayout spec_layout_for(uint32_t vocab, uint32_t rows, bool fast_stats = false);
+    bool selftest_spec_sample(bool use_v2 = false);
 
     // ---- Opt-in IRIS_DECODE_RING=1 two-slot decode command-buffer ring (default OFF) ----
     // Runs the plain T=1 greedy decode loop (GPU argmax) with two command-buffer slots

@@ -27,7 +27,15 @@ void pread_all2(int fd, void* buf, size_t n, uint64_t off) {
     }
 }
 struct DraftEntry { std::string name; std::vector<uint64_t> dims; uint32_t dtype; uint64_t offset, nbytes; };
-struct DraftTensorSpec { uint32_t dtype; std::vector<uint64_t> dims; };
+struct DraftTensorSpec { uint32_t dtype; std::vector<uint64_t> dims; bool q4_eligible = false; };
+uint64_t checked_add_u64(uint64_t a, uint64_t b, const char* what) {
+    if (b > std::numeric_limits<uint64_t>::max() - a)
+        throw std::runtime_error(std::string("draft integer overflow: ") + what);
+    return a + b;
+}
+inline uint64_t draft_q4_tiled_group_off(uint64_t row, uint64_t g, uint64_t ng) {
+    return ((((row >> 6) * ng + g) * 64ull + (row & 63ull)) * 64ull);
+}
 }
 
 DraftModel::~DraftModel() { destroy(); }
@@ -38,6 +46,7 @@ void DraftModel::destroy() {
     weights.clear();
     layers.clear();
     fc = enc_output_norm = output_norm = nullptr;
+    has_q4_weights = false;
     ctx = nullptr;
 }
 
@@ -47,7 +56,7 @@ VkBuf* DraftModel::W(const std::string& name) {
     return &it->second;
 }
 
-void DraftModel::load(VkCtx& c, const std::string& iris_path) {
+void DraftModel::load(VkCtx& c, const std::string& iris_path, bool allow_q4, bool tile_q4) {
     destroy();
     ctx = &c;
     struct FdGuard {
@@ -193,22 +202,22 @@ void DraftModel::load(VkCtx& c, const std::string& iris_path) {
         const uint32_t dt_q8 = (uint32_t)DType::Q8_0;
         const uint32_t dt_f32 = (uint32_t)DType::F32;
         std::unordered_map<std::string, DraftTensorSpec> expected;
-        expected.emplace("fc.weight", DraftTensorSpec{dt_q8, {Hu, fcin_u64}});
-        expected.emplace("enc.output_norm.weight", DraftTensorSpec{dt_f32, {Hu}});
-        expected.emplace("output_norm.weight", DraftTensorSpec{dt_f32, {Hu}});
+        expected.emplace("fc.weight", DraftTensorSpec{dt_q8, {Hu, fcin_u64}, true});
+        expected.emplace("enc.output_norm.weight", DraftTensorSpec{dt_f32, {Hu}, false});
+        expected.emplace("output_norm.weight", DraftTensorSpec{dt_f32, {Hu}, false});
         for (int i = 0; i < n_layers; ++i) {
             std::string L = "blk." + std::to_string(i) + ".";
-            expected.emplace(L + "attn_norm.weight", DraftTensorSpec{dt_f32, {Hu}});
-            expected.emplace(L + "attn_q.weight", DraftTensorSpec{dt_q8, {QWu, Hu}});
-            expected.emplace(L + "attn_k.weight", DraftTensorSpec{dt_q8, {KVWu, Hu}});
-            expected.emplace(L + "attn_v.weight", DraftTensorSpec{dt_q8, {KVWu, Hu}});
-            expected.emplace(L + "attn_output.weight", DraftTensorSpec{dt_q8, {Hu, QWu}});
-            expected.emplace(L + "attn_q_norm.weight", DraftTensorSpec{dt_f32, {HDu}});
-            expected.emplace(L + "attn_k_norm.weight", DraftTensorSpec{dt_f32, {HDu}});
-            expected.emplace(L + "ffn_norm.weight", DraftTensorSpec{dt_f32, {Hu}});
-            expected.emplace(L + "ffn_gate.weight", DraftTensorSpec{dt_q8, {FFu, Hu}});
-            expected.emplace(L + "ffn_up.weight", DraftTensorSpec{dt_q8, {FFu, Hu}});
-            expected.emplace(L + "ffn_down.weight", DraftTensorSpec{dt_q8, {Hu, FFu}});
+            expected.emplace(L + "attn_norm.weight", DraftTensorSpec{dt_f32, {Hu}, false});
+            expected.emplace(L + "attn_q.weight", DraftTensorSpec{dt_q8, {QWu, Hu}, true});
+            expected.emplace(L + "attn_k.weight", DraftTensorSpec{dt_q8, {KVWu, Hu}, true});
+            expected.emplace(L + "attn_v.weight", DraftTensorSpec{dt_q8, {KVWu, Hu}, true});
+            expected.emplace(L + "attn_output.weight", DraftTensorSpec{dt_q8, {Hu, QWu}, true});
+            expected.emplace(L + "attn_q_norm.weight", DraftTensorSpec{dt_f32, {HDu}, false});
+            expected.emplace(L + "attn_k_norm.weight", DraftTensorSpec{dt_f32, {HDu}, false});
+            expected.emplace(L + "ffn_norm.weight", DraftTensorSpec{dt_f32, {Hu}, false});
+            expected.emplace(L + "ffn_gate.weight", DraftTensorSpec{dt_q8, {FFu, Hu}, true});
+            expected.emplace(L + "ffn_up.weight", DraftTensorSpec{dt_q8, {FFu, Hu}, true});
+            expected.emplace(L + "ffn_down.weight", DraftTensorSpec{dt_q8, {Hu, FFu}, true});
         }
         struct BufGuard {
             VkCtx* c = nullptr;
@@ -216,14 +225,20 @@ void DraftModel::load(VkCtx& c, const std::string& iris_path) {
             bool active = false;
             ~BufGuard() { if (active && c) c->destroy_buffer(b); }
         };
+        uint32_t q4_count = 0;
         for (auto& e : entries) {
             if (weights.count(e.name))
                 throw std::runtime_error("draft duplicate tensor name: " + e.name);
             if (auto sit = expected.find(e.name); sit != expected.end()) {
-                if (e.dtype != sit->second.dtype)
+                const bool is_q4_allowed = sit->second.q4_eligible && e.dtype == (uint32_t)DType::Q4_AFFINE_G128;
+                if (is_q4_allowed && !allow_q4)
+                    throw std::runtime_error("draft Q4_AFFINE_G128 tensor requires IRIS_DRAFT_Q4=1 (fail-closed): " + e.name);
+                if (e.dtype != sit->second.dtype && !is_q4_allowed)
                     throw std::runtime_error("draft unexpected dtype for " + e.name);
                 if (e.dims != sit->second.dims)
                     throw std::runtime_error("draft unexpected shape for " + e.name);
+            } else if (e.dtype == (uint32_t)DType::Q4_AFFINE_G128 && !allow_q4) {
+                throw std::runtime_error("draft Q4_AFFINE_G128 tensor requires IRIS_DRAFT_Q4=1 (fail-closed): " + e.name);
             }
             uint64_t numel = 1;
             for (auto dd : e.dims) numel = checked_mul_u64(numel, dd, "tensor numel");
@@ -268,6 +283,70 @@ void DraftModel::load(VkCtx& c, const std::string& iris_path) {
                     b0 += nb;
                 }
                 bg.b.ir_dtype = (uint32_t)DType::Q8_0;
+            } else if (e.dtype == (uint32_t)DType::Q4_AFFINE_G128) {
+                if (!allow_q4)
+                    throw std::runtime_error("draft Q4_AFFINE_G128 tensor requires IRIS_DRAFT_Q4=1: " + e.name);
+                if (e.dims.size() != 2 || e.dims[0] == 0 || e.dims[1] == 0)
+                    throw std::runtime_error("draft Q4 tensor must be non-empty 2D: " + e.name);
+                const uint64_t rows = e.dims[0];
+                const uint64_t row_elems = e.dims[1];
+                if ((row_elems % Q4_GROUP) != 0ull)
+                    throw std::runtime_error("draft Q4 row width not multiple of 128: " + e.name);
+                const uint64_t ng = row_elems / Q4_GROUP;
+                const uint64_t expect_disk = checked_mul_u64(
+                    checked_mul_u64(rows, ng, "draft q4 groups"), sizeof(BlockQ4AffineG128), "draft q4 disk bytes");
+                if (e.nbytes != expect_disk)
+                    throw std::runtime_error("draft q4 nbytes mismatch for " + e.name);
+                const uint64_t nib_row = row_elems / 2ull;
+                if ((nib_row % 16ull) != 0ull)
+                    throw std::runtime_error("draft q4 nibble row not 16B aligned: " + e.name);
+                const uint64_t meta_stride = ((ng * 4ull) + 15ull) & ~15ull;
+                const uint64_t nib_bytes = checked_mul_u64(rows, nib_row, "draft q4 nib bytes");
+                const uint64_t meta_bytes = checked_mul_u64(rows, meta_stride, "draft q4 meta bytes");
+                if ((nib_bytes / 4ull) > std::numeric_limits<uint32_t>::max() ||
+                    (meta_stride / 4ull) > std::numeric_limits<uint32_t>::max())
+                    throw std::runtime_error("draft q4 meta offset/stride exceeds u32: " + e.name);
+                const uint64_t dbytes = checked_add_u64(nib_bytes, meta_bytes, "draft q4 gpu bytes");
+                bg.b = ctx->create_buffer(dbytes, true);
+                bg.active = true;
+                const bool can_tile = tile_q4 && ((rows % 64ull) == 0ull);
+                const uint64_t src_row_bytes = ng * sizeof(BlockQ4AffineG128);
+                const uint64_t rows_per_chunk = std::max<uint64_t>(1ull, (64ull << 20) / src_row_bytes);
+                std::vector<uint8_t> raw;
+                uint64_t r0 = 0;
+                while (r0 < rows) {
+                    const uint64_t nr = std::min<uint64_t>(rows_per_chunk, rows - r0);
+                    raw.resize((size_t)(nr * src_row_bytes));
+                    pread(raw.data(), raw.size(), e.offset + r0 * src_row_bytes);
+                    for (uint64_t rr = 0; rr < nr; ++rr) {
+                        const uint64_t row = r0 + rr;
+                        const uint8_t* src = raw.data() + rr * src_row_bytes;
+                        uint8_t* dmeta = (uint8_t*)bg.b.mapped + nib_bytes + row * meta_stride;
+                        if (meta_stride > ng * 4ull) std::memset(dmeta, 0, (size_t)meta_stride);
+                        for (uint64_t g = 0; g < ng; ++g) {
+                            const uint8_t* grp = src + g * sizeof(BlockQ4AffineG128);
+                            const uint32_t sb = (uint32_t)(grp[0] | (grp[1] << 8));
+                            const uint32_t mb = (uint32_t)(grp[2] | (grp[3] << 8));
+                            if ((sb & 0x7C00u) == 0x7C00u || (mb & 0x7C00u) == 0x7C00u)
+                                throw std::runtime_error("draft non-finite Q4 fp16 scale/min in " + e.name);
+                            const uint64_t noff = can_tile ? draft_q4_tiled_group_off(row, g, ng)
+                                                           : (row * nib_row + g * 64ull);
+                            if (noff + 64ull > nib_bytes)
+                                throw std::runtime_error("draft q4 nibble write out of bounds: " + e.name);
+                            std::memcpy((uint8_t*)bg.b.mapped + noff, grp + 4, 64);
+                            const uint32_t mw = sb | (mb << 16);
+                            std::memcpy(dmeta + g * 4ull, &mw, 4);
+                        }
+                    }
+                    r0 += nr;
+                }
+                bg.b.ir_dtype = (uint32_t)DType::Q4_AFFINE_G128;
+                bg.b.q4_nib_off = 0;
+                bg.b.q4_meta_off = nib_bytes;
+                bg.b.q4_meta_stride = meta_stride;
+                bg.b.q4_tiled = can_tile;
+                bg.b.q4_tile_rows = can_tile ? (uint32_t)rows : 0u;
+                ++q4_count;
             } else if (e.dtype == (uint32_t)DType::F32) {
                 uint64_t dbytes = checked_mul_u64(numel, 4ull, "f32 bytes");
                 if (dbytes != e.nbytes) throw std::runtime_error("draft f32 size");
@@ -305,8 +384,9 @@ void DraftModel::load(VkCtx& c, const std::string& iris_path) {
             w.ffn_up = W(L + "ffn_up.weight");
             w.ffn_down = W(L + "ffn_down.weight");
         }
-        std::fprintf(stderr, "draft loaded: %zu tensors, layers=%d H=%d FF=%d heads=%d/%d hd=%d block=%d swa=%d causal=%d taps=[",
-                     weights.size(), n_layers, hidden, ff, n_heads, n_kv, head_dim, block_size, sliding_window, (int)causal);
+        has_q4_weights = (q4_count > 0);
+        std::fprintf(stderr, "draft loaded: %zu tensors (q4=%u), layers=%d H=%d FF=%d heads=%d/%d hd=%d block=%d swa=%d causal=%d taps=[",
+                     weights.size(), q4_count, n_layers, hidden, ff, n_heads, n_kv, head_dim, block_size, sliding_window, (int)causal);
         for (size_t i = 0; i < target_layers.size(); ++i) std::fprintf(stderr, "%s%d", i ? "," : "", target_layers[i]);
         std::fprintf(stderr, "]\n");
     } catch (...) {

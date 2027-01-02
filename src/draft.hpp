@@ -45,9 +45,10 @@ struct DraftModel {
     VkBuf *enc_output_norm = nullptr;
     VkBuf *output_norm = nullptr;
     std::vector<DraftLayerW> layers;
+    bool has_q4_weights = false;
 
     ~DraftModel();
-    void load(VkCtx& ctx, const std::string& iris_path);
+    void load(VkCtx& ctx, const std::string& iris_path, bool allow_q4 = false, bool tile_q4 = false);
     void destroy();
     VkBuf* W(const std::string& name);
 };

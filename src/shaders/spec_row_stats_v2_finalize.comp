@@ -1,0 +1,197 @@
+#version 450
+// Opt-in IRIS_GPU_SPEC_FAST_STATS=1: Pass 4 finalize (1 WG/row, 32 KB LDS).
+// - Common path (overflow == 0, N_bucket <= 4096): pads to npad = next_pow2(N_bucket),
+//   bitonic-sorts descending by (key desc, id asc) in 32 KB LDS, and copies top
+//   rem_in_bucket entries into cand[row][count_gt .. top_k - 1].
+// - Overflow fallback (overflow == 1, N_bucket > 4096, e.g. all-equal or all-masked row):
+//   runs exact 4-pass 8-bit radix selection on o_keys[row*V..] reusing s_bkey[0..255]
+//   as histogram + single-WG deterministic scan using s_bid[0..255] for exact lowest-id
+//   tie-breaking (0 extra dispatches, 0 CPU readback, bit-identical to spec_row_stats.comp).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer Stats { uint stats[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint vocab;
+    uint top_k;
+    uint o_cand;
+    uint o_bucket;
+    uint o_keys;
+} pc;
+
+const uint KMAX = 512u;
+const uint B_CAP = 4096u;
+
+shared uint s_bkey[B_CAP]; // 16,384 B (also s_hist[0..255] + s_meta[256..263] in overflow path)
+shared uint s_bid[B_CAP];  // 16,384 B (also s_scan[0..255] in overflow path)
+
+bool before_key(uint ka, uint ia, uint kb, uint ib) {
+    return (ka > kb) || (ka == kb && ia < ib);
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint lid = gl_LocalInvocationID.x;
+    if (row >= pc.rows) return;
+
+    const uint sb = row * 8u;
+    const uint overflow = stats[sb + 4u];
+    const uint cbase = pc.o_cand + row * (KMAX * 2u);
+
+    if (overflow == 0u) {
+        const uint count_gt = stats[sb + 1u];
+        const uint n_bkt = min(stats[sb + 2u], B_CAP);
+        const uint rem = stats[sb + 3u];
+        if (rem == 0u || n_bkt == 0u) return;
+
+        uint npad = 2u;
+        while (npad < n_bkt && npad < B_CAP) npad <<= 1u;
+
+        const uint bbase = pc.o_bucket + row * (B_CAP * 2u);
+        for (uint j = lid; j < npad; j += 256u) {
+            if (j < n_bkt) {
+                s_bkey[j] = stats[bbase + 2u * j + 0u];
+                s_bid[j] = stats[bbase + 2u * j + 1u];
+            } else {
+                // key 0 is strictly below minimum real ordered key (-inf = 0x007FFFFF);
+                // id 0xFFFFFFFF places sentinels after all real ties.
+                s_bkey[j] = 0u;
+                s_bid[j] = 0xFFFFFFFFu;
+            }
+        }
+        barrier();
+
+        const uint half_n = npad >> 1u;
+        for (uint sz = 2u; sz <= npad; sz <<= 1u) {
+            for (uint stride = sz >> 1u; stride > 0u; stride >>= 1u) {
+                for (uint p = lid; p < half_n; p += 256u) {
+                    uint i0 = ((p & ~(stride - 1u)) << 1u) | (p & (stride - 1u));
+                    uint i1 = i0 | stride;
+                    uint ka = s_bkey[i0], kb = s_bkey[i1];
+                    uint ia = s_bid[i0], ib = s_bid[i1];
+                    bool dir = ((i0 & sz) == 0u);
+                    bool a_before_b = before_key(ka, ia, kb, ib);
+                    bool do_swap = dir ? !a_before_b : a_before_b;
+                    if (do_swap) {
+                        s_bkey[i0] = kb; s_bid[i0] = ib;
+                        s_bkey[i1] = ka; s_bid[i1] = ia;
+                    }
+                }
+                barrier();
+            }
+        }
+
+        for (uint j = lid; j < rem; j += 256u) {
+            uint dst = count_gt + j;
+            if (dst < pc.top_k) {
+                stats[cbase + 2u * dst + 0u] = s_bkey[j];
+                stats[cbase + 2u * dst + 1u] = s_bid[j];
+            }
+        }
+        return;
+    }
+
+    // Overflow fallback (workgroup-uniform): exact 4-pass 8-bit radix selection on o_keys.
+    const uint V = pc.vocab;
+    const uint kbase = pc.o_keys + row * V;
+    if (lid == 0u) {
+        s_bkey[256u] = 0u;       // prefix
+        s_bkey[257u] = pc.top_k; // rem
+    }
+    barrier();
+
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint shift = 24u - 8u * j;
+        const uint prefix = s_bkey[256u];
+        const uint highmask = (j == 0u) ? 0u : (~0u << (32u - 8u * j));
+
+        s_bkey[lid] = 0u;
+        barrier();
+        for (uint i = lid; i < V; i += 256u) {
+            uint key = stats[kbase + i];
+            if (j != 0u && ((key & highmask) != (prefix & highmask))) continue;
+            atomicAdd(s_bkey[(key >> shift) & 0xFFu], 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+            uint rem = s_bkey[257u];
+            uint chosen = 0u;
+            uint newrem = rem;
+            bool found = false;
+            for (int b = 255; b >= 0; --b) {
+                uint cnt = s_bkey[uint(b)];
+                if (rem <= cnt) {
+                    chosen = uint(b);
+                    newrem = rem;
+                    found = true;
+                    break;
+                }
+                rem -= cnt;
+            }
+            if (!found) { chosen = 0u; newrem = 0u; }
+            uint newprefix = (prefix & highmask) | (chosen << shift);
+            s_bkey[256u] = newprefix;
+            s_bkey[257u] = newrem;
+        }
+        barrier();
+    }
+
+    const uint thr = s_bkey[256u];
+    const uint tie_needed = s_bkey[257u];
+    const uint count_gt = pc.top_k - tie_needed;
+
+    // Single-WG deterministic collect in ascending token index order (exact lowest-id ties).
+    uint gt_off = 0u;
+    uint tie_off = 0u;
+    for (uint base = 0u; base < V; base += 256u) {
+        uint idx = base + lid;
+        bool valid = idx < V;
+        uint key = valid ? stats[kbase + idx] : 0u;
+        bool is_gt = valid && (key > thr);
+        bool is_tie = valid && (key == thr);
+
+        // Exclusive prefix scan of is_gt over 256 lanes.
+        s_bid[lid] = is_gt ? 1u : 0u;
+        barrier();
+        for (uint d = 1u; d < 256u; d <<= 1u) {
+            uint v = (lid >= d) ? s_bid[lid - d] : 0u;
+            barrier();
+            s_bid[lid] += v;
+            barrier();
+        }
+        uint excl_gt = s_bid[lid] - (is_gt ? 1u : 0u);
+        if (is_gt) {
+            uint pos = gt_off + excl_gt;
+            if (pos < count_gt) {
+                stats[cbase + 2u * pos + 0u] = key;
+                stats[cbase + 2u * pos + 1u] = idx;
+            }
+        }
+        gt_off += s_bid[255u];
+        barrier();
+
+        // Exclusive prefix scan of is_tie over 256 lanes.
+        s_bid[lid] = is_tie ? 1u : 0u;
+        barrier();
+        for (uint d = 1u; d < 256u; d <<= 1u) {
+            uint v = (lid >= d) ? s_bid[lid - d] : 0u;
+            barrier();
+            s_bid[lid] += v;
+            barrier();
+        }
+        uint excl_tie = s_bid[lid] - (is_tie ? 1u : 0u);
+        if (is_tie) {
+            uint gslot = tie_off + excl_tie;
+            if (gslot < tie_needed) {
+                uint pos = count_gt + gslot;
+                if (pos < pc.top_k) {
+                    stats[cbase + 2u * pos + 0u] = key;
+                    stats[cbase + 2u * pos + 1u] = idx;
+                }
+            }
+        }
+        tie_off += s_bid[255u];
+        barrier();
+    }
+}

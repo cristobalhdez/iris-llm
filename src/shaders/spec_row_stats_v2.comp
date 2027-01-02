@@ -1,0 +1,194 @@
+#version 450
+// Opt-in IRIS_GPU_SPEC_FAST_STATS=1: fast multi-WG top-K<=512 extraction (Passes 0..3).
+// Uses ONLY 8 KB LDS (s_hist[2048]) for full 6-8 WG/WGP occupancy on gfx1103.
+// Cuts DRAM traffic from 8 full-vocab streams (v1) to 2 reads of logits (Pass 1 + Pass 3),
+// with zero o_keys writes in the common case (N_bucket <= 4096).
+// Paired with spec_row_stats_v2_finalize.comp (Pass 4, 32 KB LDS).
+//
+// State words per row at stats[row*8 + 0..7]:
+//   0 = B_thr (11-bit threshold bucket in 0..2047)
+//   1 = count_gt (exact count with (key >> 21u) > B_thr)
+//   2 = N_bucket (exact count with (key >> 21u) == B_thr)
+//   3 = rem_in_bucket (top_k - count_gt)
+//   4 = overflow (1 if N_bucket > 4096 else 0)
+//   5 = atomic collected_gt counter
+//   6 = atomic collected_eq counter
+//   7 = reserved (0)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, set = 0, binding = 1) buffer Stats { uint stats[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Mask { uint mask[]; };
+
+layout(push_constant) uniform PC {
+    uint pass;        // 0 init, 1 hist (64xrows), 2 threshold (rows), 3 scatter/overflow (64xrows)
+    uint rows;
+    uint vocab;
+    uint top_k;       // 1..512
+    uint wgs;         // 64
+    float softcap;    // <= 0 disables softcap
+    uint flags;       // bit0 = grammar mask enabled
+    uint mask_words;
+    uint mask_row0;
+    uint logits_row0;
+    uint o_cand;
+    uint o_hist;
+    uint o_bucket;
+    uint o_keys;
+} pc;
+
+const uint KMAX = 512u;
+const uint BINS = 2048u;
+const uint B_CAP = 4096u;
+
+shared uint s_hist[BINS]; // 8,192 B
+
+float tanh_safe(float x) {
+    if (x > 20.0f) return 1.0f;
+    if (x < -20.0f) return -1.0f;
+    return tanh(x);
+}
+
+uint float_key(float v) {
+    uint b = floatBitsToUint(v);
+    if ((b & 0x7FFFFFFFu) == 0u) b = 0u;
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+// Shared exact key evaluation used identically by Pass 1 and Pass 3.
+uint eval_key(uint lbe, uint mbe, uint i, bool use_mask) {
+    float v = logits[lbe + i];
+    if (pc.softcap > 0.0f) {
+        float x = v / pc.softcap;
+        v = pc.softcap * tanh_safe(x);
+    }
+    if (use_mask) {
+        uint bit = (mask[mbe + (i >> 5u)] >> (i & 31u)) & 1u;
+        if (bit == 0u) v = -uintBitsToFloat(0x7F800000u);
+    }
+    if (isnan(v)) v = -uintBitsToFloat(0x7F800000u);
+    return float_key(v);
+}
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+
+    if (pc.pass == 0u) {
+        // Pass 0: zero per-row state and 2048-bin global histogram (rows WGs).
+        const uint row = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        if (lid < 8u) stats[row * 8u + lid] = 0u;
+        const uint hbase = pc.o_hist + row * BINS;
+        for (uint b = lid; b < BINS; b += 256u) stats[hbase + b] = 0u;
+        return;
+    }
+
+    if (pc.pass == 1u) {
+        // Pass 1: 64 WGs/row 11-bit bucket histogram (1st read of logits).
+        const uint row = gl_WorkGroupID.y;
+        const uint chunk = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        for (uint b = lid; b < BINS; b += 256u) s_hist[b] = 0u;
+        barrier();
+
+        const uint V = pc.vocab;
+        const uint chunk_len = (V + pc.wgs - 1u) / pc.wgs;
+        const uint start = chunk * chunk_len;
+        const uint end = min(V, start + chunk_len);
+        const bool use_mask = (pc.flags & 1u) != 0u;
+        const uint lbe = (pc.logits_row0 + row) * V;
+        const uint mbe = (pc.mask_row0 + row) * pc.mask_words;
+
+        for (uint i = start + lid; i < end; i += 256u) {
+            uint key = eval_key(lbe, mbe, i, use_mask);
+            atomicAdd(s_hist[key >> 21u], 1u);
+        }
+        barrier();
+
+        const uint hbase = pc.o_hist + row * BINS;
+        for (uint b = lid; b < BINS; b += 256u) {
+            uint c = s_hist[b];
+            if (c != 0u) atomicAdd(stats[hbase + b], c);
+        }
+        return;
+    }
+
+    if (pc.pass == 2u) {
+        // Pass 2: 1 WG/row finds exact threshold bucket B_thr from g_hist[2048].
+        const uint row = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        const uint hbase = pc.o_hist + row * BINS;
+        for (uint b = lid; b < BINS; b += 256u) s_hist[b] = stats[hbase + b];
+        barrier();
+
+        if (lid == 0u) {
+            uint rem = pc.top_k;
+            uint count_gt = 0u;
+            uint b_thr = 0u;
+            uint n_bkt = 0u;
+            for (int b = int(BINS) - 1; b >= 0; --b) {
+                uint c = s_hist[uint(b)];
+                if (rem <= c) {
+                    b_thr = uint(b);
+                    n_bkt = c;
+                    break;
+                }
+                rem -= c;
+                count_gt += c;
+            }
+            uint sb = row * 8u;
+            stats[sb + 0u] = b_thr;
+            stats[sb + 1u] = count_gt;
+            stats[sb + 2u] = n_bkt;
+            stats[sb + 3u] = rem;
+            stats[sb + 4u] = (n_bkt > B_CAP) ? 1u : 0u;
+        }
+        return;
+    }
+
+    // Pass 3: 64 WGs/row scatter (> B_thr -> cand, == B_thr -> bucket) or write o_keys on overflow.
+    {
+        const uint row = gl_WorkGroupID.y;
+        const uint chunk = gl_WorkGroupID.x;
+        if (row >= pc.rows) return;
+        const uint V = pc.vocab;
+        const uint chunk_len = (V + pc.wgs - 1u) / pc.wgs;
+        const uint start = chunk * chunk_len;
+        const uint end = min(V, start + chunk_len);
+        const bool use_mask = (pc.flags & 1u) != 0u;
+        const uint lbe = (pc.logits_row0 + row) * V;
+        const uint mbe = (pc.mask_row0 + row) * pc.mask_words;
+
+        const uint sb = row * 8u;
+        const uint b_thr = stats[sb + 0u];
+        const uint count_gt = stats[sb + 1u];
+        const uint overflow = stats[sb + 4u];
+        const uint cbase = pc.o_cand + row * (KMAX * 2u);
+        const uint bbase = pc.o_bucket + row * (B_CAP * 2u);
+        const uint kbase = pc.o_keys + row * V;
+
+        if (overflow != 0u) {
+            for (uint i = start + lid; i < end; i += 256u) {
+                stats[kbase + i] = eval_key(lbe, mbe, i, use_mask);
+            }
+        } else {
+            for (uint i = start + lid; i < end; i += 256u) {
+                uint key = eval_key(lbe, mbe, i, use_mask);
+                uint bk = key >> 21u;
+                if (bk > b_thr) {
+                    uint slot = atomicAdd(stats[sb + 5u], 1u);
+                    if (slot < count_gt) {
+                        stats[cbase + 2u * slot + 0u] = key;
+                        stats[cbase + 2u * slot + 1u] = i;
+                    }
+                } else if (bk == b_thr) {
+                    uint bslot = atomicAdd(stats[sb + 6u], 1u);
+                    if (bslot < B_CAP) {
+                        stats[bbase + 2u * bslot + 0u] = key;
+                        stats[bbase + 2u * bslot + 1u] = i;
+                    }
+                }
+            }
+        }
+    }
+}

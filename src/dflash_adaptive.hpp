@@ -160,8 +160,8 @@ inline float margin_to_conf(float margin) {
 //
 // Collapse / recovery invariant (P1): the promotion thresholds are strictly
 // below the maximum accepted count achievable at the lower cap:
-//   * at cap 2 a fully accepted cycle yields 2 accepted (> kPromote4 = 1.25),
-//   * at cap 4 a fully accepted cycle yields 4 accepted (> kPromote7 = 3.00).
+//   * at cap 2 a fully accepted cycle yields 2 accepted (> kPromote4 = 1.10),
+//   * at cap 4 a fully accepted cycle yields 4 accepted (> kPromote7 = 2.05).
 // So when a deterministic span returns after a low-confidence collapse, the
 // EMA is guaranteed to cross the next threshold in a bounded number of cycles
 // and recover 2 -> 4 -> 7; there is no permanent lock-in at nmax_ema = 2.

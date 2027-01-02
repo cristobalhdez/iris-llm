@@ -173,10 +173,199 @@ inline bool tensor_is_quantized(const std::string& name, const std::vector<uint6
     return true;
 }
 
+int repack_draft_q4(const std::string& in_path, const std::string& out_path, const std::string& mode) {
+    if (mode != "mlp" && mode != "all") {
+        std::fprintf(stderr, "error: --draft-q4-mode must be 'mlp' or 'all' (got '%s')\n", mode.c_str());
+        return 2;
+    }
+    if (!q4_format_selftest_quiet()) {
+        std::fprintf(stderr, "q4_format_selftest FAILED\n");
+        return 5;
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    struct FdWrap { int fd = -1; ~FdWrap() { if (fd >= 0) ::close(fd); } } in_g;
+    in_g.fd = ::open(in_path.c_str(), O_RDONLY);
+    if (in_g.fd < 0) throw std::runtime_error("cannot open draft input: " + in_path);
+    struct stat st{};
+    if (::fstat(in_g.fd, &st) != 0 || st.st_size < 20)
+        throw std::runtime_error("invalid draft IRIS file size: " + in_path);
+    const uint64_t fsz = (uint64_t)st.st_size;
+    char magic[4];
+    pread_exact(in_g.fd, magic, 4, 0);
+    if (std::memcmp(magic, IRIS_MAGIC, 4) != 0) throw std::runtime_error("bad IRIS magic in " + in_path);
+    uint32_t ver = 0, ntensors = 0;
+    uint64_t cfg_len = 0;
+    pread_exact(in_g.fd, &ver, 4, 4);
+    pread_exact(in_g.fd, &ntensors, 4, 8);
+    pread_exact(in_g.fd, &cfg_len, 8, 12);
+    if ((ver != 1 && ver != 2) || cfg_len > (64ull << 20) || 20ull + cfg_len > fsz || ntensors > (1u << 20))
+        throw std::runtime_error("invalid IRIS header in " + in_path);
+    std::string cfg_json((size_t)cfg_len, '\0');
+    uint64_t pos = 20;
+    pread_exact(in_g.fd, cfg_json.data(), (size_t)cfg_len, pos);
+    pos += cfg_len;
+    struct InEntry {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t in_dtype = 0;
+        uint64_t in_off = 0, in_nbytes = 0;
+        uint32_t out_dtype = 0;
+        uint64_t out_off = 0, out_nbytes = 0;
+        bool convert_q4 = false;
+    };
+    auto need = [&](uint64_t n) { if (n > fsz - pos) throw std::runtime_error("truncated draft header"); };
+    std::vector<InEntry> ents;
+    ents.reserve(ntensors);
+    uint32_t q4_cnt = 0;
+    for (uint32_t i = 0; i < ntensors; ++i) {
+        InEntry e;
+        need(4);
+        uint32_t nl = 0; pread_exact(in_g.fd, &nl, 4, pos); pos += 4;
+        if (nl > 4096u) throw std::runtime_error("draft tensor name too long");
+        need(nl);
+        e.name.resize(nl); pread_exact(in_g.fd, e.name.data(), nl, pos); pos += nl;
+        need(4);
+        uint32_t nd = 0; pread_exact(in_g.fd, &nd, 4, pos); pos += 4;
+        if (nd > 8u) throw std::runtime_error("draft tensor ndim > 8");
+        need((uint64_t)nd * 8ull);
+        e.dims.resize(nd);
+        for (uint32_t d = 0; d < nd; ++d) { pread_exact(in_g.fd, &e.dims[d], 8, pos); pos += 8; }
+        need(20);
+        pread_exact(in_g.fd, &e.in_dtype, 4, pos);
+        pread_exact(in_g.fd, &e.in_off, 8, pos + 4);
+        pread_exact(in_g.fd, &e.in_nbytes, 8, pos + 12);
+        pos += 20;
+        if (e.in_off > fsz || e.in_nbytes > fsz - e.in_off)
+            throw std::runtime_error("draft tensor bounds out of range: " + e.name);
+        bool want_q4 = false;
+        if (e.in_dtype == (uint32_t)DType::Q8_0 && e.dims.size() == 2) {
+            if (mode == "mlp") {
+                want_q4 = ends_with(e.name, ".ffn_gate.weight") ||
+                          ends_with(e.name, ".ffn_up.weight") ||
+                          ends_with(e.name, ".ffn_down.weight");
+            } else {
+                want_q4 = true;
+            }
+        }
+        if (want_q4) {
+            if (e.dims[0] == 0 || e.dims[1] == 0 || (e.dims[1] % Q4_GROUP) != 0)
+                throw std::runtime_error("draft Q4 tensor dim not multiple of 128: " + e.name);
+            if (e.dims[1] > 10240) {
+                std::fprintf(stderr, "WARN: draft Q4 tensor '%s' has IN=%llu > 10240 (requires WMMA Q4 at runtime)\n",
+                             e.name.c_str(), (unsigned long long)e.dims[1]);
+            }
+            uint64_t rows = e.dims[0], cols = e.dims[1];
+            auto mul_ok = [](uint64_t a, uint64_t b, const char* what) -> uint64_t {
+                if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a)
+                    throw std::runtime_error(std::string("draft integer overflow: ") + what);
+                return a * b;
+            };
+            uint64_t expect_q8 = mul_ok(mul_ok(rows, cols / Q8_BLOCK, "q8 blocks"), sizeof(BlockQ8_0), "q8 bytes");
+            if (e.in_nbytes != expect_q8)
+                throw std::runtime_error("draft Q8 nbytes mismatch: " + e.name);
+            e.convert_q4 = true;
+            e.out_dtype = (uint32_t)DType::Q4_AFFINE_G128;
+            e.out_nbytes = mul_ok(mul_ok(rows, cols / Q4_GROUP, "q4 groups"), sizeof(BlockQ4AffineG128), "q4 bytes");
+            ++q4_cnt;
+        } else {
+            e.out_dtype = e.in_dtype;
+            e.out_nbytes = e.in_nbytes;
+        }
+        ents.push_back(std::move(e));
+    }
+    auto build_hdr = [&](uint64_t dstart) {
+        std::vector<uint8_t> h;
+        auto put = [&](const void* p, size_t n) {
+            size_t o = h.size(); h.resize(o + n); std::memcpy(h.data() + o, p, n);
+        };
+        put(IRIS_MAGIC, 4);
+        uint32_t v = ver, nt = (uint32_t)ents.size();
+        uint64_t cl = cfg_json.size();
+        put(&v, 4); put(&nt, 4); put(&cl, 8);
+        put(cfg_json.data(), cfg_json.size());
+        uint64_t cur = dstart;
+        for (auto& e : ents) {
+            uint32_t nl = (uint32_t)e.name.size();
+            uint32_t nd = (uint32_t)e.dims.size();
+            put(&nl, 4); put(e.name.data(), nl);
+            put(&nd, 4);
+            for (uint64_t d : e.dims) put(&d, 8);
+            e.out_off = cur;
+            put(&e.out_dtype, 4); put(&e.out_off, 8); put(&e.out_nbytes, 8);
+            cur += e.out_nbytes;
+        }
+        while ((h.size() & 63u) != 0u) h.push_back(0);
+        return h;
+    };
+    auto probe = build_hdr(0);
+    auto hdr = build_hdr(probe.size());
+    if (hdr.size() != probe.size()) throw std::runtime_error("draft header size instability");
+
+    std::string tmp_out = out_path + ".tmp." + std::to_string((long)::getpid());
+    struct OutGuard {
+        int fd = -1; std::string path; bool committed = false;
+        ~OutGuard() { if (fd >= 0) ::close(fd); if (!committed && !path.empty()) ::unlink(path.c_str()); }
+    } out_g;
+    out_g.path = tmp_out;
+    out_g.fd = ::open(tmp_out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out_g.fd < 0) throw std::runtime_error("cannot create " + tmp_out);
+    auto write_exact = [&](const void* p, size_t n, uint64_t off) {
+        const char* c = (const char*)p;
+        while (n > 0) {
+            ssize_t w = ::pwrite(out_g.fd, c, n, (off_t)off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) throw std::runtime_error("pwrite failed on draft output");
+            c += w; off += (uint64_t)w; n -= (size_t)w;
+        }
+    };
+    write_exact(hdr.data(), hdr.size(), 0);
+    uint64_t total_out = hdr.size();
+    for (const auto& e : ents) {
+        if (e.convert_q4) {
+            uint64_t rows = e.dims[0], cols = e.dims[1];
+            uint64_t q8_row_bytes = (cols / Q8_BLOCK) * sizeof(BlockQ8_0);
+            uint64_t q4_row_bytes = (cols / Q4_GROUP) * sizeof(BlockQ4AffineG128);
+            std::vector<BlockQ8_0> q8_row((size_t)(cols / Q8_BLOCK));
+            std::vector<float> frow((size_t)cols);
+            std::vector<BlockQ4AffineG128> q4_row;
+            q4_row.reserve((size_t)(cols / Q4_GROUP));
+            for (uint64_t r = 0; r < rows; ++r) {
+                pread_exact(in_g.fd, q8_row.data(), (size_t)q8_row_bytes, e.in_off + r * q8_row_bytes);
+                dequantize_q8_0_row(q8_row.data(), (size_t)(cols / Q8_BLOCK), frow.data());
+                q4_row.clear();
+                quantize_q4_affine_g128_row(frow.data(), (size_t)cols, q4_row);
+                write_exact(q4_row.data(), (size_t)q4_row_bytes, e.out_off + r * q4_row_bytes);
+            }
+        } else {
+            std::vector<uint8_t> buf((size_t)e.in_nbytes);
+            pread_exact(in_g.fd, buf.data(), buf.size(), e.in_off);
+            write_exact(buf.data(), buf.size(), e.out_off);
+        }
+        total_out += e.out_nbytes;
+    }
+    if (::fsync(out_g.fd) != 0) throw std::runtime_error("fsync draft output failed");
+    int cfd = out_g.fd; out_g.fd = -1;
+    if (::close(cfd) != 0) throw std::runtime_error("close draft output failed");
+    if (::rename(tmp_out.c_str(), out_path.c_str()) != 0)
+        throw std::runtime_error("rename draft output failed");
+    out_g.committed = true;
+    {
+        std::string pdir = dirname_of(out_path);
+        if (pdir.empty()) pdir = ".";
+        int dfd = ::open(pdir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "iris-quantize: repacked draft (%s, q4_tensors=%u/%zu) %.2f MB -> %.2f MB in %.2fs -> %s\n",
+                 mode.c_str(), q4_cnt, ents.size(), (double)fsz / 1e6, (double)total_out / 1e6, secs, out_path.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
-    std::string index_path, config_path, out_path, keep_q8_spec, preset;
+    std::string index_path, config_path, out_path, keep_q8_spec, preset, repack_draft_in;
+    std::string draft_q4_mode = "mlp";
     bool keep_q8_seen = false, preset_seen = false;
     int bits = 8;
     for (int i = 1; i < argc; ++i) {
@@ -184,6 +373,8 @@ int main(int argc, char** argv) try {
         if (a == "--index" && i + 1 < argc) index_path = argv[++i];
         else if (a == "--config" && i + 1 < argc) config_path = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (a == "--repack-draft-q4" && i + 1 < argc) repack_draft_in = argv[++i];
+        else if (a == "--draft-q4-mode" && i + 1 < argc) draft_q4_mode = argv[++i];
         else if (a == "--bits" && i + 1 < argc) {
             std::string bs = argv[++i];
             char* bend = nullptr;
@@ -199,7 +390,11 @@ int main(int argc, char** argv) try {
         else if (a == "--preset" && i + 1 < argc) { preset = argv[++i]; preset_seen = true; }
         else if (a == "--quant-ple-proj") g_quant_ple_proj = true;
         else if (a == "--fwht-q3-mlp") g_fwht_q3_mlp = true;
-        else { std::fprintf(stderr, "usage: iris-quantize --index model.safetensors.index.json --config config.json --out model.iris [--bits 4|8] [--keep-q8 substr1,substr2 | --bits 4 --preset q4mix|q4mix-s1|q4mix-s2|q4mix-s3] [--quant-ple-proj] [--fwht-q3-mlp]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: iris-quantize --index model.safetensors.index.json --config config.json --out model.iris [--bits 4|8] [--keep-q8 substr1,substr2 | --bits 4 --preset q4mix|q4mix-s1|q4mix-s2|q4mix-s3] [--quant-ple-proj] [--fwht-q3-mlp]\n       iris-quantize --repack-draft-q4 dflash-q8.iris --out dflash-q4mlp.iris [--draft-q4-mode mlp|all]\n"); return 2; }
+    }
+    if (!repack_draft_in.empty()) {
+        if (out_path.empty()) { std::fprintf(stderr, "error: --repack-draft-q4 requires --out\n"); return 2; }
+        return repack_draft_q4(repack_draft_in, out_path, draft_q4_mode);
     }
     if (bits != 4 && bits != 8) { std::fprintf(stderr, "unsupported --bits %d (use 4 or 8)\n", bits); return 2; }
     if (const char* ev = std::getenv("IRIS_QUANT_FWHT_Q3")) {

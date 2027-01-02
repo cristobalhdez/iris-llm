@@ -430,6 +430,26 @@ static void test_stepper_equiv() {
         CHECK(st.step(0.1f) == false, "r1 step miss");
         CHECK(st.stopped(), "stopped flag set");
     }
+    // Greedy override thresholds: looser margin gate keeps more drafts on greedy
+    // while invalid override cleanly falls back to the base IRIS_DFLASH_CONF_MIN.
+    {
+        ConfThresholds base{};
+        CHECK(parse_conf_thresholds("0.20,0.08,0.12", base), "parse base");
+        ConfThresholds greedy = base;
+        CHECK(parse_conf_thresholds("0.08,0.02,0.05", greedy), "parse greedy override");
+        const float margins[4] = {0.35f, 0.25f, 0.25f, 0.25f}; // conf ~0.295, 0.221, 0.221, 0.221
+        float confs[4];
+        for (int i = 0; i < 4; ++i) confs[i] = margin_to_conf(margins[i]);
+        bool b_base = false, b_greedy = false;
+        const int m_base = gate_draft_length(confs, 4, base, &b_base);
+        const int m_greedy = gate_draft_length(confs, 4, greedy, &b_greedy);
+        CHECK(m_greedy > m_base && m_greedy == 2 && !b_greedy,
+              "looser greedy conf override should keep longer draft prefix (base=%d greedy=%d)", m_base, m_greedy);
+        ConfThresholds bad = base;
+        if (!parse_conf_thresholds("bad,values", bad)) bad = base;
+        CHECK(near(bad.theta_step, base.theta_step, 1e-6) && near(bad.theta_chain, base.theta_chain, 1e-6) &&
+              near(bad.theta_bail, base.theta_bail, 1e-6), "invalid greedy override must fall back to base conf_th");
+    }
 }
 
 int main() {

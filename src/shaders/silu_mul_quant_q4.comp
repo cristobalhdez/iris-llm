@@ -1,0 +1,76 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+// IRIS_DRAFT_Q4=1: Fused Y = silu(gate) * up -> Q4 G=128 activation split planes
+// (bit-exact with silu(a)*b -> quantize_q4_act). Requires IN % 128 == 0.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer QD { uint qd[]; };
+layout(std430, binding = 3) writeonly buffer QM { uint qm[]; };
+layout(push_constant) uniform PC { uint T; uint IN; } pc;
+
+float silu(float x) { return x / (1.0 + exp(-x)); }
+float round_even(float x) {
+    float r = floor(x);
+    float diff = x - r;
+    if (diff > 0.5) return r + 1.0;
+    if (diff == 0.5 && mod(r, 2.0) != 0.0) return r + 1.0;
+    return r;
+}
+float div_rn(float a, float b) { return float(double(a) / double(b)); }
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint total = pc.T * (pc.IN >> 7u);
+    if (g >= total) return;
+    vec4 ga = a4[g * 32u + lane];
+    vec4 ub = b4[g * 32u + lane];
+    vec4 y = vec4(silu(ga.x) * ub.x, silu(ga.y) * ub.y,
+                  silu(ga.z) * ub.z, silu(ga.w) * ub.w);
+    vec4 av = abs(y);
+    float m4 = max(max(av.x, av.y), max(av.z, av.w));
+    float amax = subgroupClusteredMax(m4, 32u);
+    float d = 0.0;
+    float id = 0.0;
+    if (amax != 0.0) {
+        d = div_rn(amax, 127.0);
+        id = div_rn(127.0, amax);
+    }
+    int q0 = int(clamp(round_even(y.x * id), -127.0, 127.0));
+    int q1 = int(clamp(round_even(y.y * id), -127.0, 127.0));
+    int q2 = int(clamp(round_even(y.z * id), -127.0, 127.0));
+    int q3 = int(clamp(round_even(y.w * id), -127.0, 127.0));
+    int sl = q0 + q1 + q2 + q3;
+    int Sx = subgroupClusteredAdd(sl, 32u);
+    uint word = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) |
+                ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+    qd[g * 32u + lane] = word;
+    if (lane == 0u) qm[g] = f32_to_f16(d) | ((uint(Sx) & 0xFFFFu) << 16);
+}
