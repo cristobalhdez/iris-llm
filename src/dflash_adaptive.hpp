@@ -170,11 +170,13 @@ inline float margin_to_conf(float margin) {
 // even when EMA dynamics alone stay below kPromote4.
 class NmaxEma {
 public:
-    static constexpr int kWindow = 8;            // EMA time constant (alpha = 1/8)
+    static constexpr int kWindow = 8;             // EMA time constant (alpha = 1/8)
     static constexpr double kAlpha = 1.0 / (double)kWindow;
-    static constexpr double kPromote4 = 1.25;    // < 2.0 (max accepted at cap 2)
-    static constexpr double kPromote7 = 3.00;    // < 4.0 (max accepted at cap 4)
-    static constexpr int kProbeAfterStuck = 16;  // floor cycles before a 1-cycle probe
+    static constexpr int kInitialCap = 4;         // cold-start cap (matches baseline default nmax=4)
+    static constexpr double kPromote4 = 1.10;     // < 2.0 (max accepted at cap 2)
+    static constexpr double kPromote7 = 2.05;     // > 2.0 && < 4.0 (p_acc >= ~0.75 at cap 4 unlocks cap 7)
+    static constexpr int kProbeAfterStuck = 16;   // floor-2 cycles before a 1-cycle cap-4 probe
+    static constexpr int kProbe7AfterStuck = 8;   // cap-4 cycles before a 1-cycle cap-7 probe
 
     // Bias-corrected EMA of accepted-drafts-per-cycle.
     double ema() const {
@@ -182,15 +184,16 @@ public:
         const double corr = 1.0 - std::pow(1.0 - kAlpha, (double)samples_);
         return corr > 0.0 ? raw_ / corr : 0.0;
     }
-    // Cap in {2, 4, 7} derived from the EMA alone.
+    // Cap in {2, 4, 7} derived from the EMA alone (starts at kInitialCap=4 before sample 1).
     int ema_cap() const {
+        if (samples_ <= 0) return kInitialCap;
         const double e = ema();
         if (e >= kPromote7) return 7;
         if (e >= kPromote4) return 4;
         return 2;
     }
     // Pre-lm_head cap for the next cycle, clamped to [0, ceiling]. A pending
-    // probe is consumed here (only when ceiling allows cap 4).
+    // probe is consumed here (only when ceiling allows the probe target).
     int cap_for_cycle(int ceiling) {
         int cap = ema_cap();
         probe_this_cycle_ = false;
@@ -198,6 +201,10 @@ public:
             cap = 4;
             probe_this_cycle_ = true;
             probe_pending_ = false;
+        } else if (cap == 4 && probe7_pending_ && ceiling >= 7) {
+            cap = 7;
+            probe_this_cycle_ = true;
+            probe7_pending_ = false;
         }
         if (ceiling >= 0 && cap > ceiling) cap = ceiling;
         if (cap < 0) cap = 0;
@@ -209,7 +216,7 @@ public:
     int probes_scheduled() const { return probes_scheduled_; }
 
     // Update with the cycle that just finished. accepted is the number of
-    // accepted draft tokens (0..m). A policy bailout contributes 0, but the
+    // accepted draft tokens (0..m). A policy bailout contributes 0, and the
     // bias-corrected EMA recovers as soon as acceptance returns. cap_used is
     // the pre-lm_head cap returned by cap_for_cycle() for that cycle.
     void note_cycle(int cap_used, int accepted) {
@@ -218,6 +225,8 @@ public:
         raw_ = (1.0 - kAlpha) * raw_ + kAlpha * (double)accepted;
         const int base = ema_cap();
         if (cap_used <= 2 && base <= 2) {
+            stuck4_ = 0;
+            probe7_pending_ = false;
             if (probe_this_cycle_) {
                 stuck_ = 0;  // probe cycle already re-measured
             } else if (++stuck_ >= kProbeAfterStuck) {
@@ -225,8 +234,20 @@ public:
                 stuck_ = 0;
                 ++probes_scheduled_;
             }
+        } else if (base == 4 && cap_used <= 4) {
+            stuck_ = 0;
+            probe_pending_ = false;
+            if (probe_this_cycle_) {
+                stuck4_ = 0;
+            } else if (++stuck4_ >= kProbe7AfterStuck) {
+                probe7_pending_ = true;
+                stuck4_ = 0;
+                ++probes_scheduled_;
+            }
         } else {
             stuck_ = 0;
+            stuck4_ = 0;
+            if (base >= 7) probe7_pending_ = false;
         }
     }
 
@@ -234,7 +255,9 @@ private:
     double raw_ = 0.0;
     int samples_ = 0;
     int stuck_ = 0;
+    int stuck4_ = 0;
     bool probe_pending_ = false;
+    bool probe7_pending_ = false;
     bool probe_this_cycle_ = false;
     int probes_scheduled_ = 0;
 };

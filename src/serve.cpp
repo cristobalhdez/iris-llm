@@ -2999,8 +2999,8 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         // Opt-in IRIS_GPU_SPEC_SAMPLE=1 (default OFF, fail-closed).
         const bool use_gpu_spec = model.gpu_spec_eligible(sp.top_k, sp.repeat_penalty)
             && std::isfinite(sp.temp) && sp.temp > 0.0f && model.dump_dir.empty()
-            && nmax <= 15 && (uint32_t)(nmax + 1) <= model.spec_rows
-            && (2 * nmax + 3) <= 64;
+            && nmax_ceiling <= 15 && (uint32_t)(nmax_ceiling + 1) <= model.spec_rows
+            && (2 * nmax_ceiling + 3) <= 64;
         const uint32_t spec_mask_words = (uint32_t)((V + 31) / 32);
         auto build_gpu_mask = [&](const JsonGrammarGuard* g, std::vector<uint32_t>& out) {
             out.assign(spec_mask_words, 0xFFFFFFFFu);
@@ -3317,10 +3317,11 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
         const bool fast_cycle = env_on_greedy("IRIS_DFLASH_FAST_CYCLE")
             && !use_grammar
             && model.p_argmax.pipe != VK_NULL_HANDLE && model.dump_dir.empty();
-        // Adaptive greedy needs the CPU draft logit rows to measure the greedy
-        // margin (top1 - top2); fast_cycle keeps its GPU argmax_rows path and
-        // stays fixed-nmax until a GPU margin hook (R1/R5 merge) lands.
-        const bool adaptive_greedy = adaptive_nmax && !fast_cycle;
+        // Adaptive greedy reads the top1-top2 logit margin directly from the GPU
+        // argmax_rows kernel on fast_cycle (zero logit download), or from the CPU
+        // draft logit rows when fast_cycle is off (e.g. JSON grammar active).
+        const bool gpu_adaptive_greedy = adaptive_nmax && fast_cycle && model.argmax_margin_ok;
+        const bool adaptive_greedy = adaptive_nmax && (!fast_cycle || model.argmax_margin_ok);
         const int block_cap = std::min(block_T - 1, std::max(0, (int)model.MAX_T - 1));
         const char* spec_nmax_env = std::getenv("IRIS_DFLASH_SPEC_NMAX");
         const bool spec_nmax_set = spec_nmax_env && spec_nmax_env[0] != '\0';
@@ -3356,8 +3357,18 @@ void run_generation(ServerState& st, const std::vector<int>& ids, int max_tokens
             float conf0 = 0.0f;
             if (nmax_use > 0) {
                 if (fast_cycle) {
-                    auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
-                    for (const auto& a : dam) drafts.push_back(a.id);
+                    auto dam = model.argmax_rows_from(cmd, model.b_draft_out, 1, nmax_use, false, false, -1, 0, gpu_adaptive_greedy);
+                    if (gpu_adaptive_greedy) {
+                        iris_dflash_adaptive::GateStepper gate(conf_th);
+                        for (size_t r = 0; r < dam.size(); ++r) {
+                            const float conf = iris_dflash_adaptive::margin_to_conf(dam[r].margin);
+                            if (r == 0) conf0 = conf;
+                            if (!gate.step(conf)) { gate_bail = gate.bail(); break; }
+                            drafts.push_back(dam[r].id);
+                        }
+                    } else {
+                        for (const auto& a : dam) drafts.push_back(a.id);
+                    }
                 } else {
                     auto dlog = model.lm_head_rows_from(cmd, model.b_draft_out, 1, nmax_use, false);
                     iris_dflash_adaptive::GateStepper gate(conf_th);
@@ -4429,13 +4440,8 @@ int main(int argc, char** argv) {
     if (env_on_greedy("IRIS_DFLASH_ADAPTIVE_NMAX")) {
         std::fprintf(stderr,
                      "IRIS_DFLASH_ADAPTIVE_NMAX=1 active (draft-side confidence gate m in {0,1..7}, "
-                     "8-cycle EMA pre-lm_head cap nmax_ema in {2,4,7}, target-lossless; "
-                     "IRIS_DFLASH_CONF_MIN=step,chain,bail defaults 0.20,0.08,0.12)\n");
-        if (env_on_greedy("IRIS_DFLASH_FAST_CYCLE"))
-            std::fprintf(stderr,
-                         "IRIS_DFLASH_ADAPTIVE_NMAX=1 note: IRIS_DFLASH_FAST_CYCLE=1 keeps greedy "
-                         "fast-cycle at fixed nmax (GPU argmax_rows untouched; adaptive greedy gate "
-                         "disabled for fast-cycle greedy only)\n");
+                     "8-cycle EMA pre-lm_head cap nmax_ema in {2,4,7} + GPU fast-cycle margin gate, "
+                     "target-lossless; IRIS_DFLASH_CONF_MIN=step,chain,bail defaults 0.20,0.08,0.12)\n");
         std::fflush(stderr);
     }
     sockaddr_in addr{};

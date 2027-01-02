@@ -1,0 +1,112 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Fused pre-attention RMSNorm + Q8 block32 activation quantize.
+// Bit-exact with sequential rmsnorm -> quantize_q8.
+// Requires H <= 4096 && H % 32 == 0; one workgroup (256 threads) per row.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer Q { uint qb[]; };
+layout(push_constant) uniform PC { uint rows; uint H; float eps; } pc;
+shared double sh[256];
+shared float sy[4096];
+
+float round_even(float x) {
+    float r = floor(x);
+    float diff = x - r;
+    if (diff > 0.5) return r + 1.0;
+    if (diff == 0.5 && mod(r, 2.0) != 0.0) return r + 1.0;
+    return r;
+}
+float div_rn(float a, float b) { return float(double(a) / double(b)); }
+uint f32_to_f16(float f) {
+    uint x = floatBitsToUint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int e = int((x >> 23) & 0xFFu) - 127;
+    uint mant = x & 0x7FFFFFu;
+    if (e == 128) return sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u);
+    if (e > 15) return sign | 0x7C00u;
+    if (e < -14) {
+        if (e < -25) return sign;
+        uint m = 0x800000u | mant;
+        uint ush = uint(13 + (-14 - e));
+        uint k = m >> ush;
+        uint rem = m & ((1u << ush) - 1u);
+        uint hw = 1u << (ush - 1u);
+        if (rem > hw || (rem == hw && (k & 1u) != 0u)) k += 1u;
+        return sign | k;
+    }
+    uint hexp = uint(e + 15);
+    uint hmant = mant >> 13;
+    uint rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hmant & 1u) != 0u)) {
+        hmant += 1u;
+        if (hmant == 0x400u) { hmant = 0u; hexp += 1u; if (hexp >= 31u) return sign | 0x7C00u; }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint H = pc.H;
+    uint rh = r * H;
+    double ss = 0.0;
+    for (uint i = tid; i < H; i += 256u) {
+        float v = x[rh + i];
+        float sq = v * v;
+        ss += double(sq);
+    }
+    sh[tid] = ss;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1u) {
+        if (tid < st) sh[tid] += sh[tid + st];
+        barrier();
+    }
+    float mean = float(sh[0] / double(H));
+    float me = mean + pc.eps;
+    float sq_me = sqrt(me);
+    float scale = float(1.0 / double(sq_me));
+    for (uint i = tid; i < H; i += 256u) {
+        precise float y = x[rh + i] * scale;
+        y = y * w[i];
+        sy[i] = y;
+    }
+    barrier();
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint nb = H >> 5u;
+    uint sub = lane & 7u;
+    uint cluster = lane >> 3u;
+    for (uint b = wave * 4u + cluster; b < nb; b += 32u) {
+        uint base = b * 32u + sub * 4u;
+        vec4 y4 = vec4(sy[base + 0u], sy[base + 1u], sy[base + 2u], sy[base + 3u]);
+        vec4 av = abs(y4);
+        float m4 = max(max(av.x, av.y), max(av.z, av.w));
+        float amax = subgroupClusteredMax(m4, 8u);
+        float d = 0.0;
+        float id = 0.0;
+        if (sub == 0u) {
+            d = div_rn(amax, 127.0);
+            id = (amax != 0.0) ? div_rn(127.0, amax) : 0.0;
+        }
+        uint src = lane & ~7u;
+        d = subgroupShuffle(d, src);
+        id = subgroupShuffle(id, src);
+        int q0 = int(round_even(y4.x * id));
+        int q1 = int(round_even(y4.y * id));
+        int q2 = int(round_even(y4.z * id));
+        int q3 = int(round_even(y4.w * id));
+        if (q0 > 127) q0 = 127; if (q0 < -127) q0 = -127;
+        if (q1 > 127) q1 = 127; if (q1 < -127) q1 = -127;
+        if (q2 > 127) q2 = 127; if (q2 < -127) q2 = -127;
+        if (q3 > 127) q3 = 127; if (q3 < -127) q3 = -127;
+        uint qbase = (r * nb + b) * 9u;
+        if (sub == 0u) qb[qbase] = f32_to_f16(d);
+        uint word = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) |
+                    ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+        qb[qbase + 1u + sub] = word;
+    }
+}

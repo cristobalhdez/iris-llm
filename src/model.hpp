@@ -122,6 +122,8 @@ public:
     bool prefix_lazy_draft_kv = false;   // IRIS_PREFIX_LAZY_DRAFT_KV=1: E5 track valid [lo,hi) draft_kv range so SWA pruning stays sound with --prefix-reuse (default OFF)
     bool q4_lds_ring = false;            // IRIS_Q4_LDS_RING=1: E2 2-stage 30.7 KB LDS ring for bk64 & gate_up_gelu (default OFF)
     bool q8_wmma_fast_scale = false;     // IRIS_Q8_WMMA_FAST_SCALE=1: E3b scale-only fast path in matmul_q8_wmma (default OFF)
+    bool q8_verify_fast = false;         // IRIS_Q8_VERIFY_FAST=1: prefetched Q8 WMMA16 (T=1..16) + sibling overlap + Q8 norm/interlayer fusion (default OFF)
+    bool verify_fuse = false;            // IRIS_VERIFY_FUSE=1 (or implied by IRIS_Q8_VERIFY_FAST=1): keep bit-exact norm/quant/QKV fusions active on verify (T<=16)
     bool gpu_spec_sample = false;        // IRIS_GPU_SPEC_SAMPLE=1: opt-in fused GPU softcap + truncated-softmax rejection sampler (default OFF, fail-closed)
     bool fuse_gate_up_l2_quant = false;  // IRIS_FUSE_GATE_UP_L2_QUANT=1: E4 L2 last-arriver quantize inside gate_up_gelu_ring (default OFF)
     bool fuse_verify_gate_up = false;    // IRIS_FUSE_VERIFY_GATE_UP=1: opt-in BM=16 BN=32 fused gate+up+gelu_l2q verify + BN=32 w.down (default OFF)
@@ -164,6 +166,10 @@ public:
     bool q4_tiled_pf_policy_auto = true;
     bool q8_tbatch_ok = false;
     bool q8_wmma16_ok = false;
+    bool q8_wmma16_pf_ok = false;        // IRIS_Q8_VERIFY_FAST=1 matmul_q8_wmma16_pf selftest
+    bool rmsnorm_quant_q8_ok = false;    // IRIS_Q8_VERIFY_FAST=1 rmsnorm_quant_q8 selftest
+    bool add_scale_rmsnorm_quant_q8_ok = false; // IRIS_Q8_VERIFY_FAST=1 add_scale_rmsnorm_quant_q8 selftest
+    bool argmax_margin_ok = false;       // argmax_rows top1-top2 margin selftest
     bool wmma16_lmhead = false; // route Q8 verify lm_head (cn 2..16) to p_matmul_q8_wmma16
     bool dec_attn_ok = false;
     bool batch_verify_attn = false;     // IRIS_BATCH_VERIFY_ATTN=1: single-KV-read batched split-K verify attn + draft_attn_d128_v2 (opt-in, default OFF)
@@ -174,7 +180,7 @@ public:
     TopW top;
     std::vector<LayerW> layers;
 
-    Pipeline p_matmul_q8, p_matmul_q8t, p_matmul_q8_tiled, p_matmul_q8_wmma, p_matmul_q8_wmma_fast_scale, p_matmul_q8_wmma16, p_matmul_f32, p_matmul_f32_tiled, p_matmul_f32_wmma_f16, p_matmul_f32_tbatch, p_rmsnorm, p_embed, p_embed_q4, p_rope;
+    Pipeline p_matmul_q8, p_matmul_q8t, p_matmul_q8_tiled, p_matmul_q8_wmma, p_matmul_q8_wmma_fast_scale, p_matmul_q8_wmma16, p_matmul_q8_wmma16_pf, p_matmul_f32, p_matmul_f32_tiled, p_matmul_f32_wmma_f16, p_matmul_f32_tbatch, p_rmsnorm, p_embed, p_embed_q4, p_rope;
     Pipeline p_attn_scores, p_softmax, p_attn_value, p_dec_attn_d256, p_dec_attn_d512, p_dec_attn_combine;
     Pipeline p_dec_attn_tbatch_d256, p_dec_attn_tbatch_d512, p_dec_attn_combine_tbatch;
     Pipeline p_fa2_d256, p_fa2_d512;
@@ -183,9 +189,10 @@ public:
     Pipeline p_fa2_d256_online_v3, p_fa2_d512_online_v3;
     Pipeline p_fa2_d256_online_v4, p_fa2_d512_online_v4;
     Pipeline p_fa2_d256_online_v5, p_fa2_d512_online_v5;
-    Pipeline p_gelu_mul, p_gelu_mul_ple, p_gelu_mul_quant_q8, p_gelu_mul_quant_q4, p_add_rmsnorm_quant_q8, p_add_rmsnorm_quant_q4, p_add_scale_rmsnorm_quant_q4, p_add, p_scale, p_ple_combine, p_softcap;
+    Pipeline p_gelu_mul, p_gelu_mul_ple, p_gelu_mul_quant_q8, p_gelu_mul_quant_q4, p_add_rmsnorm_quant_q8, p_add_rmsnorm_quant_q4, p_add_scale_rmsnorm_quant_q4, p_add_scale_rmsnorm_quant_q8, p_add, p_scale, p_ple_combine, p_softcap;
     Pipeline p_rmsnorm_add;
     Pipeline p_rmsnorm_quant_q4;
+    Pipeline p_rmsnorm_quant_q8;
     Pipeline p_qkv_norm_rope_kv16;
     Pipeline p_kv_rope_shift_f16;
     Pipeline p_rmsnorm_add_quant_q4;
@@ -255,11 +262,11 @@ public:
     // layers (first_shared..n_layers-1) only evaluate the trailing rows needed for
     // final logits (0 on non-final chunks, 1 on final chunk) and DFlash taps.
     void forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inject_draft = true, bool verify_decode_attn = false, bool commit_prefix = true, int kv_slot = 0, const int* row_pos = nullptr, const int* row_slot = nullptr, int prefill_tail_rows = -1, int total_prompt_len = -1);
-    void q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale);
+    void q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale, bool sync = true);
     void draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0 = 0, int kv_slot = 0);
-    void q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant);
-    // Result row of a GPU-side argmax over logits: greedy token id and its max value.
-    struct ArgmaxRow { int32_t id = 0; float val = 0.0f; };
+    void q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant, bool sync = true);
+    // Result row of a GPU-side argmax over logits: greedy token id, max value, and optional top1-top2 margin.
+    struct ArgmaxRow { int32_t id = 0; float val = 0.0f; float margin = 0.0f; };
 
     // Runs the draft transformer block (embed -> layers -> output norm) writing the
     // final hidden rows into b_draft_out WITHOUT the lm_head projection. The draft
@@ -278,7 +285,7 @@ public:
     // argmax_rows.comp: returns `count` (token_id, max_value) rows, reading back
     // only count*8 bytes instead of count*vocab*4.
     std::vector<ArgmaxRow> argmax_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar = false,
-                                            int mask_row0 = -1, int mask_words = 0);
+                                            int mask_row0 = -1, int mask_words = 0, bool want_margin = false);
 
     // ---- Opt-in IRIS_GPU_SPEC_SAMPLE=1 fused GPU speculative sampler (default OFF) ----
     // GPU path requires 1 <= top_k <= 512 (<= vocab) and repeat_penalty == 1; any

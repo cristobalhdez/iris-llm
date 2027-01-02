@@ -178,34 +178,41 @@ static void test_margin_conf() {
 
 static void test_ema() {
     // Structural invariants: promotion thresholds strictly below the max
-    // accepted count achievable at the lower cap (guarantees recovery).
-    CHECK(NmaxEma::kPromote4 < 2.0, "kPromote4 must be < 2.0 (max accepted at cap 2)");
-    CHECK(NmaxEma::kPromote7 < 4.0, "kPromote7 must be < 4.0 (max accepted at cap 4)");
+    // accepted count achievable at the lower cap (guarantees recovery), and
+    // kPromote7 > 2.0 so cap 2 promotes cleanly 2 -> 4 -> 7.
+    CHECK(NmaxEma::kInitialCap == 4, "kInitialCap must match baseline nmax=4");
+    CHECK(NmaxEma::kPromote4 < 2.0 && NmaxEma::kPromote4 > 1.0, "kPromote4 in (1.0, 2.0)");
+    CHECK(NmaxEma::kPromote7 > 2.0 && NmaxEma::kPromote7 < 4.0, "kPromote7 in (2.0, 4.0)");
     CHECK(near(NmaxEma::kAlpha, 1.0 / 8.0, 1e-12), "alpha == 1/8");
     CHECK(NmaxEma::kWindow == 8, "window == 8");
 
-    // 1) Fresh state: cap starts at floor 2; deterministic full acceptance
-    //    promotes 2 -> 4 -> 7 without lock-in.
+    // 1) Fresh state: cap starts at kInitialCap=4 (no cold-start penalty vs
+    //    baseline nmax=4); deterministic full acceptance promotes 4 -> 7 on
+    //    cycle 1, and a zero-acceptance cycle 0 drops immediately to cap 2.
     {
         NmaxEma e;
         CHECK(e.ema() == 0.0, "fresh ema 0");
-        CHECK(e.cap_for_cycle(7) == 2, "initial cap 2");
+        CHECK(e.cap_for_cycle(7) == 4, "initial cap 4");
         int cap = e.cap_for_cycle(7);
-        int cycles_to_4 = -1, cycles_to_7 = -1;
-        for (int c = 1; c <= 40; ++c) {
+        int cycles_to_7 = -1;
+        for (int c = 1; c <= 20; ++c) {
             const int used = cap;
             CHECK(used == 2 || used == 4 || used == 7, "cap must be in {2,4,7}: %d", used);
             e.note_cycle(used, used);  // full acceptance at the chosen cap
             cap = e.cap_for_cycle(7);
-            if (cycles_to_4 < 0 && cap == 4) cycles_to_4 = c;
             if (cycles_to_7 < 0 && cap == 7) cycles_to_7 = c;
         }
-        CHECK(cycles_to_4 > 0 && cycles_to_4 <= 2, "recovery to 4 took %d cycles", cycles_to_4);
-        CHECK(cycles_to_7 > 0 && cycles_to_7 <= 12, "recovery to 7 took %d cycles", cycles_to_7);
+        CHECK(cycles_to_7 == 1, "promotion 4 -> 7 on full acceptance took %d cycles", cycles_to_7);
         CHECK(cap == 7, "final cap should be 7, got %d", cap);
+
+        NmaxEma e_bail;
+        CHECK(e_bail.cap_for_cycle(7) == 4, "initial cap 4");
+        e_bail.note_cycle(4, 0);
+        CHECK(e_bail.cap_for_cycle(7) == 2, "zero acceptance on cycle 0 must drop to cap 2");
     }
 
-    // 2) Bias correction: a single accepted=2 sample reads ema == 2.0 (not 0.25).
+    // 2) Bias correction: a single accepted=2 sample reads ema == 2.0 (not 0.25)
+    //    and lands in cap 4 (since 1.10 <= 2.0 < 2.05).
     {
         NmaxEma e;
         e.note_cycle(2, 2);
@@ -213,23 +220,45 @@ static void test_ema() {
         CHECK(e.ema_cap() == 4, "ema_cap after one accepted=2 should be 4");
     }
 
-    // 3) Collapse then deterministic return: 64 zero-acceptance cycles keep the
-    //    cap at 2 (with periodic probes), then full acceptance must recover
-    //    to 4 and 7; never a permanent lock-in at 2.
+    // 2b) Realistic sampled-code acceptance (~75% per token -> mean ~2.1 accepted at cap 4,
+    //     e.g. alternating 2 and 3 accepted drafts) must promote to cap 7 instead of
+    //     deadlocking at cap 4 (which happened under the old kPromote7 = 3.00).
+    {
+        NmaxEma e;
+        int promoted7 = -1;
+        for (int c = 1; c <= 16; ++c) {
+            const int used = e.cap_for_cycle(7);
+            const int acc = (c % 2 == 0) ? 3 : 2;  // mean 2.5 accepted at cap 4
+            e.note_cycle(used, acc);
+            if (e.cap_for_cycle(7) == 7) { promoted7 = c; break; }
+        }
+        CHECK(promoted7 > 0 && promoted7 <= 4, "75%%-acceptance code must unlock cap 7 quickly, got %d", promoted7);
+    }
+
+    // 3) Collapse then deterministic return: 64 zero-acceptance cycles drop
+    //    after cycle 0 to cap 2 (with periodic cap-4 probes), then full
+    //    acceptance recovers 2 -> 4 -> 7 without lock-in.
     {
         NmaxEma e;
         int floor_cycles = 0, probe_cycles = 0;
         for (int c = 0; c < 64; ++c) {
             const int used = e.cap_for_cycle(7);
-            if (e.probe_this_cycle()) { ++probe_cycles; CHECK(used == 4, "probe cap 4, got %d", used); }
-            else { CHECK(used == 2, "collapsed non-probe cap should be 2, got %d", used); ++floor_cycles; }
+            if (c == 0) {
+                CHECK(used == 4 && !e.probe_this_cycle(), "cycle 0 cold-start cap 4");
+            } else if (e.probe_this_cycle()) {
+                ++probe_cycles;
+                CHECK(used == 4, "probe cap 4, got %d", used);
+            } else {
+                CHECK(used == 2, "collapsed non-probe cap should be 2, got %d", used);
+                ++floor_cycles;
+            }
             e.note_cycle(used, 0);  // bail / complete rejection
         }
         CHECK(e.ema() < 1e-3, "collapsed ema should be ~0, got %g", e.ema());
         CHECK(e.ema_cap() == 2, "collapsed ema_cap must be 2");
         CHECK(e.probes_scheduled() >= 3, "expected periodic probes during collapse, got %d", e.probes_scheduled());
         CHECK(probe_cycles >= 3, "expected probe cycles, got %d", probe_cycles);
-        CHECK(floor_cycles == 64 - probe_cycles, "floor cycle accounting");
+        CHECK(floor_cycles == 63 - probe_cycles, "floor cycle accounting");
 
         int recovered4 = -1, recovered7 = -1;
         for (int c = 1; c <= 40; ++c) {
@@ -240,18 +269,21 @@ static void test_ema() {
             if (recovered7 > 0 && c >= recovered7 + 2) break;
         }
         CHECK(recovered4 > 0 && recovered4 <= 12, "post-collapse recovery to 4 took %d cycles", recovered4);
-        CHECK(recovered7 > 0 && recovered7 <= 32, "post-collapse recovery to 7 took %d cycles", recovered7);
+        CHECK(recovered7 > 0 && recovered7 <= 24, "post-collapse recovery to 7 took %d cycles", recovered7);
         CHECK(e.cap_for_cycle(7) == 7, "post-recovery cap must stay 7, got %d", e.cap_for_cycle(7));
     }
 
-    // 4) Probe: sustained accepted=1 keeps ema at ~1.0 < kPromote4 (base cap 2),
-    //    yet a one-shot probe at cap 4 fires after kProbeAfterStuck floor cycles.
+    // 4) Probe from cap 2 -> 4: sustained accepted=1 keeps ema at ~1.0 < kPromote4
+    //    (base cap 2 after cycle 0), yet a one-shot probe at cap 4 fires after
+    //    kProbeAfterStuck floor-2 cycles.
     {
         NmaxEma e;
         int first_probe = -1;
-        for (int c = 1; c <= 40; ++c) {
+        for (int c = 1; c <= 45; ++c) {
             const int used = e.cap_for_cycle(7);
-            if (e.probe_this_cycle()) {
+            if (c == 1) {
+                CHECK(used == 4 && !e.probe_this_cycle(), "cycle 1 cold-start cap 4");
+            } else if (e.probe_this_cycle()) {
                 CHECK(used == 4, "probe must use cap 4, got %d", used);
                 if (first_probe < 0) first_probe = c;
             } else {
@@ -261,14 +293,33 @@ static void test_ema() {
             e.note_cycle(used, 1);
             CHECK(e.ema_cap() <= 2, "accepted=1 EMA must never promote by itself (%g)", e.ema());
         }
-        CHECK(first_probe == NmaxEma::kProbeAfterStuck + 1,
-              "first probe expected at cycle %d, got %d", NmaxEma::kProbeAfterStuck + 1, first_probe);
+        CHECK(first_probe == NmaxEma::kProbeAfterStuck + 2,
+              "first probe expected at cycle %d, got %d", NmaxEma::kProbeAfterStuck + 2, first_probe);
         CHECK(e.probes_scheduled() >= 2, "expected repeated probes, got %d", e.probes_scheduled());
     }
 
-    // 5) A pending probe must not be consumed when the ceiling forbids cap 4.
+    // 4b) Probe from cap 4 -> 7: sustained accepted=2 keeps ema at 2.0 in [kPromote4, kPromote7),
+    //     scheduling a periodic 1-cycle cap-7 probe under ceiling >= 7 (and holding it if ceiling <= 4).
     {
         NmaxEma e;
+        int probe7_seen = 0;
+        for (int c = 1; c <= 24; ++c) {
+            const int used = e.cap_for_cycle(7);
+            if (e.probe_this_cycle()) {
+                CHECK(used == 7, "cap-4 probe must test cap 7, got %d", used);
+                ++probe7_seen;
+            } else {
+                CHECK(used == 4, "non-probe cap at accepted=2 should be 4, got %d", used);
+            }
+            e.note_cycle(used, 2);
+        }
+        CHECK(probe7_seen >= 2, "expected periodic cap-7 probes from cap 4, got %d", probe7_seen);
+    }
+
+    // 5) A pending probe must not be consumed when the ceiling forbids it.
+    {
+        NmaxEma e;
+        e.note_cycle(4, 0);  // drop out of initial cap 4 into floor cap 2
         for (int c = 0; c < NmaxEma::kProbeAfterStuck; ++c) {
             const int used = e.cap_for_cycle(7);
             e.note_cycle(used, 0);

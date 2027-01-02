@@ -23,10 +23,10 @@ Baseline: `llama.cpp` Vulkan/RADV running `UD-Q4_K_XL` (commit `9c003a9`).
 | **Base Decode P128** (`w.down_T` v2 sparse, `u05_d05`) | `21.59 t/s` | **`27.06 t/s`** | **`1.253×`** (`72.8%` `w.down_T` skip) |
 | **Base Decode P128** (dense exact, `16A+16B`) | `21.59 t/s` | **`24.03 t/s`** | **`1.113×`** (`bitdiff=0`) |
 | **DFlash Decode P128** (CLI greedy, `nmax=7`) | `46.00 t/s` | **`52.89 t/s`** | **`1.150×`** (up to `65.81 t/s` JSON) |
-| **HTTP Sampled Code (`R1+R3+R4+R5+R6`)** (`q4mix-s2`, `temp=0.6`, DFlash) | — | **`44.86 t/s`** | **`+54.3%`** vs `29.07 t/s` (`102.56 → 69.51 ms/cyc`, `τ=3.12`) |
-| **HTTP Sampled Prose (`R1+R3+R4+R5+R6`)** (`q4mix-s2`, `temp=0.6`, DFlash) | — | **`39.51 t/s`** | **`+55.9%`** vs `25.35 t/s` (`102.35 → 69.21 ms/cyc`, `τ=2.74`) |
-| **HTTP Sampled 4k Context (`R3+R4+R6`)** (`q4mix-s2`, `P=4060`, `temp=0.6`) | — | **`44.17 t/s`** | **`+52.6%`** vs `28.94 t/s` (`122.38 → 80.61 ms/cyc`, `τ=4.29`; `R1`: `77.79 ms/cyc`) |
-| **HTTP Greedy Code** (`iris-serve`, `temp=0.0`, DFlash) | — | **`55.75 t/s`** | `tau=4.197`, `accept=79.9%` (`q4mix-s2` `R1+R3+R4+R5+R6`: `40.78 → 43.59 t/s`, `+6.9%` on `τ=2.93`) |
+| **HTTP Sampled Code (`R1+R3+R4+R5+R6+Q8_VF`)** (`q4mix-s2`, `temp=0.6`, DFlash) | — | **`50.48 t/s`** | **`+73.7%`** vs `29.07 t/s` (`102.56 → 65.91 ms/cyc`, `τ=3.32`; `R1..R6`: `44.86 t/s`) |
+| **HTTP Sampled Prose (`R1+R3+R4+R5+R6+Q8_VF`)** (`q4mix-s2`, `temp=0.6`, DFlash) | — | **`39.74 t/s`** | **`+56.8%`** vs `25.35 t/s` (`102.35 → 65.23 ms/cyc`, `τ=2.58`; `R1..R6`: `39.51 t/s`) |
+| **HTTP Sampled 4k Context (`R1+R3+R4+R5+R6+Q8_VF`)** (`q4mix-s2`, `P=4060`, `temp=0.6`) | — | **`47.82 t/s`** | **`+65.2%`** vs `28.94 t/s` (`122.38 → 73.41 ms/cyc`, `τ=4.29`; `R1..R6`: `44.17 t/s`) |
+| **HTTP Greedy Code** (`iris-serve`, `temp=0.0`, DFlash) | — | **`55.75 t/s`** | `tau=4.197`, `accept=79.9%` (`q4mix-s2` `+Q8_VF`: `40.78 → 46.92 t/s`, `62.57 ms/cyc`, `τ=2.93`) |
 | **HTTP `json_schema` (Email Triage, `R1+R3+R4+R5+R6`)** (`q4mix-s2`, `temp=0.6`, DFlash) | `20.24 t/s` med | **`52.59 t/s`** | **`+48.8%`** vs `35.34 t/s` short (~330 tok); **`35.90–37.42 t/s`** @ 5.4k tok (`1,403–1,433 t/s` cold prefill, `664 ms` fuzzy hit) |
 | **HTTP `json_schema` (Warm KV, pre-R1..R6)** (`iris-serve`, `temp=0.6`, grammar) | `20.24 t/s` med | **`34.15 t/s`** | **`1.69×`**, `0` retries, `tau=3.722` |
 | **Continuous Microbatch** (`IRIS_SERVE_MICROBATCH=1`, `B=4`) | — | **`53.00 t/s`** | `2.42×` aggregate vs `B=1` |
@@ -40,7 +40,7 @@ Full historical logs, clean-window ablations, and the prefill roofline roadmap l
 ## What's Inside
 
 - **Zero external inference frameworks** — own C++20 runtime (`src/vk.cpp`, `src/model.cpp`, `src/draft.cpp`), own tokenizer (`src/itok.cpp`), own minimal strict JSON parser (`src/json.hpp`), and own custom `.iris` v1/v2 weight format (`src/iris_format.hpp`, `src/quantize.cpp`).
-- **95 Vulkan compute shaders** (`src/shaders/*.comp` + 10 `*.glsl` includes) compiled with `glslc` and validated with `spirv-val` during CMake build — including cooperative-matrix WMMA Q4/Q8 kernels (`IRIS_Q4_LDS_RING=1` 2-stage `30.7 KB` LDS ring, `IRIS_Q8_WMMA_FAST_SCALE=1` 4-lane hardware scale unpack, `IRIS_FUSE_GATE_UP_L2_QUANT=1` L2 last-arriver quantize, `IRIS_FUSE_VERIFY_GATE_UP=1` BM=16 BN=32 fused gate+up+gelu_l2q verify + BN=32 `w.down`, + `f16_unpack_check.comp` selftest), fused GPU speculative rejection sampling (`IRIS_GPU_SPEC_SAMPLE=1`: `spec_row_stats.comp` + `spec_reject_sample.comp`), FlashAttention-2 online v2–v5 (`Br=64 / 16 tokens/WG`, `2×` KV reuse), single-KV-read batched split-K decode verify attention (`IRIS_BATCH_VERIFY_ATTN=1`: `decode_attn_tbatch_d256/d512.comp` + `decode_attn_combine_tbatch.comp`) and token-tile batched DFlash draft attention (`draft_attn_d128_v2.comp`), half-split RoPE KV phase-shift (`kv_rope_shift_f16.comp`), FWHT-128 rotated Q3 (`Q3_AFFINE_G128`), and sparse gate-predicated `w.up` / column-transposed `w.down_T` MLP kernels.
+- **98 Vulkan compute shaders** (`src/shaders/*.comp` + 10 `*.glsl` includes) compiled with `glslc` and validated with `spirv-val` during CMake build — including cooperative-matrix WMMA Q4/Q8 kernels (`IRIS_Q4_LDS_RING=1` 2-stage `30.7 KB` LDS ring, `IRIS_Q8_WMMA_FAST_SCALE=1` 4-lane hardware scale unpack, `IRIS_Q8_VERIFY_FAST=1` prefetched small-T Q8 WMMA16 + Q8 pre-attn/interlayer fusion, `IRIS_FUSE_GATE_UP_L2_QUANT=1` L2 last-arriver quantize, `IRIS_FUSE_VERIFY_GATE_UP=1` BM=16 BN=32 fused gate+up+gelu_l2q verify + BN=32 `w.down`, + `f16_unpack_check.comp` selftest), fused GPU speculative rejection sampling (`IRIS_GPU_SPEC_SAMPLE=1`: `spec_row_stats.comp` + `spec_reject_sample.comp`), FlashAttention-2 online v2–v5 (`Br=64 / 16 tokens/WG`, `2×` KV reuse), single-KV-read batched split-K decode verify attention (`IRIS_BATCH_VERIFY_ATTN=1`: `decode_attn_tbatch_d256/d512.comp` + `decode_attn_combine_tbatch.comp`) and token-tile batched DFlash draft attention (`draft_attn_d128_v2.comp`), half-split RoPE KV phase-shift (`kv_rope_shift_f16.comp`), FWHT-128 rotated Q3 (`Q3_AFFINE_G128`), and sparse gate-predicated `w.up` / column-transposed `w.down_T` MLP kernels.
 - **DFlash speculative decoding** — both greedy and lossless Leviathan/Chen sampled rejection (`IRIS_DFLASH_SAMPLED=1`), per-slot draft KV cache, and tail-only reset on prefix divergence.
 - **Byte-exact JSON Schema constrained decoding** (`src/json_grammar.hpp`, opt-in `IRIS_SERVE_JSON_GRAMMAR=1`) — RFC 8259 automaton running in `~0.15–0.24 ms/tok` on `V=262,144`, leaving `<|channel>thought ... <channel|>` unconstrained, supporting DFlash dual-masking & rollback.
 - **OpenAI-compatible HTTP server** (`src/serve.cpp`) — `/health`, `/v1/models`, `/v1/chat/completions`, SSE streaming with validated UTF-8 buffering, `tools` / `tool_calls`, `reasoning_content`, `response_format=json_schema|json_object`, LRU multi-slot prefix-KV pool (`IRIS_SERVE_PREFIX_SLOTS=N`), differential fuzzy prefix-KV reuse (`IRIS_SERVE_FUZZY_PREFIX=1`), and continuous micro-batching (`IRIS_SERVE_MICROBATCH=1`).
@@ -64,7 +64,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
 ```
 
-This builds and validates all 95 compute shaders (`iris-shaders`) plus:
+This builds and validates all 98 compute shaders (`iris-shaders`) plus:
 - `build/iris-serve` — OpenAI-compatible HTTP server
 - `build/iris-run` — CLI inference & benchmark binary
 - `build/iris-quantize` — safetensors → `.iris` converter/quantizer (`q4mix`, `q4mix-s2`, `q4mix-s3`, `--fwht-q3-mlp`)
@@ -111,6 +111,7 @@ IRIS_SERVE_FUZZY_PREFIX=1 \
 IRIS_SERVE_JSON_GRAMMAR=1 \
 IRIS_LOGITS_CACHED=1 \
 IRIS_GPU_SPEC_SAMPLE=1 \
+IRIS_Q8_VERIFY_FAST=1 \
 IRIS_FUSE_VERIFY_GATE_UP=1 \
 IRIS_BATCH_VERIFY_ATTN=1 \
 IRIS_DFLASH_ADAPTIVE_NMAX=1 \
@@ -141,11 +142,13 @@ curl -s http://127.0.0.1:18081/health
 | `IRIS_SPARSE_UP_GATE=1` / `IRIS_MLP_GATE_UP_FUSED=1` | Gate-predicated sparse `w.up` (optional `IRIS_SPARSE_UP_EPS`) |
 | `IRIS_SPARSE_DOWN_GATE=1` | Column-transposed sparse `w.down_T` v2 ordered bitmask |
 | `IRIS_DECODE_RING=1` | Two-slot overlapped command-buffer ring for `T=1` greedy decode |
-| `IRIS_LOGITS_CACHED=1` | Scope `HOST_CACHED` strictly to `b_logits` & `b_argmax` (weights/KV/activations stay `DEVICE_LOCAL`; `+35.3%` sampled, no greedy penalty) |
+| `IRIS_LOGITS_CACHED=1` | Scope `HOST_CACHED` strictly to `b_logits`, `b_argmax`, & `b_spec_out` (weights/KV/activations stay `DEVICE_LOCAL`; `+35.3%` sampled, no greedy penalty) |
 | `IRIS_GPU_SPEC_SAMPLE=1` | Fused GPU `softcap` + optional grammar mask + exact truncated-softmax Leviathan/Chen rejection sampler (`40/40` selftest PASS, `−1.6..−2.8 ms/cyc`) |
+| `IRIS_Q8_VERIFY_FAST=1` | Prefetched `BM=16 BN=64` Q8 WMMA16 (`T=1..16`, `draft_inject_features`, sibling overlap) + Q8 pre-attn/interlayer fusion + `IRIS_VERIFY_FUSE=1` (`bitdiff=0`) |
+| `IRIS_VERIFY_FUSE=1` | Keep bit-exact norm/quant/QKV fusions active on `T <= 16` DFlash verify (implied by `IRIS_Q8_VERIFY_FAST=1`; `IRIS_VERIFY_FUSE=0` disables) |
 | `IRIS_FUSE_VERIFY_GATE_UP=1` | Prefetched `BM=16 BN=32` fused `gate+up+gelu_l2q` verify + `BN=32` `w.down` (`bitdiff=0`, `−1.1..−1.3 ms/cyc`) |
 | `IRIS_BATCH_VERIFY_ATTN=1` | Single-KV-read batched split-K verify attention + `16×`-reuse `draft_attn_d128_v2` (`bitdiff=0`, `−3.3 ms/cyc` short ctx, `−10 ms/cyc` @ 4k) |
-| `IRIS_DFLASH_ADAPTIVE_NMAX=1` | Target-lossless confidence-gated dynamic draft length `m ∈ {0, 1..7}` with 8-cycle rolling EMA cap (`IRIS_DFLASH_CONF_MIN=step,chain,bail`) |
+| `IRIS_DFLASH_ADAPTIVE_NMAX=1` | Target-lossless confidence-gated dynamic draft length `m ∈ {0, 1..7}` (sampled `q_max` + GPU `fast_cycle` greedy `top1-top2` margin, 8-cycle rolling EMA) |
 | `IRIS_READBACK_CACHED=1` | Legacy `HOST_CACHED` for all `host_required` buffers `<= 64 MiB` (prefer `IRIS_LOGITS_CACHED=1` for DFlash) |
 | `IRIS_SERVE_DFLASH=1` | Enable DFlash speculative decoding in `iris-serve` |
 | `IRIS_DFLASH_SAMPLED=1` | Lossless Leviathan/Chen rejection sampling for `temp > 0` |
@@ -180,7 +183,7 @@ src/
   sampler.hpp             NaN/Inf-safe top-k/top-p/min-p/repeat_penalty sampler
   json.hpp                Minimal strict RFC 8259 JSON parser (O(N) duplicate-key handling)
   main.cpp                iris-run CLI entry point
-  shaders/                95 Vulkan compute shaders (*.comp) + 10 *.glsl includes
+  shaders/                98 Vulkan compute shaders (*.comp) + 10 *.glsl includes
 scripts/                  Gate scripts, KL/quality evaluators, and benchmark runners
 docs/                     Architecture notes, profiles, roadmaps, and readiness reports
 ```

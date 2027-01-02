@@ -24,9 +24,11 @@ layout(push_constant) uniform PC {
     uint mask_en;
     uint mask_words;
     uint mask_row0;
+    uint margin_off; // >0 writes uvec2(floatBitsToUint(margin), max2_bits) at out_pairs[margin_off + row]
 } pc;
 
 shared uvec2 sh[256]; // (floatBitsToUint(value), index)
+shared uint sh2[256]; // floatBitsToUint(second_best_value)
 shared uint s_row0_nan;
 shared uint s_row0_bits;
 
@@ -47,11 +49,12 @@ void main() {
         s_row0_nan = (pc.vocab > 0u && isnan(v0)) ? 1u : 0u;
     }
 
-    // Per-thread first-index-max over this thread's strided segment, NaN skipped.
+    // Per-thread first-index-max (and runner-up max2) over this thread's strided segment, NaN skipped.
     // Start at lid (NOT the global invocation id): every lane must cover the
     // row-local offsets lid, lid+256, ... so the whole row is scanned.
     uint best_idx = 0xFFFFFFFFu;
     uint best_bits = 0u;
+    uint sec_bits = 0xFF800000u; // -inf
     for (uint i = lid; i < pc.vocab; i += 256u) {
         float v = logits[base + i];
         if (use_mask) {
@@ -59,32 +62,51 @@ void main() {
             if (bit == 0u) v = -uintBitsToFloat(0x7F800000u);
         }
         if (isnan(v)) continue;
-        if (best_idx == 0xFFFFFFFFu || v > uintBitsToFloat(best_bits)) {
+        if (best_idx == 0xFFFFFFFFu) {
             best_idx = i;
             best_bits = floatBitsToUint(v);
+        } else {
+            float bv = uintBitsToFloat(best_bits);
+            if (v > bv) {
+                sec_bits = best_bits;
+                best_bits = floatBitsToUint(v);
+                best_idx = i;
+            } else if (v > uintBitsToFloat(sec_bits)) {
+                sec_bits = floatBitsToUint(v);
+            }
         }
     }
     sh[lid] = uvec2(best_bits, best_idx);
+    sh2[lid] = sec_bits;
     barrier();
 
     // Tree reduction: candidate b replaces a iff (b.val > a.val) or
-    // (b.val == a.val && b.idx < a.idx). All candidates are finite (NaN skipped),
-    // so comparisons are exact IEEE and tie-breaking matches the CPU scan.
+    // (b.val == a.val && b.idx < a.idx). Runner-up is max(loser.max1, winner.max2).
+    // All candidates are finite or +/-inf (NaN skipped), so comparisons are exact IEEE.
     for (uint stride = 128u; stride > 0u; stride >>= 1u) {
         if (lid < stride) {
             uvec2 a = sh[lid];
             uvec2 b = sh[lid + stride];
-            bool take_b;
+            uint a2b = sh2[lid];
+            uint b2b = sh2[lid + stride];
             if (b.y == 0xFFFFFFFFu) {
-                take_b = false;
+                // keep a and a2b
             } else if (a.y == 0xFFFFFFFFu) {
-                take_b = true;
+                sh[lid] = b;
+                sh2[lid] = b2b;
             } else {
                 float av = uintBitsToFloat(a.x);
                 float bv = uintBitsToFloat(b.x);
-                take_b = (bv > av) || (bv == av && b.y < a.y);
+                float a2 = uintBitsToFloat(a2b);
+                float b2 = uintBitsToFloat(b2b);
+                bool take_b = (bv > av) || (bv == av && b.y < a.y);
+                if (take_b) {
+                    sh[lid] = b;
+                    sh2[lid] = (av >= b2) ? a.x : b2b;
+                } else {
+                    sh2[lid] = (bv >= a2) ? b.x : a2b;
+                }
             }
-            if (take_b) sh[lid] = b;
         }
         barrier();
     }
@@ -95,8 +117,14 @@ void main() {
         // and an all-NaN row also keeps the initial index 0 (and row[0] bits).
         if (s_row0_nan == 1u || idx == 0xFFFFFFFFu) {
             out_pairs[row] = uvec2(0u, s_row0_bits);
+            if (pc.margin_off != 0u) out_pairs[pc.margin_off + row] = uvec2(0u, 0xFF800000u);
         } else {
             out_pairs[row] = uvec2(idx, sh[0].x);
+            if (pc.margin_off != 0u) {
+                float m = uintBitsToFloat(sh[0].x) - uintBitsToFloat(sh2[0]);
+                float margin = (!isnan(m) && !isinf(m) && m > 0.0f) ? m : 0.0f;
+                out_pairs[pc.margin_off + row] = uvec2(floatBitsToUint(margin), sh2[0]);
+            }
         }
     }
 }

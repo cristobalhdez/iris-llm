@@ -1,0 +1,163 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+// IRIS_Q8_VERIFY_FAST=1: register-prefetched Q8 block32 small-T WMMA GEMM:
+//   BM=16 tokens x BN=64 outputs, WG=128 (4 N16 wave32 subgroups), BK_STEP=4 blocks/chunk (128 elems).
+//   - Software-pipelines chunk ck+1 global loads in registers while chunk ck runs 8x WMMA + 32x FMA.
+//   - 4-lane parallel scale load (_l8 < 4) + hardware unpackHalf2x16 (gated on f16_unpack_hw_ok),
+//     eliminating 20 divergent software f16_to_f32 calls per chunk and trailing final-chunk barriers.
+//   - Covers T=1..16 (bit-exact vs matmul_q8.comp and matmul_q8_wmma16.comp); requires IN % 128 == 0.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer Wb { uint wgt[]; };
+layout(std430, binding = 1) readonly buffer Xb { uint xq[]; };
+layout(std430, binding = 2) writeonly buffer Yb { float y[]; };
+layout(push_constant) uniform PC { uint T; uint IN; uint OUT; float yscale; } pc;
+
+const uint BM = 16u;
+const uint BN = 64u;
+const uint ROWS = 80u;
+const uint ROWV = 36u;
+shared uint sD[ROWS * ROWV];
+shared float sSc[ROWS * 4u];
+
+#define PREFETCH_CHUNK(CK) { \
+    uint _l8 = tid & 7u; \
+    uint _r0 = tid >> 3u; \
+    uint _c4 = (CK) * 4u; \
+    uint _tok = gm * BM + _r0; \
+    bool _va = _tok < pc.T; \
+    uint _ba = (_tok * nb + _c4) * 9u; \
+    aw0 = _va ? xq[_ba + 1u + _l8] : 0u; \
+    aw1 = _va ? xq[_ba + 10u + _l8] : 0u; \
+    aw2 = _va ? xq[_ba + 19u + _l8] : 0u; \
+    aw3 = _va ? xq[_ba + 28u + _l8] : 0u; \
+    asc = (_va && _l8 < 4u) ? (xq[_ba + _l8 * 9u] & 0xFFFFu) : 0u; \
+    uint _o0 = gn * BN + 0u + _r0; \
+    bool _v0 = _o0 < pc.OUT; \
+    uint _b0 = (_o0 * nb + _c4) * 9u; \
+    b0w0 = _v0 ? wgt[_b0 + 1u + _l8] : 0u; \
+    b0w1 = _v0 ? wgt[_b0 + 10u + _l8] : 0u; \
+    b0w2 = _v0 ? wgt[_b0 + 19u + _l8] : 0u; \
+    b0w3 = _v0 ? wgt[_b0 + 28u + _l8] : 0u; \
+    bsc0 = (_v0 && _l8 < 4u) ? (wgt[_b0 + _l8 * 9u] & 0xFFFFu) : 0u; \
+    uint _o1 = gn * BN + 16u + _r0; \
+    bool _v1 = _o1 < pc.OUT; \
+    uint _b1 = (_o1 * nb + _c4) * 9u; \
+    b1w0 = _v1 ? wgt[_b1 + 1u + _l8] : 0u; \
+    b1w1 = _v1 ? wgt[_b1 + 10u + _l8] : 0u; \
+    b1w2 = _v1 ? wgt[_b1 + 19u + _l8] : 0u; \
+    b1w3 = _v1 ? wgt[_b1 + 28u + _l8] : 0u; \
+    bsc1 = (_v1 && _l8 < 4u) ? (wgt[_b1 + _l8 * 9u] & 0xFFFFu) : 0u; \
+    uint _o2 = gn * BN + 32u + _r0; \
+    bool _v2 = _o2 < pc.OUT; \
+    uint _b2 = (_o2 * nb + _c4) * 9u; \
+    b2w0 = _v2 ? wgt[_b2 + 1u + _l8] : 0u; \
+    b2w1 = _v2 ? wgt[_b2 + 10u + _l8] : 0u; \
+    b2w2 = _v2 ? wgt[_b2 + 19u + _l8] : 0u; \
+    b2w3 = _v2 ? wgt[_b2 + 28u + _l8] : 0u; \
+    bsc2 = (_v2 && _l8 < 4u) ? (wgt[_b2 + _l8 * 9u] & 0xFFFFu) : 0u; \
+    uint _o3 = gn * BN + 48u + _r0; \
+    bool _v3 = _o3 < pc.OUT; \
+    uint _b3 = (_o3 * nb + _c4) * 9u; \
+    b3w0 = _v3 ? wgt[_b3 + 1u + _l8] : 0u; \
+    b3w1 = _v3 ? wgt[_b3 + 10u + _l8] : 0u; \
+    b3w2 = _v3 ? wgt[_b3 + 19u + _l8] : 0u; \
+    b3w3 = _v3 ? wgt[_b3 + 28u + _l8] : 0u; \
+    bsc3 = (_v3 && _l8 < 4u) ? (wgt[_b3 + _l8 * 9u] & 0xFFFFu) : 0u; \
+}
+
+#define STORE_CHUNK() { \
+    uint _l8 = tid & 7u; \
+    uint _r0 = tid >> 3u; \
+    sD[_r0 * ROWV + 0u + _l8] = aw0; \
+    sD[_r0 * ROWV + 8u + _l8] = aw1; \
+    sD[_r0 * ROWV + 16u + _l8] = aw2; \
+    sD[_r0 * ROWV + 24u + _l8] = aw3; \
+    if (_l8 < 4u) sSc[_r0 * 4u + _l8] = unpackHalf2x16(asc).x; \
+    uint _st0 = BM + _r0; \
+    sD[_st0 * ROWV + 0u + _l8] = b0w0; \
+    sD[_st0 * ROWV + 8u + _l8] = b0w1; \
+    sD[_st0 * ROWV + 16u + _l8] = b0w2; \
+    sD[_st0 * ROWV + 24u + _l8] = b0w3; \
+    if (_l8 < 4u) sSc[_st0 * 4u + _l8] = unpackHalf2x16(bsc0).x; \
+    uint _st1 = BM + 16u + _r0; \
+    sD[_st1 * ROWV + 0u + _l8] = b1w0; \
+    sD[_st1 * ROWV + 8u + _l8] = b1w1; \
+    sD[_st1 * ROWV + 16u + _l8] = b1w2; \
+    sD[_st1 * ROWV + 24u + _l8] = b1w3; \
+    if (_l8 < 4u) sSc[_st1 * 4u + _l8] = unpackHalf2x16(bsc1).x; \
+    uint _st2 = BM + 32u + _r0; \
+    sD[_st2 * ROWV + 0u + _l8] = b2w0; \
+    sD[_st2 * ROWV + 8u + _l8] = b2w1; \
+    sD[_st2 * ROWV + 16u + _l8] = b2w2; \
+    sD[_st2 * ROWV + 24u + _l8] = b2w3; \
+    if (_l8 < 4u) sSc[_st2 * 4u + _l8] = unpackHalf2x16(bsc2).x; \
+    uint _st3 = BM + 48u + _r0; \
+    sD[_st3 * ROWV + 0u + _l8] = b3w0; \
+    sD[_st3 * ROWV + 8u + _l8] = b3w1; \
+    sD[_st3 * ROWV + 16u + _l8] = b3w2; \
+    sD[_st3 * ROWV + 24u + _l8] = b3w3; \
+    if (_l8 < 4u) sSc[_st3 * 4u + _l8] = unpackHalf2x16(bsc3).x; \
+}
+
+#define DO_BLOCK(J) { \
+    uint _oA = (J) * 8u; \
+    uint _brow = BM + wave * 16u; \
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> fa; \
+    coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> fb; \
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci; \
+    ci = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0); \
+    coopMatLoad(fa, sD, _oA + 0u, ROWV, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(fb, sD, _brow * ROWV + _oA + 0u, ROWV, gl_CooperativeMatrixLayoutColumnMajor); \
+    ci = coopMatMulAdd(fa, fb, ci); \
+    coopMatLoad(fa, sD, _oA + 4u, ROWV, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(fb, sD, _brow * ROWV + _oA + 4u, ROWV, gl_CooperativeMatrixLayoutColumnMajor); \
+    ci = coopMatMulAdd(fa, fb, ci); \
+    float cb = sSc[(_brow + col_local) * 4u + (J)]; \
+    [[unroll]] for (int k = 0; k < 8; ++k) { \
+        float ra = sSc[(2u * uint(k) + rpar) * 4u + (J)]; \
+        accf[k] = fma(float(ci[k]), ra * cb, accf[k]); \
+    } \
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint gm = gl_WorkGroupID.y;
+    uint gn = gl_WorkGroupID.x;
+    uint nb = pc.IN >> 5u;
+    uint nchunks = nb >> 2u;
+    uint col_local = lane & 15u;
+    uint rpar = lane >> 4u;
+    float accf[8];
+    [[unroll]] for (int k = 0; k < 8; ++k) accf[k] = 0.0f;
+    uint aw0, aw1, aw2, aw3, asc;
+    uint b0w0, b0w1, b0w2, b0w3, bsc0;
+    uint b1w0, b1w1, b1w2, b1w3, bsc1;
+    uint b2w0, b2w1, b2w2, b2w3, bsc2;
+    uint b3w0, b3w1, b3w2, b3w3, bsc3;
+    PREFETCH_CHUNK(0u)
+    STORE_CHUNK()
+    barrier();
+    for (uint ck = 0u; ck < nchunks; ++ck) {
+        if (ck + 1u < nchunks) PREFETCH_CHUNK(ck + 1u)
+        DO_BLOCK(0u) DO_BLOCK(1u) DO_BLOCK(2u) DO_BLOCK(3u)
+        if (ck + 1u < nchunks) {
+            barrier();
+            STORE_CHUNK()
+            barrier();
+        }
+    }
+    uint o = gn * BN + wave * 16u + col_local;
+    if (o < pc.OUT) {
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            uint t = gm * BM + 2u * uint(k) + rpar;
+            if (t < pc.T) y[t * pc.OUT + o] = accf[k] * pc.yscale;
+        }
+    }
+}

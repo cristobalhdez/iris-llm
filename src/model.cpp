@@ -47,7 +47,9 @@ struct PC_AddRms { uint32_t rows, H; float eps; };
 struct PC_AddRmsQ4 { uint32_t rows, H; float eps; uint32_t write_yn; };
 struct PC_RmsNormAdd { uint32_t rows, H; float eps; uint32_t has_w; float post_scale; };
 struct PC_AddScaleRmsQ4 { uint32_t rows, H; float eps; uint32_t write_yn; float post_scale; };
+struct PC_AddScaleRmsQ8 { uint32_t rows, H; float eps; float post_scale; };
 struct PC_RmsQuantQ4 { uint32_t rows, H; float eps; uint32_t write_y; };
+struct PC_RmsQuantQ8 { uint32_t rows, H; float eps; };
 struct PC_QuantQ4 { uint32_t T, IN; };
 struct PC_Q4 { uint32_t T, IN, OUT; float yscale; uint32_t meta_w_off; uint32_t meta_stride_w; uint32_t tiled; };
 struct PC_Q3 { uint32_t T, IN, OUT; float yscale; };
@@ -60,7 +62,7 @@ struct PC_F32ToF16 { uint32_t npairs, dst_word_off; };
 struct PC_QkvNormRope { uint32_t T, NH, D; float eps; uint32_t has_w, rope_angles; float base; uint32_t pos0, write_x, write_kv16, dst_word_off; };
 struct PC_KvRopeShift { uint32_t T, NH, D, rope_angles; float base; int32_t delta; uint32_t src_word_off, dst_word_off; };
 struct PC_RmsAddQuantQ4 { uint32_t rows, H; float eps; };
-struct PC_Argmax { uint32_t rows, vocab, mask_en, mask_words, mask_row0; };
+struct PC_Argmax { uint32_t rows, vocab, mask_en, mask_words, mask_row0, margin_off; };
 
 void pread_all(int fd, void* buf, size_t n, uint64_t off) {
     char* p = (char*)buf;
@@ -1403,6 +1405,196 @@ static bool selftest_rmsnorm_add(VkCtx& ctx, Pipeline& prms, Pipeline& padd, Pip
     }
     ctx.destroy_buffer(bx); ctx.destroy_buffer(bw); ctx.destroy_buffer(bd0);
     ctx.destroy_buffer(bd1); ctx.destroy_buffer(btmp);
+    return ok;
+}
+
+static bool selftest_rmsnorm_quant_q8(VkCtx& ctx, Pipeline& prms, Pipeline& pquant, Pipeline& pfused) {
+    struct Case { int rows; int H; };
+    const Case cases[] = {{3, 2560}, {2, 96}, {2, 128}, {1, 4096}};
+    const float eps = 1e-6f;
+    bool ok = true;
+    for (const Case& c : cases) {
+        const int rows = c.rows, H = c.H;
+        const int nb = H / 32;
+        std::vector<float> x0((size_t)rows * H), w(H);
+        for (size_t i = 0; i < x0.size(); ++i)
+            x0[i] = std::sin((float)i * 0.013f) * 1.7f + (float)((int)(i % 9) - 4) * 0.11f;
+        for (int i = 0; i < H; ++i)
+            w[(size_t)i] = 0.8f + 0.4f * std::cos((float)i * 0.067f);
+        VkBuf bx = ctx.create_buffer(x0.size() * 4, true);
+        VkBuf bw = ctx.create_buffer(w.size() * 4, true);
+        VkBuf by_ref = ctx.create_buffer(x0.size() * 4, true);
+        VkBuf bq_ref = ctx.create_buffer((size_t)rows * nb * 9 * 4, true);
+        VkBuf bq_f = ctx.create_buffer((size_t)rows * nb * 9 * 4, true);
+        ctx.upload(bx, x0.data(), x0.size() * 4);
+        ctx.upload(bw, w.data(), w.size() * 4);
+        std::vector<uint32_t> fillq((size_t)rows * nb * 9, 0xDEADBEEFu);
+        ctx.upload(bq_f, fillq.data(), fillq.size() * 4);
+        {
+            Cmd cmd(ctx);
+            PC_RmsNorm pr{(uint32_t)rows, (uint32_t)H, eps, 1u};
+            cmd.dispatch(prms, {&bx, &by_ref, &bw}, &pr, sizeof(pr), (uint32_t)rows, 1, 1);
+            PC_QuantQ8 pq{(uint32_t)rows, (uint32_t)H};
+            cmd.dispatch(pquant, {&by_ref, &bq_ref}, &pq, sizeof(pq), (uint32_t)((rows * nb + 3) / 4), 1, 1);
+            PC_RmsQuantQ8 pf{(uint32_t)rows, (uint32_t)H, eps};
+            cmd.dispatch(pfused, {&bx, &bw, &bq_f}, &pf, sizeof(pf), (uint32_t)rows, 1, 1);
+            cmd.submit_wait();
+        }
+        std::vector<uint32_t> ref_q(fillq.size()), got_q(fillq.size());
+        ctx.download(bq_ref, ref_q.data(), ref_q.size() * 4);
+        ctx.download(bq_f, got_q.data(), got_q.size() * 4);
+        int bad_q = 0;
+        for (size_t i = 0; i < ref_q.size(); ++i) if (got_q[i] != ref_q[i]) ++bad_q;
+        std::fprintf(stderr, "  rmsnorm_quant_q8 selftest (rows=%d H=%d): %s (q=%d)\n",
+                     rows, H, bad_q == 0 ? "PASS" : "FAIL", bad_q);
+        ok = ok && (bad_q == 0);
+        ctx.destroy_buffer(bx); ctx.destroy_buffer(bw); ctx.destroy_buffer(by_ref);
+        ctx.destroy_buffer(bq_ref); ctx.destroy_buffer(bq_f);
+    }
+    return ok;
+}
+
+static bool selftest_add_scale_rmsnorm_quant_q8(VkCtx& ctx, Pipeline& prms, Pipeline& padd,
+                                                Pipeline& pscale, Pipeline& pquant, Pipeline& pfused) {
+    struct Case { int rows; int H; };
+    const Case cases[] = {{3, 2560}, {2, 96}, {2, 128}, {1, 4096}};
+    const float eps = 1e-6f;
+    const float scales[] = {1.0f, 0.731f};
+    bool ok = true;
+    for (const Case& c : cases) {
+        const int rows = c.rows, H = c.H;
+        const int nb = H / 32;
+        std::vector<float> tmp((size_t)rows * H), x0((size_t)rows * H), w1(H), w2(H);
+        for (size_t i = 0; i < tmp.size(); ++i) {
+            tmp[i] = std::sin((float)i * 0.011f) * 1.9f + (float)((int)(i % 11) - 5) * 0.13f;
+            x0[i] = std::cos((float)i * 0.017f) * 0.9f + 0.3f;
+        }
+        for (int i = 0; i < H; ++i) {
+            w1[(size_t)i] = 0.75f + 0.5f * std::cos((float)i * 0.053f);
+            w2[(size_t)i] = 0.8f + 0.4f * std::cos((float)i * 0.071f);
+        }
+        VkBuf btmp = ctx.create_buffer(tmp.size() * 4, true);
+        VkBuf bw1 = ctx.create_buffer(w1.size() * 4, true);
+        VkBuf bw2 = ctx.create_buffer(w2.size() * 4, true);
+        VkBuf bref_y1 = ctx.create_buffer(tmp.size() * 4, true);
+        VkBuf bref_x = ctx.create_buffer(x0.size() * 4, true);
+        VkBuf bref_y2 = ctx.create_buffer(x0.size() * 4, true);
+        VkBuf bq_ref = ctx.create_buffer((size_t)rows * nb * 9 * 4, true);
+        VkBuf bx_f = ctx.create_buffer(x0.size() * 4, true);
+        VkBuf bq_f = ctx.create_buffer((size_t)rows * nb * 9 * 4, true);
+        ctx.upload(btmp, tmp.data(), tmp.size() * 4);
+        ctx.upload(bw1, w1.data(), w1.size() * 4);
+        ctx.upload(bw2, w2.data(), w2.size() * 4);
+        for (float post_scale : scales) {
+            ctx.upload(bref_x, x0.data(), x0.size() * 4);
+            {
+                Cmd cmd(ctx);
+                PC_RmsNorm pr1{(uint32_t)rows, (uint32_t)H, eps, 1u};
+                cmd.dispatch(prms, {&btmp, &bref_y1, &bw1}, &pr1, sizeof(pr1), (uint32_t)rows, 1, 1);
+                PC_Add pa{(uint32_t)(rows * H)};
+                cmd.dispatch(padd, {&bref_x, &bref_y1}, &pa, sizeof(pa), (uint32_t)((rows * H + 255) / 256), 1, 1);
+                if (post_scale != 1.0f) {
+                    PC_Scale ps{(uint32_t)(rows * H), post_scale};
+                    cmd.dispatch(pscale, {&bref_x}, &ps, sizeof(ps), (uint32_t)((rows * H + 255) / 256), 1, 1);
+                }
+                PC_RmsNorm pr2{(uint32_t)rows, (uint32_t)H, eps, 1u};
+                cmd.dispatch(prms, {&bref_x, &bref_y2, &bw2}, &pr2, sizeof(pr2), (uint32_t)rows, 1, 1);
+                PC_QuantQ8 pq{(uint32_t)rows, (uint32_t)H};
+                cmd.dispatch(pquant, {&bref_y2, &bq_ref}, &pq, sizeof(pq), (uint32_t)((rows * nb + 3) / 4), 1, 1);
+                cmd.submit_wait();
+            }
+            std::vector<float> ref_x(x0.size()), got_x(x0.size());
+            std::vector<uint32_t> ref_q((size_t)rows * nb * 9), got_q((size_t)rows * nb * 9, 0xDEADBEEFu);
+            ctx.download(bref_x, ref_x.data(), ref_x.size() * 4);
+            ctx.download(bq_ref, ref_q.data(), ref_q.size() * 4);
+            ctx.upload(bx_f, x0.data(), x0.size() * 4);
+            ctx.upload(bq_f, got_q.data(), got_q.size() * 4);
+            {
+                Cmd cmd(ctx);
+                PC_AddScaleRmsQ8 pc{(uint32_t)rows, (uint32_t)H, eps, post_scale};
+                cmd.dispatch(pfused, {&btmp, &bx_f, &bw1, &bw2, &bq_f}, &pc, sizeof(pc), (uint32_t)rows, 1, 1);
+                cmd.submit_wait();
+            }
+            ctx.download(bx_f, got_x.data(), got_x.size() * 4);
+            ctx.download(bq_f, got_q.data(), got_q.size() * 4);
+            int bad_x = 0, bad_q = 0;
+            for (size_t i = 0; i < got_x.size(); ++i) {
+                uint32_t a, b;
+                std::memcpy(&a, &got_x[i], 4); std::memcpy(&b, &ref_x[i], 4);
+                if (a != b) ++bad_x;
+            }
+            for (size_t i = 0; i < ref_q.size(); ++i) if (got_q[i] != ref_q[i]) ++bad_q;
+            bool case_ok = (bad_x == 0 && bad_q == 0);
+            std::fprintf(stderr, "  add_scale_rmsnorm_quant_q8 selftest (rows=%d H=%d post_scale=%.3f): %s (x=%d q=%d)\n",
+                         rows, H, post_scale, case_ok ? "PASS" : "FAIL", bad_x, bad_q);
+            ok = ok && case_ok;
+        }
+        ctx.destroy_buffer(btmp); ctx.destroy_buffer(bw1); ctx.destroy_buffer(bw2);
+        ctx.destroy_buffer(bref_y1); ctx.destroy_buffer(bref_x); ctx.destroy_buffer(bref_y2);
+        ctx.destroy_buffer(bq_ref); ctx.destroy_buffer(bx_f); ctx.destroy_buffer(bq_f);
+    }
+    return ok;
+}
+
+static bool selftest_argmax_rows(VkCtx& ctx, Pipeline& pargmax) {
+    const int rows = 5;
+    const int V = 1031;
+    std::vector<float> log((size_t)rows * V);
+    for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < V; ++i)
+            log[(size_t)r * V + (size_t)i] = std::sin((float)(r * 131 + i) * 0.037f) * 4.0f;
+    }
+    // Row 0: distinct peak and runner-up across different lanes + interior NaN skipped.
+    log[0 * V + 517] = 12.5f;
+    log[0 * V + 802] = 9.25f;
+    log[0 * V + 33] = std::numeric_limits<float>::quiet_NaN();
+    // Row 1: exact tie on same lane stride (20 and 20+256=276) -> lowest index 20, margin 0.
+    log[1 * V + 20] = 15.0f;
+    log[1 * V + 276] = 15.0f;
+    // Row 2: exact tie across distinct lanes -> lowest index 77, margin 0.
+    log[2 * V + 77] = 18.0f;
+    log[2 * V + 600] = 18.0f;
+    // Row 3: row[0] NaN poison -> index 0, margin 0.
+    log[3 * V + 0] = std::numeric_limits<float>::quiet_NaN();
+    // Row 4: single finite allowed token (rest -inf) -> finite max1, -inf max2 -> margin 0.
+    for (int i = 0; i < V; ++i) log[4 * V + i] = -std::numeric_limits<float>::infinity();
+    log[4 * V + 411] = 3.5f;
+
+    VkBuf blog = ctx.create_buffer(log.size() * 4, true);
+    VkBuf bout = ctx.create_buffer((size_t)rows * 2 * 8, true);
+    ctx.upload(blog, log.data(), log.size() * 4);
+    {
+        Cmd cmd(ctx);
+        PC_Argmax pam{(uint32_t)rows, (uint32_t)V, 0u, 0u, 0u, (uint32_t)rows};
+        cmd.dispatch(pargmax, {&blog, &bout, &bout}, &pam, sizeof(pam), (uint32_t)rows, 1, 1);
+        cmd.submit_wait();
+    }
+    std::vector<uint32_t> got((size_t)rows * 4);
+    ctx.download(bout, got.data(), got.size() * 4);
+    ctx.destroy_buffer(blog);
+    ctx.destroy_buffer(bout);
+
+    bool ok = true;
+    for (int r = 0; r < rows; ++r) {
+        const float* row = log.data() + (size_t)r * V;
+        int best = 0;
+        float max1 = row[0];
+        float max2 = -std::numeric_limits<float>::infinity();
+        for (int v = 1; v < V; ++v) {
+            const float x = row[v];
+            if (x > max1) { max2 = max1; max1 = x; best = v; }
+            else if (x > max2) { max2 = x; }
+        }
+        float m = max1 - max2;
+        float ref_margin = (std::isfinite(m) && m > 0.0f) ? m : 0.0f;
+        uint32_t got_id = got[2 * (size_t)r + 0];
+        uint32_t got_mbits = got[2 * (size_t)(rows + r) + 0];
+        uint32_t ref_mbits = 0;
+        std::memcpy(&ref_mbits, &ref_margin, 4);
+        if ((int)got_id != best || got_mbits != ref_mbits) ok = false;
+    }
+    std::fprintf(stderr, "  argmax_rows top1+margin selftest (rows=%d V=%d): %s\n",
+                 rows, V, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -3082,7 +3274,8 @@ Model::~Model() {
                          &b_draft_qn, &b_draft_knoise, &b_draft_vnoise, &b_draft_attn, &b_draft_o,
                          &b_draft_gate, &b_draft_up, &b_draft_out}) db(*b);
         for (Pipeline* p : {&p_matmul_q8, &p_matmul_q8t, &p_matmul_q8_tiled, &p_matmul_q8_wmma,
-                            &p_matmul_q8_wmma_fast_scale, &p_matmul_q8_wmma16, &p_matmul_f32, &p_matmul_f32_tiled,
+                            &p_matmul_q8_wmma_fast_scale, &p_matmul_q8_wmma16, &p_matmul_q8_wmma16_pf,
+                            &p_matmul_f32, &p_matmul_f32_tiled,
                             &p_matmul_f32_wmma_f16, &p_matmul_f32_tbatch, &p_rmsnorm, &p_embed,
                             &p_embed_q4, &p_rope, &p_attn_scores, &p_softmax, &p_attn_value,
                             &p_dec_attn_d256, &p_dec_attn_d512, &p_dec_attn_combine,
@@ -3094,8 +3287,8 @@ Model::~Model() {
                             &p_fa2_d256_online_v5, &p_fa2_d512_online_v5,
                             &p_gelu_mul, &p_gelu_mul_ple, &p_gelu_mul_quant_q8, &p_gelu_mul_quant_q4,
                             &p_add_rmsnorm_quant_q8, &p_add_rmsnorm_quant_q4,
-                            &p_add_scale_rmsnorm_quant_q4, &p_add, &p_scale, &p_ple_combine,
-                            &p_softcap, &p_rmsnorm_add, &p_rmsnorm_quant_q4,
+                            &p_add_scale_rmsnorm_quant_q4, &p_add_scale_rmsnorm_quant_q8, &p_add, &p_scale, &p_ple_combine,
+                            &p_softcap, &p_rmsnorm_add, &p_rmsnorm_quant_q4, &p_rmsnorm_quant_q8,
                             &p_qkv_norm_rope_kv16, &p_kv_rope_shift_f16, &p_rmsnorm_add_quant_q4,
                             &p_dflash_capture, &p_draft_attn, &p_draft_attn_d128_v2, &p_silu_mul_quant_q8,
                             &p_gather_cols, &p_q4_side_apply, &p_argmax, &p_spec_row_stats, &p_spec_reject, &p_rope_rows,
@@ -3136,6 +3329,12 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     prefix_lazy_draft_kv = env_on("IRIS_PREFIX_LAZY_DRAFT_KV");
     q4_lds_ring = env_on("IRIS_Q4_LDS_RING");
     q8_wmma_fast_scale = env_on("IRIS_Q8_WMMA_FAST_SCALE");
+    q8_verify_fast = env_on("IRIS_Q8_VERIFY_FAST");
+    {
+        const char* vfe = std::getenv("IRIS_VERIFY_FUSE");
+        if (vfe && vfe[0] != '\0') verify_fuse = (vfe[0] != '0');
+        else verify_fuse = q8_verify_fast;
+    }
     fuse_gate_up_l2_quant = env_on("IRIS_FUSE_GATE_UP_L2_QUANT");
     gpu_spec_sample = env_on("IRIS_GPU_SPEC_SAMPLE");
     fuse_verify_gate_up = env_on("IRIS_FUSE_VERIFY_GATE_UP");
@@ -3180,6 +3379,10 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         std::fprintf(stderr, "  IRIS_PREFIX_LAZY_DRAFT_KV=1 active (E5 valid-range tracked draft_kv enables SWA pruning with --prefix-reuse)\n");
     if (q8_wmma_fast_scale)
         std::fprintf(stderr, "  IRIS_Q8_WMMA_FAST_SCALE=1 requested (E3b 4-lane hardware scale unpack in matmul_q8_wmma)\n");
+    if (q8_verify_fast)
+        std::fprintf(stderr, "  IRIS_Q8_VERIFY_FAST=1 requested (prefetched Q8 WMMA16 T=1..16 + sibling overlap + Q8 norm/interlayer fusion)\n");
+    if (verify_fuse)
+        std::fprintf(stderr, "  IRIS_VERIFY_FUSE=1 active (keeps bit-exact norm/quant/QKV fusions active on verify_decode_attn T<=16)\n");
     if (fuse_gate_up_l2_quant)
         std::fprintf(stderr, "  IRIS_FUSE_GATE_UP_L2_QUANT=1 requested (E4 L2 last-arriver quantize inside gate_up_gelu_ring)\n");
     if (fuse_verify_gate_up)
@@ -3926,10 +4129,18 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         }
     }
     p_gather_cols = loadp("gather_cols", 3);
-    try { p_argmax = loadp("argmax_rows", 3); }
-    catch (const std::exception& e) {
+    try {
+        p_argmax = loadp("argmax_rows", 3);
+        argmax_margin_ok = selftest_argmax_rows(*ctx, p_argmax);
+        if (!argmax_margin_ok) {
+            std::fprintf(stderr, "  argmax_rows selftest failed; disabling GPU argmax\n");
+            ctx->destroy_pipeline(p_argmax);
+        }
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
+    } catch (const std::exception& e) {
         std::fprintf(stderr, "  argmax_rows pipeline unavailable (%s); fast-cycle falls back to host argmax\n", e.what());
         p_argmax = Pipeline{};
+        argmax_margin_ok = false;
     }
     try { p_q4_side_apply = loadp("q4_side_apply", 5); }
     catch (const std::exception& e) { std::fprintf(stderr, "  q4_side_apply pipeline unavailable (%s); using 4-dispatch fallback\n", e.what()); p_q4_side_apply = Pipeline{}; }
@@ -4099,7 +4310,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             p_matmul_q4_wmma_bk32 = Pipeline{};
         }
     }
-    if (q4_lds_ring || q8_wmma_fast_scale || fuse_gate_up_l2_quant || fuse_verify_gate_up || batch_verify_attn) {
+    if (q4_lds_ring || q8_wmma_fast_scale || q8_verify_fast || fuse_gate_up_l2_quant || fuse_verify_gate_up || batch_verify_attn) {
         try {
             f16_unpack_hw_ok = selftest_f16_unpack(*ctx, shader_dir + "/f16_unpack_check.spv");
             if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
@@ -4110,9 +4321,38 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
         if (!f16_unpack_hw_ok) {
             q4_lds_ring = false;
             q8_wmma_fast_scale = false;
+            q8_verify_fast = false;
             fuse_gate_up_l2_quant = false;
             fuse_verify_gate_up = false;
         }
+    }
+    if (q8_verify_fast && f16_unpack_hw_ok) {
+        try {
+            p_matmul_q8_wmma16_pf = loadp("matmul_q8_wmma16_pf", 3, 32, true);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  matmul_q8_wmma16_pf pipeline unavailable (%s); falling back to matmul_q8_wmma16\n", e.what());
+            ctx->destroy_pipeline(p_matmul_q8_wmma16_pf);
+        }
+        try {
+            p_rmsnorm_quant_q8 = loadp("rmsnorm_quant_q8", 3, 32, true);
+            rmsnorm_quant_q8_ok = selftest_rmsnorm_quant_q8(*ctx, p_rmsnorm, p_quant_q8, p_rmsnorm_quant_q8);
+            if (!rmsnorm_quant_q8_ok) ctx->destroy_pipeline(p_rmsnorm_quant_q8);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  rmsnorm_quant_q8 pipeline unavailable (%s); disabling Q8 pre-attn fusion\n", e.what());
+            ctx->destroy_pipeline(p_rmsnorm_quant_q8);
+            rmsnorm_quant_q8_ok = false;
+        }
+        try {
+            p_add_scale_rmsnorm_quant_q8 = loadp("add_scale_rmsnorm_quant_q8", 5, 32, true);
+            add_scale_rmsnorm_quant_q8_ok = selftest_add_scale_rmsnorm_quant_q8(*ctx, p_rmsnorm, p_add, p_scale,
+                                                                               p_quant_q8, p_add_scale_rmsnorm_quant_q8);
+            if (!add_scale_rmsnorm_quant_q8_ok) ctx->destroy_pipeline(p_add_scale_rmsnorm_quant_q8);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "  add_scale_rmsnorm_quant_q8 pipeline unavailable (%s); disabling Q8 interlayer fusion\n", e.what());
+            ctx->destroy_pipeline(p_add_scale_rmsnorm_quant_q8);
+            add_scale_rmsnorm_quant_q8_ok = false;
+        }
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
     }
     if (q8_wmma_fast_scale && f16_unpack_hw_ok) {
         try {
@@ -4232,6 +4472,24 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     }
     if (p_matmul_q8_wmma16.pipe != VK_NULL_HANDLE)
         q8_wmma16_ok = selftest_q8_wmma(*ctx, p_matmul_q8_wmma16, true);
+    if (q8_verify_fast && f16_unpack_hw_ok && p_matmul_q8_wmma16_pf.pipe != VK_NULL_HANDLE) {
+        q8_wmma16_pf_ok = wmma_ok && selftest_q8_wmma(*ctx, p_matmul_q8_wmma16_pf, true);
+        std::fprintf(stderr, "  q8 wmma16_pf selftest %s; IRIS_Q8_VERIFY_FAST=%s (wmma16_pf=%d rms_q8=%d interlayer_q8=%d)\n",
+                     q8_wmma16_pf_ok ? "PASS" : "FAIL",
+                     q8_wmma16_pf_ok ? "active" : "DISABLED (fail-closed)",
+                     (int)q8_wmma16_pf_ok, (int)rmsnorm_quant_q8_ok, (int)add_scale_rmsnorm_quant_q8_ok);
+        if (!q8_wmma16_pf_ok) {
+            ctx->destroy_pipeline(p_matmul_q8_wmma16_pf);
+            ctx->destroy_pipeline(p_rmsnorm_quant_q8);
+            ctx->destroy_pipeline(p_add_scale_rmsnorm_quant_q8);
+            rmsnorm_quant_q8_ok = false;
+            add_scale_rmsnorm_quant_q8_ok = false;
+            q8_verify_fast = false;
+            const char* vfe = std::getenv("IRIS_VERIFY_FUSE");
+            if (!(vfe && vfe[0] != '\0')) verify_fuse = false;
+        }
+        if (ctx->profiling) { ctx->prof_ms.clear(); ctx->prof_cnt.clear(); }
+    }
     if (has_q4) {
         if (p_quant_q4_act.pipe == VK_NULL_HANDLE || p_matmul_q4.pipe == VK_NULL_HANDLE)
             throw std::runtime_error("Q4 pipelines unavailable (cannot run Q4 model)");
@@ -4464,6 +4722,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
     if (const char* e = std::getenv("IRIS_NO_WMMA")) {
         if (e[0] != '\0' && e[0] != '0') {
             wmma_ok = false;
+            q8_wmma16_pf_ok = false;
             std::fprintf(stderr, "  q8 wmma disabled by IRIS_NO_WMMA\n");
         }
     }
@@ -4642,7 +4901,7 @@ void Model::load(const std::string& iris_path, const std::string& shader_dir) {
             B += t * cfg.n_layers * cfg.ple_dim * c4 * 4;                                 // b_ple_token/proj/tmp/ple
             B += t * cfg.ple_dim * c4 * 2;                                                // b_ple_gate, b_ple_gate2
             B += (unsigned __int128)LM_CHUNK * cfg.vocab * c4;                            // b_logits
-            B += (unsigned __int128)LM_CHUNK * 2 * c4;                                    // b_argmax
+            B += (unsigned __int128)LM_CHUNK * 4 * c4;                                    // b_argmax (top1 + optional margin/top2)
             if (gpu_spec_sample) {
                 uint32_t srows = draft ? (uint32_t)draft->block_size + 1u : 9u;
                 if (srows < 2u) srows = 2u;
@@ -4919,7 +5178,7 @@ void Model::allocate_activations() {
     b_ple_gate = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
     b_ple_gate2 = mk((uint64_t)MAX_T * cfg.ple_dim, 4);
     b_logits = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * cfg.vocab, 4, "b_logits bytes"), true, /*prefer_cached=*/true);
-    b_argmax = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * 2, 4, "b_argmax bytes"), true, /*prefer_cached=*/true); // (u32 index, f32 max) per row
+    b_argmax = ctx->create_buffer(checked_mul_u64((uint64_t)LM_CHUNK * 4, 4, "b_argmax bytes"), true, /*prefer_cached=*/true); // (u32 index, f32 max) + optional (f32 margin, f32 max2)
     if (gpu_spec_sample) {
         uint32_t srows = draft ? (uint32_t)draft->block_size + 1u : 9u;
         if (srows < 2u) srows = 2u;
@@ -4927,7 +5186,7 @@ void Model::allocate_activations() {
         spec_rows = srows;
         spec_layout = spec_layout_for((uint32_t)cfg.vocab, srows);
         b_spec_stats = ctx->create_buffer((uint64_t)spec_layout.total_words * 4ull, false);
-        b_spec_out = ctx->create_buffer(256ull, true);
+        b_spec_out = ctx->create_buffer(256ull, true, /*prefer_cached=*/true);
         if (b_spec_out.mapped) std::memset(b_spec_out.mapped, 0, 256);
         b_spec_rng = ctx->create_buffer(64ull * 8ull, true);
         if (b_spec_rng.mapped) std::memset(b_spec_rng.mapped, 0, 64ull * 8ull);
@@ -5308,28 +5567,36 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         }
         if (verify_decode_attn) {
             PC_Matmul pc{(uint32_t)tin, (uint32_t)in, (uint32_t)out, yscale};
+            const bool off_ok = (uint64_t)out * (uint64_t)(in / 32u) * 9ull <= UINT32_MAX;
+            const bool q8_sync = q8_wmma16_pf_ok ? sync : true;
+            // IRIS_Q8_VERIFY_FAST=1 (opt-in, default OFF): register-prefetched hardware-unpack
+            // WMMA16 covers T=1..16 (bit-exact vs scalar p_matmul_q8) and honors sibling sync=false.
+            const bool can_wmma16_pf = wmma_ok && q8_wmma16_pf_ok && f16_unpack_hw_ok &&
+                                       tin >= 1u && tin <= 16u && (in % 128u) == 0u && in <= 16384u && off_ok;
             // Fix DFlash verify slow path on mixed Q8/Q4 models (e.g. q4mix):
             // scalar p_matmul_q8 re-reads every Q8 weight `tin` times (8x at nmax=7).
             // Both q8_wmma16 (T=2..16, IN%128==0) and q8_tbatch (T=2..8, IN%32==0)
             // are self-tested bit-exact (mismatch=0, maxerr=0) vs scalar p_matmul_q8.
             // Override via IRIS_Q8_VERIFY_MODE=scalar|tbatch|wmma16 (default: wmma16).
-            const bool can_wmma16 = wmma_ok && q8_wmma16_ok && tin >= 2u && tin <= 16u && (in % 128u) == 0u && in <= 16384u &&
-                                    (uint64_t)out * (uint64_t)(in / 32u) * 9ull <= UINT32_MAX;
+            const bool can_wmma16 = wmma_ok && q8_wmma16_ok && tin >= 2u && tin <= 16u && (in % 128u) == 0u && in <= 16384u && off_ok;
             const bool can_tbatch = q8_tbatch_ok && tin >= 2u && tin <= 8u && (in % 32u) == 0u && in <= 16384u;
-            if (q8_verify_mode == 1 && can_wmma16) {
+            if (can_wmma16_pf && q8_verify_mode == 1) {
+                cmd.dispatch(p_matmul_q8_wmma16_pf, {&W, &b_xq, &Y}, &pc, sizeof(pc),
+                             (out + 63u) / 64u, (tin + 15u) / 16u, 1, q8_sync);
+            } else if (q8_verify_mode == 1 && can_wmma16) {
                 cmd.dispatch(p_matmul_q8_wmma16, {&W, &b_xq, &Y}, &pc, sizeof(pc),
-                             (out + 63u) / 64u, (tin + 15u) / 16u, 1);
+                             (out + 63u) / 64u, (tin + 15u) / 16u, 1, q8_sync);
             } else if (can_tbatch && (q8_verify_mode == 2 || q8_verify_mode == 1)) {
                 cmd.dispatch(p_matmul_q8_tbatch, {&W, &b_xq, &Y}, &pc, sizeof(pc),
-                             (out + 7u) / 8u, 1, 1);
+                             (out + 7u) / 8u, 1, 1, q8_sync);
             } else if (q8_verify_mode == 2 && can_wmma16) {
                 cmd.dispatch(p_matmul_q8_wmma16, {&W, &b_xq, &Y}, &pc, sizeof(pc),
-                             (out + 63u) / 64u, (tin + 15u) / 16u, 1);
+                             (out + 63u) / 64u, (tin + 15u) / 16u, 1, q8_sync);
             } else {
-                cmd.dispatch(p_matmul_q8, {&W, &b_xq, &Y}, &pc, sizeof(pc), (uint32_t)out, (uint32_t)tin, 1);
+                cmd.dispatch(p_matmul_q8, {&W, &b_xq, &Y}, &pc, sizeof(pc), (uint32_t)out, (uint32_t)tin, 1, q8_sync);
             }
         } else {
-            q8_gemm(cmd, W, tin, in, out, Y, yscale);
+            q8_gemm(cmd, W, tin, in, out, Y, yscale, q8_wmma16_pf_ok ? sync : true);
         }
     };
     auto store_kv_f16 = [&](VkBuf& src, VkBuf& dst, uint32_t elems, uint32_t dst_elem_off, bool sync = true) {
@@ -5395,7 +5662,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     // only (Model members are never mutated), so large-T prefill is unchanged.
     // IRIS_FAST_FORCE_SMALL=1 forces the gate off.
     const bool phase_gate = env_on("IRIS_FAST_PHASE_GATE") && !env_on("IRIS_FAST_FORCE_SMALL");
-    const bool verify_small = phase_gate && verify_decode_attn && T <= 16;
+    const bool verify_small = phase_gate && verify_decode_attn && T <= 16 && !verify_fuse;
     // Online V3 softmax is non-bit-exact once a row spans >1 K tile. On the small-T
     // DFlash prompt prefill phase (T<=256, prefill call without verify_decode_attn) the
     // IRIS_FAST=1 preset's fa2_online_v3 changes the greedy trajectory / draft
@@ -5543,12 +5810,14 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         std::fprintf(stderr, "IRIS_PREFILL_FLUSH_STRIDE=%d scaled to %d for T=%d (amdgpu submission cap)\n",
                      prefill_flush_stride, eff_flush_stride, T);
     bool preattn_quant_ready = false;
+    bool preattn_q8_quant_ready = false;
     auto compact_active_rows = [&](int new_T, bool also_compact_dflash) {
         if (new_T >= cur_T) return;
         if (new_T <= 0) {
             cur_T = 0;
             elided_all = true;
             preattn_quant_ready = false;
+            preattn_q8_quant_ready = false;
             return;
         }
         const int shift = cur_T - new_T;
@@ -5573,6 +5842,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         cur_row_base += shift;
         cur_T = new_T;
         preattn_quant_ready = false;
+        preattn_q8_quant_ready = false;
     };
     for (int i = 0; i < cfg.n_layers; ++i) {
         if (dflash_enabled && !(can_elide && draft_keep == 0)) {
@@ -5634,8 +5904,10 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         const uint32_t seq = (uint32_t)(pos0 + T);
         const bool fuse_norm_layer = fuse_norm_add && (dump_dir.empty() || i != dump_layer);
 
-        // attention input norm (+ Q4 activation quantize)
-        if (preattn_quant_ready) {
+        // attention input norm (+ Q4/Q8 activation quantize)
+        if (preattn_q8_quant_ready) {
+            preattn_q8_quant_ready = false;
+        } else if (preattn_quant_ready) {
             // Pre-attn RMSNorm + Q4 planes were already produced at the end of layer i-1 by
             // add_scale_rmsnorm_quant_q4; b_tmp (write_yn) holds the normalized f32 input for
             // out8 side-planes when needed. DFlash taps only read b_x, so b_xq4 is intact.
@@ -5649,6 +5921,8 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             const bool fuse_pre = fuse_preattn_quant && H <= 4096u && (H % 128u) == 0u &&
                                   (dump_dir.empty() || i != dump_layer) && !need8 && need4 &&
                                   !verify_small;
+            const bool fuse_pre8 = q8_wmma16_pf_ok && rmsnorm_quant_q8_ok && H <= 4096u && (H % 32u) == 0u &&
+                                   dump_dir.empty() && need8 && !need4 && !verify_small;
             if (fuse_pre) {
                 uint32_t write_y = (!no_q4_side &&
                     ((w.q_proj && w.q_proj->out8) ||
@@ -5656,6 +5930,10 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                 PC_RmsQuantQ4 pq{(uint32_t)cur_T, H, cfg.rms_eps, write_y};
                 cmd.dispatch(p_rmsnorm_quant_q4, {&b_x, w.attn_norm, &b_xq4_data, &b_xq4_meta, &b_tmp},
                              &pq, sizeof(pq), (uint32_t)cur_T, 1, 1);
+            } else if (fuse_pre8) {
+                PC_RmsQuantQ8 pq8{(uint32_t)cur_T, H, cfg.rms_eps};
+                cmd.dispatch(p_rmsnorm_quant_q8, {&b_x, w.attn_norm, &b_xq},
+                             &pq8, sizeof(pq8), (uint32_t)cur_T, 1, 1);
             } else {
                 rms(b_x, b_tmp, (uint32_t)cur_T, H, *w.attn_norm, true);
                 if (i == dump_layer) dump(b_tmp, (size_t)cur_T * H, "attn_norm_" + std::to_string(i));
@@ -5714,11 +5992,17 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             auto qis8 = w.q_proj && w.q_proj->ir_dtype == (uint32_t)DType::Q8_0;
             const bool fuse_q_pre = fuse_preattn_quant && H <= 4096u && (H % 128u) == 0u &&
                                     !qis8 && qis4 && !verify_small;
+            const bool fuse_q_pre8 = q8_wmma16_pf_ok && rmsnorm_quant_q8_ok && H <= 4096u && (H % 32u) == 0u &&
+                                     dump_dir.empty() && qis8 && !qis4 && !verify_small;
             if (fuse_q_pre) {
                 uint32_t write_y = (!no_q4_side && w.q_proj && w.q_proj->out8) ? 1u : 0u;
                 PC_RmsQuantQ4 pq{(uint32_t)cur_T, H, cfg.rms_eps, write_y};
                 cmd.dispatch(p_rmsnorm_quant_q4, {&b_x, w.attn_norm, &b_xq4_data, &b_xq4_meta, &b_tmp},
                              &pq, sizeof(pq), (uint32_t)cur_T, 1, 1);
+            } else if (fuse_q_pre8) {
+                PC_RmsQuantQ8 pq8{(uint32_t)cur_T, H, cfg.rms_eps};
+                cmd.dispatch(p_rmsnorm_quant_q8, {&b_x, w.attn_norm, &b_xq},
+                             &pq8, sizeof(pq8), (uint32_t)cur_T, 1, 1);
             } else {
                 rms(b_x, b_tmp, (uint32_t)cur_T, H, *w.attn_norm, true);
                 if (qis8) quant(b_tmp, (uint32_t)cur_T, H);
@@ -6009,7 +6293,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
             w.gate->q4_tiled == w.up->q4_tiled &&
             !w.gate->out8 && !w.up->out8;
         const bool fuse_gu_now = fuse_gate_up_gelu && q4_gate_up_gelu_ok && fuse_gu_dtype &&
-            cur_T >= 16 && !verify_small && dump_dir.empty() && (H % 128u) == 0u &&
+            cur_T >= 16 && !(verify_decode_attn && cur_T <= 16) && !verify_small && dump_dir.empty() && (H % 128u) == 0u &&
             (inter % 64u) == 0u &&
             (w.down->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128 ||
              w.down->ir_dtype == (uint32_t)DType::Q8_0);
@@ -6183,17 +6467,23 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
         mm_q8(*w.ple_proj, b_ple_gate2, (uint32_t)cur_T, cfg.ple_dim, H, b_tmp);
 
         const bool fuse_interlayer_now = fuse_interlayer && !verify_small;
+        const bool q8_interlayer_now = q8_wmma16_pf_ok && add_scale_rmsnorm_quant_q8_ok && !verify_small;
         const bool will_compact_next = can_elide && (
             (i + 1 == cfg.first_shared &&
              ((!dflash_enabled || max_dflash_tap <= cfg.first_shared) ? (prefill_tail_rows < cur_T) : (target_at_first_shared < cur_T))) ||
             (dflash_enabled && max_dflash_tap > cfg.first_shared && i + 1 == max_dflash_tap && prefill_tail_rows < cur_T));
         bool interlayer_fused = false;
-        if (fuse_interlayer_now && !will_compact_next && i + 1 < cfg.n_layers && H <= 4096u && (H % 128u) == 0u &&
+        if ((fuse_interlayer_now || q8_interlayer_now) && !will_compact_next && i + 1 < cfg.n_layers && H <= 4096u &&
             (dump_dir.empty() || (i != dump_layer && i + 1 != dump_layer))) {
             LayerW& nw = layers[i + 1];
             const bool nkv_active = (cfg.kv_src[i + 1] < 0);
             auto nis4 = [](VkBuf* b) { return b && b->ir_dtype == (uint32_t)DType::Q4_AFFINE_G128; };
-            const bool nall4 = nis4(nw.q_proj) && (!nkv_active || (nis4(nw.k_proj) && nis4(nw.v_proj)));
+            auto nis8 = [](VkBuf* b) { return b && b->ir_dtype == (uint32_t)DType::Q8_0 && !b->out8; };
+            const bool nall4 = fuse_interlayer_now && (H % 128u) == 0u &&
+                               nis4(nw.q_proj) && (!nkv_active || (nis4(nw.k_proj) && nis4(nw.v_proj)));
+            const bool nall8 = q8_interlayer_now && dump_dir.empty() && (H % 32u) == 0u &&
+                               p_add_scale_rmsnorm_quant_q8.pipe != VK_NULL_HANDLE &&
+                               nis8(nw.q_proj) && (!nkv_active || (nis8(nw.k_proj) && nis8(nw.v_proj)));
             if (nall4) {
                 uint32_t write_yn = (!no_q4_side &&
                     ((nw.q_proj && nw.q_proj->out8) ||
@@ -6204,6 +6494,15 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
                              &pc_asr, sizeof(pc_asr), (uint32_t)cur_T, 1, 1);
                 interlayer_fused = true;
                 preattn_quant_ready = true;
+                preattn_q8_quant_ready = false;
+            } else if (nall8) {
+                PC_AddScaleRmsQ8 pc_asr8{(uint32_t)cur_T, H, cfg.rms_eps, w.layer_scalar};
+                cmd.dispatch(p_add_scale_rmsnorm_quant_q8,
+                             {&b_tmp, &b_x, w.ple_post_norm, nw.attn_norm, &b_xq},
+                             &pc_asr8, sizeof(pc_asr8), (uint32_t)cur_T, 1, 1);
+                interlayer_fused = true;
+                preattn_quant_ready = false;
+                preattn_q8_quant_ready = true;
             }
         }
         if (!interlayer_fused) {
@@ -6293,7 +6592,7 @@ void Model::forward(const int* tokens, int T, int pos0, Cmd& cmd, bool auto_inje
     }
 }
 
-void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale) {
+void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, float yscale, bool sync) {
     if (W.ir_dtype != (uint32_t)DType::Q8_0)
         throw std::runtime_error("q8_gemm unexpected weight dtype");
     if ((in % Q8_BLOCK) != 0u)
@@ -6301,13 +6600,21 @@ void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out,
     if ((uint64_t)out * (uint64_t)(in / Q8_BLOCK) * 9ull > UINT32_MAX)
         throw std::runtime_error("Q8 matmul exceeds 32-bit word offset");
     PC_Matmul pc{tin, in, out, yscale};
+    // IRIS_Q8_VERIFY_FAST=1: route small-T (T=1..16, IN%128==0) to BM=16 prefetched WMMA16
+    // instead of BM=128 prefill WMMA (T>=2) or serial-flush matmul_q8 (T==1).
+    if (wmma_ok && q8_wmma16_pf_ok && f16_unpack_hw_ok && tin >= 1u && tin <= 16u &&
+        (in % 128u) == 0u && in <= 16384u) {
+        cmd.dispatch(p_matmul_q8_wmma16_pf, {&W, &b_xq, &Y}, &pc, sizeof(pc),
+                     (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
+        return;
+    }
     if (tin >= 2u) {
         const bool in_ok = (in % 128u) == 0u;
         const bool out_ok = (out % 64u) == 0u;
         if (wmma_ok && in_ok && out_ok) {
             Pipeline& pq8 = q8_wmma_fast_scale_ok ? p_matmul_q8_wmma_fast_scale : p_matmul_q8_wmma;
             cmd.dispatch(pq8, {&W, &b_xq, &Y}, &pc, sizeof(pc),
-                         (out + 63u) / 64u, (tin + 127u) / 128u, 1);
+                         (out + 63u) / 64u, (tin + 127u) / 128u, 1, sync);
         } else {
             if (wmma_ok && !in_ok && out_ok) {
                 static bool warned = false;
@@ -6318,13 +6625,13 @@ void Model::q8_gemm(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out,
             }
             if (in_ok) {
                 cmd.dispatch(p_matmul_q8_tiled, {&W, &b_xq, &Y}, &pc, sizeof(pc),
-                             (out + 31u) / 32u, (tin + 127u) / 128u, 1);
+                             (out + 31u) / 32u, (tin + 127u) / 128u, 1, sync);
             } else {
-                cmd.dispatch(p_matmul_q8t, {&W, &b_xq, &Y}, &pc, sizeof(pc), out, (tin + 7u) / 8u, 1);
+                cmd.dispatch(p_matmul_q8t, {&W, &b_xq, &Y}, &pc, sizeof(pc), out, (tin + 7u) / 8u, 1, sync);
             }
         }
     } else {
-        cmd.dispatch(p_matmul_q8, {&W, &b_xq, &Y}, &pc, sizeof(pc), out, tin, 1);
+        cmd.dispatch(p_matmul_q8, {&W, &b_xq, &Y}, &pc, sizeof(pc), out, tin, 1, sync);
     }
 }
 
@@ -6355,7 +6662,7 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
     // flag off the unconditional staging copy into b_draft_fcin is kept so the
     // default command stream is byte-identical to main.
     VkBuf* fqsrc = &b_draft_fcin;
-    if (gpu_spec_sample && feat_row0 == 0) {
+    if ((gpu_spec_sample || q8_wmma16_pf_ok) && feat_row0 == 0) {
         fqsrc = &b_dflash_feats;
     } else {
         uint64_t fbytes = (uint64_t)T * fcin * 4ull;
@@ -6366,7 +6673,10 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
         PC_QuantQ8 pq{(uint32_t)T, fcin};
         cmd.dispatch(p_quant_q8, {fqsrc, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
     }
-    q8_gemm(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, 1.0f);
+    if (q8_wmma16_pf_ok)
+        q8_gemm_draft(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, true);
+    else
+        q8_gemm(cmd, *D.fc, (uint32_t)T, fcin, H, b_draft_inp, 1.0f);
     {
         PC_RmsNorm pr{(uint32_t)T, H, D.rms_eps, 1u};
         cmd.dispatch(p_rmsnorm, {&b_draft_inp, &b_draft_norm, D.enc_output_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
@@ -6384,10 +6694,16 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
         PC_QuantQ8 pq{(uint32_t)T, H};
         cmd.dispatch(p_quant_q8, {&b_draft_norm, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
     }
+    const bool inject_indep = q8_wmma16_pf_ok && dump_dir.empty();
     for (int l = 0; l < D.n_layers; ++l) {
         auto* w = &D.layers[l];
-        q8_gemm(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, 1.0f);
         VkBuf* kdst = fast_draft_norm ? &b_draft_kproj : &b_draft_k;
+        if (inject_indep) {
+            q8_gemm_draft(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, true, false);
+            q8_gemm_draft(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, true, true);
+        } else {
+            q8_gemm(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_kproj, 1.0f);
+        }
         {
             PC_RmsNorm pr{(uint32_t)(T * D.n_kv), (uint32_t)D.head_dim, D.rms_eps, 1u};
             cmd.dispatch(p_rmsnorm, {&b_draft_kproj, kdst, w->attn_k_norm}, &pr, sizeof(pr),
@@ -6399,13 +6715,14 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
             uint32_t groups = ((uint32_t)T * D.n_kv * (uint32_t)(D.head_dim / 2) + 63u) / 64u;
             cmd.dispatch(p_rope, {kdst}, &pr, sizeof(pr), groups, 1, 1);
         }
-        q8_gemm(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, 1.0f);
+        if (!inject_indep)
+            q8_gemm(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vproj, 1.0f);
         // V no norm; convert both f32 -> f16 at position offset pos0
         uint32_t elems = (uint32_t)(T * dt);
         PC_F32ToF16 pf{elems / 2u, (uint32_t)((uint64_t)pos0 * dt) / 2u};
         uint32_t groups = (elems / 2u + 255u) / 256u;
-        cmd.dispatch(p_f32_to_f16, {kdst, &draft_kv_k[dbase + (size_t)l]}, &pf, sizeof(pf), groups, 1, 1);
-        cmd.dispatch(p_f32_to_f16, {&b_draft_vproj, &draft_kv_v[dbase + (size_t)l]}, &pf, sizeof(pf), groups, 1, 1);
+        cmd.dispatch(p_f32_to_f16, {kdst, &draft_kv_k[dbase + (size_t)l]}, &pf, sizeof(pf), groups, 1, 1, !inject_indep);
+        cmd.dispatch(p_f32_to_f16, {&b_draft_vproj, &draft_kv_v[dbase + (size_t)l]}, &pf, sizeof(pf), groups, 1, 1, true);
         if (l == 0 && !dump_dir.empty()) {
             cmd.flush();
             std::vector<uint16_t> tk(elems), tv(elems);
@@ -6421,19 +6738,24 @@ void Model::draft_inject_features(Cmd& cmd, int T, int pos0, int feat_row0, int 
     draft_kv_mark_written(kv_slot, pos0, pos0 + T);
 }
 
-void Model::q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant) {
+void Model::q8_gemm_draft(Cmd& cmd, VkBuf& W, uint32_t tin, uint32_t in, uint32_t out, VkBuf& Y, bool prequant, bool sync) {
     if (!prequant) throw std::runtime_error("q8_gemm_draft requires prequantized b_xq");
     if (W.ir_dtype != (uint32_t)DType::Q8_0)
         throw std::runtime_error("q8_gemm_draft unexpected weight dtype");
     if ((in % Q8_BLOCK) != 0u)
         throw std::runtime_error("q8_gemm_draft requires IN % 32 == 0");
-    if (q8_wmma16_ok && tin >= 2u && tin <= 16u && (in % 128u) == 0u && in <= 16384u &&
-        (uint64_t)out * (uint64_t)(in / 32u) * 9ull <= UINT32_MAX) {
+    const bool off_ok = (uint64_t)out * (uint64_t)(in / 32u) * 9ull <= UINT32_MAX;
+    if (wmma_ok && q8_wmma16_pf_ok && f16_unpack_hw_ok && tin >= 1u && tin <= 16u &&
+        (in % 128u) == 0u && in <= 16384u && off_ok) {
+        PC_Matmul pc{tin, in, out, 1.0f};
+        cmd.dispatch(p_matmul_q8_wmma16_pf, {&W, &b_xq, &Y}, &pc, sizeof(pc),
+                     (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
+    } else if (wmma_ok && q8_wmma16_ok && tin >= 2u && tin <= 16u && (in % 128u) == 0u && in <= 16384u && off_ok) {
         PC_Matmul pc{tin, in, out, 1.0f};
         cmd.dispatch(p_matmul_q8_wmma16, {&W, &b_xq, &Y}, &pc, sizeof(pc),
-                     (out + 63u) / 64u, (tin + 15u) / 16u, 1);
+                     (out + 63u) / 64u, (tin + 15u) / 16u, 1, sync);
     } else {
-        q8_gemm(cmd, W, tin, in, out, Y, 1.0f);
+        q8_gemm(cmd, W, tin, in, out, Y, 1.0f, sync);
     }
 }
 
@@ -6508,6 +6830,7 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
         uint64_t blocks = (uint64_t)tin * (in / Q8_BLOCK);
         cmd.dispatch(p_quant_q8, {&src, &b_xq}, &pq, sizeof(pq), (uint32_t)((blocks + 3) / 4), 1, 1);
     };
+    const bool draft_indep = q8_wmma16_pf_ok && dump_dir.empty();
     for (int l = 0; l < D.n_layers; ++l) {
         DraftLayerW* w = &D.layers[l];
         {
@@ -6515,31 +6838,46 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
             cmd.dispatch(p_rmsnorm, {&b_draft_x, &b_draft_norm, w->attn_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
         }
         quant_q8(b_draft_norm, (uint32_t)T, H);
-        q8_gemm_draft(cmd, *w->attn_q, (uint32_t)T, H, NH * HD, b_draft_q, true);
-        q8_gemm_draft(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_knoise, true);
-        q8_gemm_draft(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vnoise, true);
+        q8_gemm_draft(cmd, *w->attn_q, (uint32_t)T, H, NH * HD, b_draft_q, true, !draft_indep);
+        q8_gemm_draft(cmd, *w->attn_k, (uint32_t)T, H, dt, b_draft_knoise, true, !draft_indep);
+        q8_gemm_draft(cmd, *w->attn_v, (uint32_t)T, H, dt, b_draft_vnoise, true, true);
         VkBuf* qout = fast_draft_norm ? &b_draft_q : &b_draft_qn;
         VkBuf* kout = fast_draft_norm ? &b_draft_knoise : &b_draft_k;
-        {
-            PC_RmsNorm pr{(uint32_t)(T * NH), HD, D.rms_eps, 1u};
-            cmd.dispatch(p_rmsnorm, {&b_draft_q, qout, w->attn_q_norm}, &pr, sizeof(pr),
-                         (uint32_t)(T * NH), 1, 1);
-        }
-        {
-            PC_Rope pr{(uint32_t)T, NH, HD, HD / 2u, D.rope_theta, (uint32_t)pos0};
-            uint32_t groups = ((uint32_t)T * NH * (HD / 2u) + 63u) / 64u;
-            cmd.dispatch(p_rope, {qout}, &pr, sizeof(pr), groups, 1, 1);
-            if (l == 0) dump_buf(*qout, (size_t)T * NH * HD, "draft_q");
-        }
-        {
-            PC_RmsNorm pr{(uint32_t)(T * NKV), HD, D.rms_eps, 1u};
-            cmd.dispatch(p_rmsnorm, {&b_draft_knoise, kout, w->attn_k_norm}, &pr, sizeof(pr),
-                         (uint32_t)(T * NKV), 1, 1);
-        }
-        {
-            PC_Rope pr{(uint32_t)T, NKV, HD, HD / 2u, D.rope_theta, (uint32_t)pos0};
-            uint32_t groups = ((uint32_t)T * NKV * (HD / 2u) + 63u) / 64u;
-            cmd.dispatch(p_rope, {kout}, &pr, sizeof(pr), groups, 1, 1);
+        if (draft_indep) {
+            PC_RmsNorm prq{(uint32_t)(T * NH), HD, D.rms_eps, 1u};
+            cmd.dispatch(p_rmsnorm, {&b_draft_q, qout, w->attn_q_norm}, &prq, sizeof(prq),
+                         (uint32_t)(T * NH), 1, 1, false);
+            PC_RmsNorm prk{(uint32_t)(T * NKV), HD, D.rms_eps, 1u};
+            cmd.dispatch(p_rmsnorm, {&b_draft_knoise, kout, w->attn_k_norm}, &prk, sizeof(prk),
+                         (uint32_t)(T * NKV), 1, 1, true);
+            PC_Rope roq{(uint32_t)T, NH, HD, HD / 2u, D.rope_theta, (uint32_t)pos0};
+            uint32_t gq = ((uint32_t)T * NH * (HD / 2u) + 63u) / 64u;
+            cmd.dispatch(p_rope, {qout}, &roq, sizeof(roq), gq, 1, 1, false);
+            PC_Rope rok{(uint32_t)T, NKV, HD, HD / 2u, D.rope_theta, (uint32_t)pos0};
+            uint32_t gk = ((uint32_t)T * NKV * (HD / 2u) + 63u) / 64u;
+            cmd.dispatch(p_rope, {kout}, &rok, sizeof(rok), gk, 1, 1, true);
+        } else {
+            {
+                PC_RmsNorm pr{(uint32_t)(T * NH), HD, D.rms_eps, 1u};
+                cmd.dispatch(p_rmsnorm, {&b_draft_q, qout, w->attn_q_norm}, &pr, sizeof(pr),
+                             (uint32_t)(T * NH), 1, 1);
+            }
+            {
+                PC_Rope pr{(uint32_t)T, NH, HD, HD / 2u, D.rope_theta, (uint32_t)pos0};
+                uint32_t groups = ((uint32_t)T * NH * (HD / 2u) + 63u) / 64u;
+                cmd.dispatch(p_rope, {qout}, &pr, sizeof(pr), groups, 1, 1);
+                if (l == 0) dump_buf(*qout, (size_t)T * NH * HD, "draft_q");
+            }
+            {
+                PC_RmsNorm pr{(uint32_t)(T * NKV), HD, D.rms_eps, 1u};
+                cmd.dispatch(p_rmsnorm, {&b_draft_knoise, kout, w->attn_k_norm}, &pr, sizeof(pr),
+                             (uint32_t)(T * NKV), 1, 1);
+            }
+            {
+                PC_Rope pr{(uint32_t)T, NKV, HD, HD / 2u, D.rope_theta, (uint32_t)pos0};
+                uint32_t groups = ((uint32_t)T * NKV * (HD / 2u) + 63u) / 64u;
+                cmd.dispatch(p_rope, {kout}, &pr, sizeof(pr), groups, 1, 1);
+            }
         }
         {
             uint32_t ctx_min = 0u;
@@ -6578,8 +6916,8 @@ void Model::draft_block_forward_nolh(Cmd& cmd, int id_last, int T, int pos0, int
             cmd.dispatch(p_rmsnorm, {&b_draft_x, &b_draft_norm, w->ffn_norm}, &pr, sizeof(pr), (uint32_t)T, 1, 1);
         }
         quant_q8(b_draft_norm, (uint32_t)T, H);
-        q8_gemm_draft(cmd, *w->ffn_gate, (uint32_t)T, H, FF, b_draft_gate, true);
-        q8_gemm_draft(cmd, *w->ffn_up, (uint32_t)T, H, FF, b_draft_up, true);
+        q8_gemm_draft(cmd, *w->ffn_gate, (uint32_t)T, H, FF, b_draft_gate, true, !draft_indep);
+        q8_gemm_draft(cmd, *w->ffn_up, (uint32_t)T, H, FF, b_draft_up, true, true);
         if (l == 0) { dump_buf(b_draft_gate, (size_t)T * FF, "draft_gate0"); dump_buf(b_draft_up, (size_t)T * FF, "draft_up0"); }
         {
             PC_QuantQ8 pc{(uint32_t)T, FF};
@@ -7349,7 +7687,8 @@ void Model::lm_head_chunk(Cmd& cmd, VkBuf& src, int start, int cn, bool softcap,
             // instead of once per row (~35 ms saved per 5-row verify cycle).
             if (wmma16_lmhead && cn >= 2 && cn <= 16 && (cfg.vocab % 64) == 0 && (cfg.hidden % 128) == 0 &&
                 cfg.hidden <= 16384 && (uint64_t)cfg.vocab * (uint64_t)(cfg.hidden / 32) * 9ull <= UINT32_MAX) {
-                cmd.dispatch(p_matmul_q8_wmma16, {top.embed, &b_xq, &b_logits}, &pc, sizeof(pc),
+                Pipeline& plmh = (wmma_ok && q8_wmma16_pf_ok && f16_unpack_hw_ok) ? p_matmul_q8_wmma16_pf : p_matmul_q8_wmma16;
+                cmd.dispatch(plmh, {top.embed, &b_xq, &b_logits}, &pc, sizeof(pc),
                              (uint32_t)((cfg.vocab + 63) / 64), (uint32_t)((cn + 15) / 16), 1);
             } else {
                 cmd.dispatch(p_matmul_q8, {top.embed, &b_xq, &b_logits}, &pc, sizeof(pc), (uint32_t)cfg.vocab, (uint32_t)cn, 1);
@@ -7394,7 +7733,7 @@ std::vector<float> Model::lm_head_rows_from(Cmd& cmd, VkBuf& src, int start, int
 }
 
 std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int start, int count, bool softcap, bool verify_scalar,
-                                                      int mask_row0, int mask_words) {
+                                                      int mask_row0, int mask_words, bool want_margin) {
     const uint32_t edt = top.embed->ir_dtype;
     if (edt != (uint32_t)DType::Q8_0 && edt != (uint32_t)DType::Q4_AFFINE_G128)
         throw std::runtime_error("lm_head weight must be Q8_0 or Q4_AFFINE_G128");
@@ -7406,7 +7745,8 @@ std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int 
     const uint64_t src_bytes = (uint64_t)count * (uint64_t)cfg.hidden * 4ull;
     if (src_off > src.bytes || src_bytes > src.bytes - src_off)
         throw std::runtime_error("argmax_rows_from source bounds exceeded");
-    if (b_argmax.bytes < (uint64_t)std::min<int>(LM_CHUNK, count) * 8ull)
+    const uint64_t row_bytes = (want_margin && argmax_margin_ok) ? 16ull : 8ull;
+    if (b_argmax.bytes < (uint64_t)std::min<int>(LM_CHUNK, count) * row_bytes)
         throw std::runtime_error("argmax_rows_from b_argmax buffer too small");
     const bool use_mask = (mask_row0 >= 0);
     if (use_mask) {
@@ -7416,6 +7756,7 @@ std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int 
         if (mask_row0 + count > (int)spec_rows)
             throw std::runtime_error("argmax_rows_from mask_row0 out of range");
     }
+    const bool do_margin = want_margin && argmax_margin_ok;
     std::vector<ArgmaxRow> result((size_t)count);
     int done = 0;
     while (done < count) {
@@ -7427,17 +7768,19 @@ std::vector<Model::ArgmaxRow> Model::argmax_rows_from(Cmd& cmd, VkBuf& src, int 
         // tie-breaking (matches the CPU strict less-than scan bit-for-bit).
         PC_Argmax pam{(uint32_t)cn, (uint32_t)cfg.vocab, use_mask ? 1u : 0u,
                       use_mask ? (uint32_t)mask_words : 0u,
-                      use_mask ? (uint32_t)(mask_row0 + done) : 0u};
+                      use_mask ? (uint32_t)(mask_row0 + done) : 0u,
+                      do_margin ? (uint32_t)cn : 0u};
         VkBuf* mask_buf = use_mask ? &b_gram_mask : &b_argmax;
         cmd.dispatch(p_argmax, {&b_logits, &b_argmax, mask_buf}, &pam, sizeof(pam), (uint32_t)cn, 1, 1);
         cmd.flush();
-        // read back only cn * 8 bytes: (u32 index, f32 max value) per row
-        uint32_t pairs[(size_t)LM_CHUNK * 2];
-        ctx->download(b_argmax, pairs, (uint64_t)cn * 8, 0);
+        // read back only cn * 8 (or cn * 16 with margin) bytes
+        uint32_t pairs[(size_t)LM_CHUNK * 4];
+        ctx->download(b_argmax, pairs, (uint64_t)cn * (do_margin ? 16ull : 8ull), 0);
         for (int r = 0; r < cn; ++r) {
             ArgmaxRow row;
             row.id = (int32_t)pairs[2 * r + 0];
             std::memcpy(&row.val, &pairs[2 * r + 1], 4);
+            if (do_margin) std::memcpy(&row.margin, &pairs[2 * (cn + r) + 0], 4);
             result[(size_t)done + r] = row;
         }
         done += cn;
@@ -7533,7 +7876,7 @@ bool Model::decode_ring_greedy(int32_t first_tok, int pos0, int kv_slot, int max
         // lm_head row + GPU argmax: identical ops/routing to argmax_rows_from(), kept
         // in this slot's CB so the slot can be submitted with one fence and no flush.
         lm_head_chunk(c, b_y, 0, 1, /*softcap=*/true, /*verify_scalar=*/false);
-        PC_Argmax pam{1u, (uint32_t)cfg.vocab, 0u, 0u, 0u};
+        PC_Argmax pam{1u, (uint32_t)cfg.vocab, 0u, 0u, 0u, 0u};
         c.dispatch(p_argmax, {&b_logits, &b_argmax, &b_argmax}, &pam, sizeof(pam), 1u, 1u, 1u);
     };
 
